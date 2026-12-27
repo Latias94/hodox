@@ -15,14 +15,24 @@ fn agent(id: u64, x: f32, y: f32, preferred: Vec2) -> AvoidAgentInput {
     }
 }
 fn solve(a: &[AvoidAgentInput], o: &[PassiveObstacle], w: &[WallSegment]) -> Vec<AvoidOutcome> {
-    let mut scratch = AvoidScratch::with_capacity(a.len());
+    solve_with(a, o, w, 2.0, AvoidOptions::default())
+}
+
+fn solve_with(
+    a: &[AvoidAgentInput],
+    o: &[PassiveObstacle],
+    w: &[WallSegment],
+    horizon: f32,
+    options: AvoidOptions,
+) -> Vec<AvoidOutcome> {
+    let mut scratch = AvoidScratch::with_batch_capacities(a.len(), o.len(), w.len());
     let mut out = vec![AvoidOutcome::Feasible(Vec2::ZERO); a.len()];
     solve_orca_batch_with_options(
         a,
         o,
         w,
-        AvoidParams { horizon: 2.0 },
-        AvoidOptions::default(),
+        AvoidParams { horizon },
+        options,
         &mut scratch,
         &mut out,
     )
@@ -269,4 +279,270 @@ fn insufficient_order_or_line_capacity_leaves_output_untouched() {
         Err(AvoidError::ScratchTooSmall)
     );
     assert_eq!(out, [sentinel]);
+}
+
+fn half_disc(id: u64, x: f32, preferred: Vec2) -> AvoidAgentInput {
+    AvoidAgentInput {
+        radius: 0.5,
+        ..agent(id, x, 0.0, preferred)
+    }
+}
+
+fn obstacle(x: f32, velocity: Vec2) -> PassiveObstacle {
+    PassiveObstacle {
+        position: Vec2::new(x, 0.0),
+        velocity,
+        radius: 0.5,
+        height_span: [0.0, 2.0],
+    }
+}
+
+fn solid_wall(x: f32) -> WallSegment {
+    WallSegment {
+        ends: [Vec2::new(x, -1.0), Vec2::new(x, 1.0)],
+        clearance: WallClearanceConvention::SolidBoundary,
+        height_span: [0.0, 2.0],
+    }
+}
+
+fn step(seconds: f32) -> AvoidOptions {
+    AvoidOptions {
+        time_step: seconds,
+        ..AvoidOptions::default()
+    }
+}
+
+fn feasible(outcome: AvoidOutcome) -> Vec2 {
+    let AvoidOutcome::Feasible(velocity) = outcome else {
+        panic!("expected a feasible velocity, got {outcome:?}")
+    };
+    velocity
+}
+
+fn infeasible(outcome: AvoidOutcome) -> (Vec2, f32) {
+    let AvoidOutcome::Infeasible {
+        fallback,
+        violation,
+    } = outcome
+    else {
+        panic!("expected an infeasible result, got {outcome:?}")
+    };
+    (fallback, violation)
+}
+
+// Minimize squared center distance over the entire interval independently of ORCA.
+fn assert_clear(offset: Vec2, first: Vec2, second: Vec2, horizon: f64) {
+    let (x, y) = (f64::from(offset.x), f64::from(offset.y));
+    let dx = f64::from(second.x) - f64::from(first.x);
+    let dy = f64::from(second.y) - f64::from(first.y);
+    let speed_squared = dx * dx + dy * dy;
+    let t = if speed_squared == 0.0 {
+        0.0
+    } else {
+        (-(x * dx + y * dy) / speed_squared).clamp(0.0, horizon)
+    };
+    let distance_squared = (x + t * dx).powi(2) + (y + t * dy).powi(2);
+    assert!(
+        distance_squared >= 1.0,
+        "{first:?} vs {second:?} at t={t}: d²={distance_squared}"
+    );
+}
+
+#[test]
+fn tangent_legs_preserve_safe_motion_and_deflect_incoming_obstacles() {
+    let a = half_disc(1, 0.0, Vec2::ZERO);
+    for side in [-1.0, 1.0] {
+        for vx in [-2.0, 2.0] {
+            let o = obstacle(2.0, Vec2::new(vx, 2.0 * side));
+            assert_clear(o.position, Vec2::ZERO, o.velocity, 1.0);
+            let v = feasible(solve_with(&[a], &[o], &[], 1.0, step(1.0))[0]);
+            assert_eq!(v, Vec2::ZERO);
+        }
+        let o = obstacle(2.0, Vec2::new(-2.0, 0.25 * side));
+        let v = feasible(solve_with(&[a], &[o], &[], 1.0, step(1.0))[0]);
+        assert!(v.y * side < 0.0);
+        assert_clear(o.position, v, o.velocity, 1.0);
+    }
+}
+
+#[test]
+fn reciprocal_shares_are_complementary_by_id_over_the_whole_horizon() {
+    let mut a = half_disc(1, 0.0, Vec2::X);
+    let mut b = half_disc(2, 2.0, -Vec2::X);
+    for moving in [false, true] {
+        if moving {
+            a.velocity = Vec2::X;
+            b.velocity = -Vec2::X;
+        }
+        for responsibility in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let options = AvoidOptions {
+                responsibility,
+                ..step(1.0)
+            };
+            let out = solve_with(&[a, b], &[], &[], 1.0, options);
+            let reversed = solve_with(&[b, a], &[], &[], 1.0, options);
+            assert_eq!(reversed, [out[1], out[0]]);
+            let (va, vb) = (feasible(out[0]), feasible(out[1]));
+            assert_clear(b.position - a.position, va, vb, 1.0);
+            if !moving {
+                assert_eq!(va.x, responsibility);
+                assert_eq!(vb.x, responsibility - 1.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn touching_and_overlapping_discs_cannot_tunnel_through_the_center() {
+    let a = AvoidAgentInput {
+        velocity: Vec2::new(3.0, 0.0),
+        max_speed: 3.0,
+        ..half_disc(1, 0.0, Vec2::new(3.0, 0.0))
+    };
+    for seconds in [1.0, 8.0] {
+        let o = obstacle(1.0, Vec2::ZERO);
+        let v = feasible(solve_with(&[a], &[o], &[], 1.0, step(seconds))[0]);
+        assert!(v.x <= 0.0);
+        assert_clear(o.position, v, o.velocity, f64::from(seconds));
+        let overlapping = obstacle(0.5, Vec2::ZERO);
+        let v = feasible(solve_with(&[a], &[overlapping], &[], 1.0, step(seconds))[0]);
+        assert!(v.x * seconds <= -0.5);
+    }
+}
+
+#[test]
+fn collinear_interior_uses_the_directed_wall_normal() {
+    let a = agent(1, 0.0, 1.0, Vec2::X);
+    let wall = WallSegment {
+        ends: [Vec2::ZERO, Vec2::new(0.0, 49.0)],
+        clearance: WallClearanceConvention::ErodedAgentCenter,
+        ..solid_wall(0.0)
+    };
+    assert_eq!(feasible(solve(&[a], &[], &[wall])[0]), Vec2::ZERO);
+}
+
+#[test]
+fn rounded_velocity_stays_inside_wall_and_speed_disc() {
+    let a = half_disc(1, 0.0, Vec2::X);
+    let v = feasible(solve_with(&[a], &[], &[solid_wall(1.5)], 3.0, step(1.0))[0]);
+    assert!(v.x > 0.33333 && f64::from(v.x) * 3.0 <= 1.0);
+    let diagonal = AvoidAgentInput {
+        max_speed: 1.0,
+        preferred_velocity: Vec2::new(3.0, 4.0),
+        ..a
+    };
+    let v = feasible(solve(&[diagonal], &[], &[])[0]);
+    assert!(f64::from(v.x).powi(2) + f64::from(v.y).powi(2) <= 1.0);
+}
+
+#[test]
+fn huge_speed_limit_does_not_relax_local_wall_constraint() {
+    let a = AvoidAgentInput {
+        max_speed: 1e15,
+        ..half_disc(1, 0.0, Vec2::X)
+    };
+    assert_eq!(
+        feasible(solve(&[a], &[], &[solid_wall(0.5)])[0]),
+        Vec2::ZERO
+    );
+}
+
+#[test]
+fn unrepresentable_wall_intersection_is_not_reported_feasible() {
+    // Both bounds are exactly 1/3 in real arithmetic, with no binary32 solution.
+    let a = half_disc(1, 0.0, Vec2::X);
+    let walls = [solid_wall(-0.25), solid_wall(1.5)];
+    let (_, loss) = infeasible(solve_with(&[a], &[], &walls, 3.0, step(0.75))[0]);
+    assert!(loss > 0.0 && loss.is_finite());
+}
+
+#[test]
+fn reversed_coincident_walls_have_bit_identical_fallback_in_either_order() {
+    let a = AvoidAgentInput {
+        max_speed: 1.0,
+        ..half_disc(1, 0.0, Vec2::ZERO)
+    };
+    let up = solid_wall(0.0);
+    let mut down = solid_wall(-0.0);
+    down.ends.reverse();
+    let bits = |walls: [WallSegment; 2]| {
+        let (v, loss) = infeasible(solve_with(&[a], &[], &walls, 1.0, step(1.0))[0]);
+        [v.x.to_bits(), v.y.to_bits(), loss.to_bits()]
+    };
+    assert_eq!(bits([up, down]), bits([down, up]));
+}
+
+#[test]
+fn failed_tier_minimizes_its_own_worst_deficit() {
+    let a = AvoidAgentInput {
+        max_speed: 1.0,
+        ..half_disc(1, 0.0, Vec2::ZERO)
+    };
+    let o = obstacle(0.25, Vec2::ZERO);
+    let options = step(0.125);
+    let (v, loss) = infeasible(solve_with(&[a], &[o], &[solid_wall(-0.25)], 1.0, options)[0]);
+    assert_eq!(v, Vec2::X);
+    assert_eq!(loss, 0.875); // All tiers contribute to the diagnostic.
+    // An impossible obstacle cannot degrade a feasible wall.
+    let (v, _) = infeasible(solve_with(&[a], &[o], &[solid_wall(-0.5)], 1.0, options)[0]);
+    assert_eq!(v.x, 0.0);
+    // An impossible agent constraint cannot degrade a feasible obstacle.
+    let b = half_disc(2, 0.25, Vec2::ZERO);
+    let (v, _) =
+        infeasible(solve_with(&[a, b], &[obstacle(-1.0, Vec2::ZERO)], &[], 1.0, options)[0]);
+    assert_eq!(v.x, 0.0);
+}
+
+#[test]
+fn violation_is_finite_distance_at_normal_and_tiny_steps() {
+    for (radius, seconds) in [(0.5, 0.125), (16.0, 2.0_f32.powi(-125))] {
+        let a = AvoidAgentInput {
+            radius,
+            max_speed: 0.0,
+            ..half_disc(1, 0.0, Vec2::ZERO)
+        };
+        let (v, loss) =
+            infeasible(solve_with(&[a], &[], &[solid_wall(0.0)], 1.0, step(seconds))[0]);
+        assert_eq!(v, Vec2::ZERO);
+        assert_eq!(loss, radius);
+    }
+}
+
+#[test]
+fn fallback_balances_conflicting_obstacles_before_reciprocal_agents() {
+    let a = half_disc(1, 0.0, Vec2::ZERO);
+    let b = half_disc(2, 0.25, Vec2::ZERO);
+    let obstacles = [obstacle(-0.75, Vec2::ZERO), obstacle(0.75, Vec2::ZERO)];
+    let walls = [solid_wall(-0.625)];
+    let (v, _) = infeasible(solve_with(&[a, b], &obstacles, &walls, 1.0, step(1.0))[0]);
+    assert_eq!(v.x, 0.0);
+}
+
+#[test]
+fn rounding_conflict_preserves_the_higher_priority_wall() {
+    let a = half_disc(1, 0.0, Vec2::X);
+    let o = obstacle(-0.75, Vec2::ZERO);
+    // The wall requires vx <= 1/3 and the overlapping obstacle requires vx >= 1/3.
+    let (v, loss) = infeasible(solve_with(&[a], &[o], &[solid_wall(1.5)], 3.0, step(0.75))[0]);
+    assert!(f64::from(v.x) * 3.0 <= 1.0);
+    assert!(loss > 0.0);
+}
+
+#[test]
+fn passive_violation_uses_the_prediction_window_and_saturates_on_overflow() {
+    let mut a = AvoidAgentInput {
+        max_speed: 0.0,
+        ..half_disc(1, 0.0, Vec2::ZERO)
+    };
+    let incoming = obstacle(2.0, Vec2::new(-0.375, 0.0));
+    let (_, loss) = infeasible(solve_with(&[a], &[incoming], &[], 4.0, step(0.125))[0]);
+    assert_eq!(loss, 0.5);
+
+    a.radius = f32::MAX;
+    let huge = PassiveObstacle {
+        radius: f32::MAX,
+        ..obstacle(0.0, Vec2::ZERO)
+    };
+    let (_, loss) = infeasible(solve_with(&[a], &[huge], &[], 1.0, step(1.0))[0]);
+    assert_eq!(loss, f32::MAX);
 }

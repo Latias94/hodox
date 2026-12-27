@@ -131,13 +131,8 @@ pub(super) fn obstacle_order(o: &PassiveObstacle) -> (u32, u32, u32, u32, u32, u
     )
 }
 pub(super) fn wall_order(w: &WallSegment) -> (u32, u32, u32, u32, u32, u32, u32, u32) {
-    let (a, b) = if (float_key(w.ends[0].x), float_key(w.ends[0].y))
-        <= (float_key(w.ends[1].x), float_key(w.ends[1].y))
-    {
-        (w.ends[0], w.ends[1])
-    } else {
-        (w.ends[1], w.ends[0])
-    };
+    // Reversal changes the fallback normal for a center on the wall.
+    let [a, b] = w.ends;
     (
         float_key(a.x),
         float_key(a.y),
