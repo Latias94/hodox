@@ -2,10 +2,11 @@
 
 use crate::{
     filter::{NavAreaId, NavTraversalKind},
-    identity::SurfaceKey,
+    identity::{IslandId, SurfaceKey},
 };
 
-/// A typed endpoint pair in the same local frame as the tiles.
+/// A typed endpoint pair. Plain coordinates use the world frame. Use
+/// `OffMeshLinkDesc<LinkAnchor<V>>` to pin either endpoint to a local frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OffMeshLinkDesc<V> {
     /// Start endpoint in local coordinates.
@@ -22,7 +23,7 @@ pub struct OffMeshLinkDesc<V> {
     pub tag: u32,
     /// Host traversal implementation.
     pub traversal: NavTraversalKind,
-    /// Maximum endpoint snapping distance.
+    /// Maximum snap distance and permitted world displacement of a remaining cross-island anchor.
     pub max_snap_distance: f64,
 }
 
@@ -33,7 +34,11 @@ pub struct ResolvedLink<V> {
     pub desc: OffMeshLinkDesc<V>,
     /// Snapped start and end faces.
     pub faces: [SurfaceKey; 2],
-    /// Snapped start and end positions in local coordinates.
+    /// Authoring frames, retained to re-evaluate world anchors after motion.
+    pub anchors: [LinkAnchor<V>; 2],
+    /// Snapped positions in the respective island-local frames.
+    pub local_points: [V; 2],
+    /// Snapped start and end positions in absolute world coordinates.
     pub points: [V; 2],
 }
 
@@ -43,3 +48,38 @@ pub type OffMeshLinkDesc2d = OffMeshLinkDesc<verim::DVec2>;
 /// Spatial traversal description.
 #[cfg(feature = "3d")]
 pub type OffMeshLinkDesc3d = OffMeshLinkDesc<verim::DVec3>;
+
+/// Endpoint authoring frame. Only a world anchor can change its island on motion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LinkAnchor<V> {
+    /// Absolute position resolved against all mounted products.
+    World(V),
+    /// Position pinned to a single local frame.
+    IslandLocal {
+        /// Owning island.
+        island: IslandId,
+        /// Position relative to the island origin.
+        point: V,
+    },
+}
+impl<V: Copy> LinkAnchor<V> {
+    pub(crate) fn parts(self) -> (Option<IslandId>, V) {
+        match self {
+            Self::World(p) => (None, p),
+            Self::IslandLocal { island, point } => (Some(island), point),
+        }
+    }
+}
+/// Planar anchor.
+#[cfg(feature = "2d")]
+pub type LinkAnchor2d = LinkAnchor<verim::DVec2>;
+/// Spatial anchor.
+#[cfg(feature = "3d")]
+pub type LinkAnchor3d = LinkAnchor<verim::DVec3>;
+
+impl<V: crate::SurfacePoint> ResolvedLink<V> {
+    /// Current absolute crossing length.
+    pub fn distance(&self) -> f64 {
+        (self.points[1].xyz() - self.points[0].xyz()).length()
+    }
+}

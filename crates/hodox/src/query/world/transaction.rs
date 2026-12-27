@@ -1,5 +1,5 @@
 use super::*;
-use crate::{filter::NavTraversalKind, math::canonicalize_f64, seam::climb_span};
+use crate::math::canonicalize_f64;
 use alloc::collections::BTreeSet;
 
 /// A rejected transaction leaves the entire published root intact.
@@ -7,6 +7,18 @@ use alloc::collections::BTreeSet;
 pub enum TransactionError {
     /// Another root or rollback branch is now authoritative.
     Stale,
+    /// Unknown, duplicate or reserved island identity.
+    InvalidIsland,
+    /// Non-finite translation or yaw.
+    InvalidPose,
+    /// Missing or incompatible variant product.
+    InvalidVariant,
+    /// Non-finite or inverted obstacle bounds or negative padding.
+    InvalidObstacle,
+    /// Replacement is incompatible with the selected product or leaves a blocked interior.
+    InvalidOverlay,
+    /// A streaming candidate is missing or conflicts with another edit.
+    ProvisionalConflict,
     /// A staged link is absent from this world.
     UnknownLink,
     /// A link is malformed or an endpoint cannot be snapped.
@@ -24,7 +36,13 @@ pub struct NavChangeSet {
     pub admission: AdmissionRevision,
     /// Topology revision after this commit.
     pub topology: TopologyRevision,
-    /// Changed tile and border endpoints in coordinate order.
+    /// Pose version after publication.
+    pub pose: PoseRevision,
+    /// Islands with a changed rigid transform.
+    pub moved: Vec<IslandId>,
+    /// Affected island-scoped products and portal endpoints.
+    pub tile_keys: Vec<TileKey>,
+    /// Static island tile and border endpoints in coordinate order.
     pub tiles: Vec<TileCoord>,
     /// Changed link identities in canonical order.
     pub links: Vec<OffMeshLinkId>,
@@ -50,7 +68,7 @@ pub struct TileOwner {
 
 #[derive(Debug)]
 enum TileEdit<V> {
-    Mount(Arc<NavTile<V>>, Option<TileOwner>),
+    Mount(Arc<TilePackage<V>>),
     Retire(Option<TileOwner>),
 }
 
@@ -58,9 +76,15 @@ enum TileEdit<V> {
 #[derive(Debug)]
 pub struct NavTransaction<V> {
     token: PublicationToken,
-    tiles: BTreeMap<TileCoord, TileEdit<V>>,
-    seams: BTreeMap<u64, SeamBinding>,
-    removed_seams: BTreeSet<u64>,
+    pub(super) motion: motion::Motion<V>,
+    pub(super) anchors: BTreeMap<OffMeshLinkId, [LinkAnchor<V>; 2]>,
+    tick: u64,
+    variants: BTreeMap<TileKey, TileVariantId>,
+    obstacles: BTreeMap<ObstacleId, Option<DynamicObstacle<V>>>,
+    pub(super) completion: Option<(CoupledGroupId, TileKey, Arc<NavTile<V>>)>,
+    tiles: BTreeMap<TileKey, TileEdit<V>>,
+    seams: BTreeMap<SeamKey, SeamBinding>,
+    removed_seams: BTreeSet<SeamKey>,
     duplicate: bool,
     incomplete: Option<bool>,
     links: BTreeMap<OffMeshLinkId, Option<OffMeshLinkDesc<V>>>,
@@ -75,17 +99,71 @@ impl<V> NavTransaction<V> {
     /// Mount an unowned product. Replacing a product revokes incident seams
     /// unless this transaction supplies new source evidence.
     pub fn mount_tile(&mut self, coord: TileCoord, tile: Arc<NavTile<V>>) {
-        self.tiles.insert(coord, TileEdit::Mount(tile, None));
+        self.mount_tile_package(coord, TilePackage::new(tile));
     }
     /// Install a product with a streaming identity.
     pub fn mount_tile_owned(&mut self, coord: TileCoord, tile: Arc<NavTile<V>>, owner: TileOwner) {
-        self.tiles.insert(coord, TileEdit::Mount(tile, Some(owner)));
+        let mut package = TilePackage::new(tile);
+        package.owner = Some(owner);
+        self.mount_tile_package(coord, package);
+    }
+    /// Mount a package, initially selecting its base unless explicitly selected.
+    pub fn mount_tile_package(&mut self, coord: TileCoord, package: TilePackage<V>) {
+        self.mount_tile_on_island(IslandId(0), coord, package);
+    }
+    /// Mount local geometry or an owned package on a specific island.
+    pub fn mount_tile_on_island(
+        &mut self,
+        island: IslandId,
+        coord: TileCoord,
+        product: impl Into<TilePackage<V>>,
+    ) {
+        self.tiles
+            .insert((island, coord), TileEdit::Mount(Arc::new(product.into())));
+    }
+    /// Select a prebaked product after mounts. The final selection wins.
+    pub fn set_tile_variant(&mut self, coord: TileCoord, variant: TileVariantId) {
+        self.set_tile_variant_on_island(IslandId(0), coord, variant);
+    }
+    /// Select an alternative in one island's mounted package.
+    pub fn set_tile_variant_on_island(
+        &mut self,
+        island: IslandId,
+        coord: TileCoord,
+        variant: TileVariantId,
+    ) {
+        self.variants.insert((island, coord), variant);
+    }
+    /// Set a caller-keyed obstacle in the static island frame.
+    pub fn upsert_obstacle(&mut self, id: ObstacleId, mut obstacle: DynamicObstacle<V>)
+    where
+        V: SurfacePoint,
+    {
+        obstacle.min = canonical_point(obstacle.min);
+        obstacle.max = canonical_point(obstacle.max);
+        obstacle.padding = canonicalize_f64(obstacle.padding);
+        self.obstacles.insert(id, Some(obstacle));
+    }
+    /// Keep prior footprint coverage until rebuilding completes.
+    pub fn remove_obstacle(&mut self, id: ObstacleId) {
+        self.obstacles.insert(id, None);
     }
     /// Retire only the named occupant. Late retirements have no effect.
     pub fn retire_tile(&mut self, coord: TileCoord, expected_owner: TileOwner) {
+        self.retire_tile_on_island(IslandId(0), coord, expected_owner);
+    }
+    /// Retire only a matching owner on the specified island.
+    pub fn retire_tile_on_island(
+        &mut self,
+        island: IslandId,
+        coord: TileCoord,
+        expected_owner: TileOwner,
+    ) {
+        let coord = (island, coord);
         if let Some(edit) = self.tiles.get(&coord) {
-            if matches!(edit, TileEdit::Mount(_, Some(owner)) if *owner == expected_owner) {
-                self.unmount_tile(coord);
+            if matches!(edit, TileEdit::Mount(p) if p.owner == Some(expected_owner)) {
+                self.tiles
+                    .insert(coord, TileEdit::Retire(Some(expected_owner)));
             }
             return;
         }
@@ -94,15 +172,31 @@ impl<V> NavTransaction<V> {
     }
     /// Retire a product and its incident seams and resolved links.
     pub fn unmount_tile(&mut self, coord: TileCoord) {
-        self.tiles.insert(coord, TileEdit::Retire(None));
+        self.unmount_tile_on_island(IslandId(0), coord);
+    }
+    /// Remove a product from one island.
+    pub fn unmount_tile_on_island(&mut self, island: IslandId, coord: TileCoord) {
+        self.tiles.insert((island, coord), TileEdit::Retire(None));
     }
     /// Bind a border after tile replacements and explicit removals.
-    pub fn register_seam(&mut self, mut binding: SeamBinding) {
+    pub fn register_seam(&mut self, binding: SeamBinding) {
+        self.register_seam_on_island(IslandId(0), binding);
+    }
+    /// Register source connectivity within one island's local coordinates.
+    pub fn register_seam_on_island(&mut self, island: IslandId, mut binding: SeamBinding) {
         binding.seam.interval = binding.seam.interval.map(canonicalize_f64);
-        self.duplicate |= self.seams.insert(binding.seam.border, binding).is_some();
+        self.duplicate |= self
+            .seams
+            .insert((island, binding.seam.border), binding)
+            .is_some();
     }
     /// Retire both references to a border.
     pub fn remove_seam(&mut self, border_id: u64) {
+        self.remove_seam_on_island(IslandId(0), border_id);
+    }
+    /// Remove one island-local border.
+    pub fn remove_seam_on_island(&mut self, island: IslandId, border: u64) {
+        let border_id = (island, border);
         self.seams.remove(&border_id);
         self.removed_seams.insert(border_id);
     }
@@ -113,11 +207,13 @@ impl<V> NavTransaction<V> {
         desc: OffMeshLinkDesc<V>,
         policy: OffMeshLinkPolicy,
     ) {
+        self.anchors.remove(&id);
         self.links.insert(id, Some(desc));
         self.set_link_policy(id, policy);
     }
     /// Retire an allocated identity and its policy.
     pub fn remove_link(&mut self, id: OffMeshLinkId) {
+        self.anchors.remove(&id);
         self.links.insert(id, None);
         self.policies.remove(&id);
     }
@@ -129,16 +225,27 @@ impl<V> NavTransaction<V> {
     pub fn cancel(self) {}
 }
 
-fn advance(revision: u64) -> Result<u64, TransactionError> {
+pub(super) fn advance(revision: u64) -> Result<u64, TransactionError> {
     revision
         .checked_add(1)
         .ok_or(TransactionError::RevisionExhausted)
 }
 
 impl<V: SurfacePoint> NavWorld<V> {
-    /// Stage edits independently of the visible world.
+    /// Stage edits against the visible world. Defaults to the next topology
+    /// revision as the logical tick. Use `begin_transaction_at` for host ticks.
     pub fn begin_transaction(&self) -> NavTransaction<V> {
+        self.begin_transaction_at(self.root.topology.0.saturating_add(1))
+    }
+    /// Bind dirty work to an explicit simulation tick for age-based scheduling.
+    pub fn begin_transaction_at(&self, tick: u64) -> NavTransaction<V> {
         NavTransaction {
+            tick,
+            motion: motion::Motion::default(),
+            anchors: BTreeMap::new(),
+            variants: BTreeMap::new(),
+            obstacles: BTreeMap::new(),
+            completion: None,
             token: self.issue_publication_token(),
             tiles: BTreeMap::new(),
             seams: BTreeMap::new(),
@@ -164,21 +271,51 @@ impl<V: SurfacePoint> NavWorld<V> {
         if tx.duplicate {
             return Err(TransactionError::Surface(SurfaceError::DuplicateSeam));
         }
+        if self.root.provisional.is_some() {
+            if !tx.motion.is_empty()
+                || !tx.anchors.is_empty()
+                || !tx.tiles.is_empty()
+                || !tx.variants.is_empty()
+                || !tx.links.is_empty()
+                || !tx.policies.is_empty()
+                || !tx.seams.is_empty()
+                || !tx.removed_seams.is_empty()
+                || tx.incomplete.is_some()
+                || tx.completion.is_some()
+            {
+                return Err(TransactionError::ProvisionalConflict);
+            }
+            return self.commit_safety(tx.tick, tx.obstacles);
+        }
         let old = &*self.root;
+        tx.obstacles
+            .retain(|id, edit| old.obstacles.get(id) != edit.as_ref());
         tx.tiles.retain(|coord, edit| match edit {
-            TileEdit::Retire(Some(owner)) => old.owners.get(coord) == Some(owner),
+            TileEdit::Retire(Some(owner)) => {
+                old.mounted.get(coord).and_then(|m| m.package.owner) == Some(*owner)
+            }
             TileEdit::Retire(None) => old.tiles.contains_key(coord),
             // Geometry alone cannot prove that a new product owns the old source edges.
-            TileEdit::Mount(tile, owner) => {
-                old.owners.get(coord) != owner.as_ref()
-                    || old.tiles.get(coord) != Some(tile)
+            TileEdit::Mount(package) => {
+                tx.motion.removals.contains(&coord.0)
                     || old
-                        .seams
-                        .values()
-                        .any(|b| b.tile_a == *coord || b.tile_b == *coord)
+                        .mounted
+                        .get(coord)
+                        .is_none_or(|m| m.package != *package || m.variant.0 != 0 || m.overlay)
+                    || old.seams.iter().any(|(id, b)| {
+                        id.0 == coord.0 && (b.tile_a == coord.1 || b.tile_b == coord.1)
+                    })
             }
         });
-        if tx.tiles.is_empty()
+        tx.variants.retain(|coord, id| {
+            tx.tiles.contains_key(coord) || old.mounted.get(coord).is_none_or(|m| m.variant != *id)
+        });
+        if tx.motion.is_empty()
+            && tx.anchors.is_empty()
+            && tx.tiles.is_empty()
+            && tx.variants.is_empty()
+            && tx.obstacles.is_empty()
+            && tx.completion.is_none()
             && tx.seams.keys().all(|id| tx.removed_seams.contains(id))
             && tx
                 .removed_seams
@@ -186,8 +323,11 @@ impl<V: SurfacePoint> NavWorld<V> {
                 .all(|id| old.seams.get(id) == tx.seams.get(id))
             && tx.incomplete.is_none_or(|v| v == old.incomplete)
             && tx.links.iter().all(|(id, edit)| {
-                edit.as_ref()
-                    .is_some_and(|d| old.resolved.get(id).is_some_and(|l| l.desc == *d))
+                edit.as_ref().is_some_and(|d| {
+                    old.resolved.get(id).is_some_and(|l| {
+                        l.desc == *d && l.anchors.iter().all(|a| matches!(a, LinkAnchor::World(_)))
+                    })
+                })
             })
             && tx
                 .policies
@@ -196,6 +336,9 @@ impl<V: SurfacePoint> NavWorld<V> {
         {
             return Ok((
                 NavChangeSet {
+                    pose: old.pose,
+                    moved: Vec::new(),
+                    tile_keys: Vec::new(),
                     admission: old.admission,
                     topology: old.topology,
                     tiles: Vec::new(),
@@ -206,20 +349,59 @@ impl<V: SurfacePoint> NavWorld<V> {
         }
         let mut next = old.clone();
         let mut tiles = BTreeSet::new();
+        let moved = tx.motion.apply(&mut next, &mut tiles)?;
         for (coord, edit) in tx.tiles {
             tiles.insert(coord);
-            next.owners.remove(&coord);
-            if let TileEdit::Mount(tile, owner) = edit {
-                next.tiles.insert(coord, tile);
-                if let Some(owner) = owner {
-                    next.owners.insert(coord, owner);
+            if let TileEdit::Mount(package) = edit {
+                if !next.islands.contains_key(&coord.0) {
+                    return Err(TransactionError::InvalidIsland);
                 }
+                if package
+                    .variants
+                    .iter()
+                    .any(|(id, t)| id.0 == 0 || t.profile() != package.base.profile())
+                {
+                    return Err(TransactionError::InvalidVariant);
+                }
+                next.tiles.insert(coord, package.base.clone());
+                next.mounted.insert(
+                    coord,
+                    Mounted {
+                        package,
+                        variant: TileVariantId(0),
+                        overlay: false,
+                    },
+                );
             } else {
                 next.tiles.remove(&coord);
+                next.mounted.remove(&coord);
             }
         }
-        next.seams
-            .retain(|_, b| !tiles.contains(&b.tile_a) && !tiles.contains(&b.tile_b));
+        for (coord, id) in tx.variants {
+            let m = next
+                .mounted
+                .get_mut(&coord)
+                .ok_or(TransactionError::InvalidVariant)?;
+            let tile = m
+                .package
+                .select(id)
+                .ok_or(TransactionError::InvalidVariant)?;
+            m.variant = id;
+            m.overlay = false;
+            next.tiles.insert(coord, tile.clone());
+            tiles.insert(coord);
+        }
+        if !tiles.is_empty() {
+            for (&id, b) in old.seams.iter() {
+                if tiles.contains(&(id.0, b.tile_a)) || tiles.contains(&(id.0, b.tile_b)) {
+                    next.seams.remove(&id);
+                }
+            }
+        }
+        let completing = tx.completion.is_some();
+        if let Some((group, key, tile)) = tx.completion {
+            next.publish_group(group, key, tile, &mut tiles)?;
+        }
         for id in tx.removed_seams {
             next.seams.remove(&id);
         }
@@ -228,71 +410,38 @@ impl<V: SurfacePoint> NavWorld<V> {
                 return Err(TransactionError::Surface(SurfaceError::DuplicateSeam));
             }
         }
+        let mut masked = BTreeSet::new();
+        let edited = !tx.obstacles.is_empty();
+        if !completing {
+            next.update_masks(tx.tick, tx.obstacles, &tiles, &mut masked)?;
+        }
         if !tiles.is_empty() || next.seams != old.seams {
-            next.validate_borders().map_err(TransactionError::Surface)?;
-            for (id, b) in old.seams.iter().chain(&next.seams) {
-                let edge = (b.tile_a, b.edge_a);
+            next.validate_borders(old, &tiles)
+                .map_err(TransactionError::Surface)?;
+            for (id, b) in old.seams.iter().chain(next.seams.iter()) {
+                let edge = ((id.0, b.tile_a), b.edge_a);
                 if old.seams.get(id) != next.seams.get(id)
                     || old.borders.get(&edge) != next.borders.get(&edge)
                 {
-                    tiles.extend([b.tile_a, b.tile_b]);
+                    tiles.extend([(id.0, b.tile_a), (id.0, b.tile_b)]);
                 }
             }
         }
-        let mut changed = BTreeSet::new();
-        let mut delta = Vec::new();
         next.incomplete = tx.incomplete.unwrap_or(old.incomplete);
-        let mut topology = !tiles.is_empty() || next.incomplete != old.incomplete;
-        for (&id, &before) in &old.links {
-            let prior = old.resolved.get(&id);
-            let edit = tx.links.get(&id);
-            let retired =
-                prior.is_some_and(|l| l.faces.iter().any(|k| !next.tiles.contains_key(&k.tile)));
-            let remove = edit.is_some_and(Option::is_none) || (edit.is_none() && retired);
-            if remove {
-                next.links.remove(&id);
-                next.resolved.remove(&id);
-                changed.insert(id);
-                topology = true;
-                if before != OffMeshLinkPolicy::Closed {
-                    delta.push((id, OffMeshLinkPolicy::Closed));
-                }
-                continue;
-            }
-            let desc = edit.copied().flatten().or_else(|| prior.map(|l| l.desc));
-            if let Some(desc) = desc
-                && (edit.is_some() || !tiles.is_empty())
-            {
-                let link = next.snap_link(desc).ok_or(TransactionError::InvalidLink)?;
-                if Some(&link) != prior {
-                    changed.insert(id);
-                    topology = true;
-                    next.resolved.insert(id, link);
-                }
-            }
-            if let Some(&policy) = tx.policies.get(&id)
-                && before != policy
-            {
-                next.links.insert(id, policy);
-                changed.insert(id);
-                delta.push((id, policy));
-            }
-        }
-        if tx.links.keys().any(|id| !old.links.contains_key(id))
-            || tx.policies.keys().any(|id| !next.links.contains_key(id))
-        {
-            return Err(TransactionError::UnknownLink);
-        }
-        for id in &changed {
-            for link in old
-                .resolved
-                .get(id)
-                .into_iter()
-                .chain(next.resolved.get(id))
-            {
-                tiles.extend(link.faces.map(|key| key.tile));
-            }
-        }
+        let structural = !tiles.is_empty()
+            || next.incomplete != old.incomplete
+            || !tx.motion.mounts.is_empty()
+            || !tx.motion.removals.is_empty();
+        let link_edits = super::anchors::LinkEdits {
+            descriptions: tx.links,
+            policies: tx.policies,
+            anchors: tx.anchors,
+        };
+        let links = next.resolve_links(old, link_edits, structural, &mut tiles)?;
+        let topology = structural || links.topology || !masked.is_empty();
+        let rebuild_surface = structural || !masked.is_empty();
+        tiles.extend(masked);
+        let delta = links.policies;
         if topology {
             next.topology = TopologyRevision(advance(old.topology.0)?);
         }
@@ -300,9 +449,11 @@ impl<V: SurfacePoint> NavWorld<V> {
             next.admission = AdmissionRevision(advance(old.admission.0)?);
         }
         let mut portals = Vec::new();
-        if topology || !delta.is_empty() {
-            next.graph = Arc::new(RegionalGraph::build(&next));
+        if topology || links.rebind || !delta.is_empty() {
+            next.graph = Arc::new(RegionalGraph::build(&next, rebuild_surface));
             portals = next.graph.diff(&old.graph);
+        }
+        if edited || topology || !moved.is_empty() || !delta.is_empty() {
             self.root = Arc::new(next);
             self.authority = Arc::new(());
         }
@@ -310,110 +461,16 @@ impl<V: SurfacePoint> NavWorld<V> {
             NavChangeSet {
                 admission: self.root.admission,
                 topology: self.root.topology,
-                links: changed.into_iter().collect(),
-                tiles: tiles.into_iter().collect(),
+                links: links.changed,
+                pose: self.root.pose,
+                moved,
+                tiles: tiles
+                    .iter()
+                    .filter_map(|&(id, c)| (id.0 == 0).then_some(c))
+                    .collect(),
+                tile_keys: tiles.into_iter().collect(),
             },
             PortalDelta(delta, portals),
         ))
-    }
-}
-
-impl<V: SurfacePoint> NavSnapshot<V> {
-    fn validate_borders(&mut self) -> Result<(), SurfaceError> {
-        if self.tiles.len() > u32::MAX as usize {
-            return Err(SurfaceError::InvalidCount);
-        }
-        self.face_count = self.tiles.values().map(|t| t.triangles().len()).sum();
-        self.borders.clear();
-        for (&id, b) in &self.seams {
-            let [lo, hi] = b.seam.interval;
-            if b.tile_a == b.tile_b || lo == hi || ![lo, hi].iter().all(|v| (0.0..=1.).contains(v))
-            {
-                return Err(SurfaceError::InvalidSeam);
-            }
-            let edge = |coord, (face, side): (u32, u8)| {
-                let t = self.tiles.get(&coord)?;
-                if t.opposite()
-                    .get(face as usize)?
-                    .get(side as usize)?
-                    .is_some()
-                    || t.sheets()[face as usize] != b.seam.sheet
-                {
-                    return None;
-                }
-                let p = t.points(face);
-                Some((t.profile(), p[side as usize], p[(side as usize + 1) % 3]))
-            };
-            let (a, p, q) = edge(b.tile_a, b.edge_a).ok_or(SurfaceError::InvalidSeam)?;
-            let (c, s, r) = edge(b.tile_b, b.edge_b).ok_or(SurfaceError::InvalidSeam)?;
-            if a != c {
-                return Err(SurfaceError::InvalidProfile);
-            }
-            if p.plane() != r.plane() || q.plane() != s.plane() {
-                return Err(SurfaceError::InvalidSeam);
-            }
-            // The authored functions may add constraints between vertices. A stale
-            // profile must never authorize a jump between distant mounted floors.
-            let start = r.xyz().y - p.xyz().y;
-            let end = s.xyz().y - q.xyz().y;
-            // Absolute climb is symmetric. Both references share one sorted
-            // array in A's domain, clipped against the actual mounted floors.
-            let mut spans = b.seam.admissible_intervals(a, false);
-            if let Some([low, high]) = climb_span([0., 1.], [start, end], a.max_climb()) {
-                spans.retain_mut(|[l, h]| {
-                    *l = l.max(low);
-                    *h = h.min(high);
-                    *l < *h
-                });
-            } else {
-                spans.clear();
-            }
-            let intervals: Arc<[[f64; 2]]> = spans.into();
-            for key in [(b.tile_a, b.edge_a), (b.tile_b, b.edge_b)] {
-                if self
-                    .borders
-                    .insert(
-                        key,
-                        BorderRef {
-                            id,
-                            reverse: key.0 == b.tile_b,
-                            intervals: intervals.clone(),
-                        },
-                    )
-                    .is_some()
-                {
-                    return Err(SurfaceError::DuplicateSeam);
-                }
-            }
-        }
-        Ok(())
-    }
-    fn snap_link(&self, mut desc: OffMeshLinkDesc<V>) -> Option<ResolvedLink<V>> {
-        desc.start = canonical_point(desc.start);
-        desc.end = canonical_point(desc.end);
-        desc.max_snap_distance = canonicalize_f64(desc.max_snap_distance);
-        let radius = desc.max_snap_distance;
-        if !radius.is_finite()
-            || radius < 0.
-            || !desc.cost_multiplier.is_finite()
-            || desc.cost_multiplier <= 0.
-            || !matches!(desc.traversal, NavTraversalKind::OffMesh(_))
-        {
-            return None;
-        }
-        let snap = |p| {
-            self.nearest(p, V::from_xyz(verim::DVec3::splat(radius)), None, false)
-                .filter(|h| h.distance_squared <= radius * radius)
-        };
-        let a = snap(desc.start)?;
-        let b = snap(desc.end)?;
-        if self.tiles[&a.key.tile].profile() != self.tiles[&b.key.tile].profile() {
-            return None;
-        }
-        Some(ResolvedLink {
-            desc,
-            faces: [a.key, b.key],
-            points: [a.point, b.point].map(canonical_point),
-        })
     }
 }

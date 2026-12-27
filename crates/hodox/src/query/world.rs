@@ -1,7 +1,10 @@
 use super::{PathRequest, QueryBudget, SearchOutcome, corridor::*, push};
 use crate::{
+    cow::PagedCowMap,
+    dynamic::*,
     filter::{NavAreaId, NavAreaMask, NavQueryFilter, OffMeshLinkPolicy},
     identity::*,
+    island::*,
     link::*,
     seam::SeamBinding,
     surface::*,
@@ -10,27 +13,39 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::borrow::Borrow;
 use verim::DVec3;
 
+mod anchors;
 mod digest;
 mod funnel;
 mod hierarchy;
+mod motion;
 mod projection;
+mod provisional;
+mod rebuild;
 mod sampling;
 mod scratch;
 mod search;
 mod transaction;
+mod validation;
 mod walk;
 
 pub use hierarchy::*;
 pub use projection::*;
+pub use rebuild::DirtyPublication;
 pub use scratch::QueryScratch;
 pub use transaction::*;
 pub use walk::*;
 
-type HalfEdge = (TileCoord, (u32, u8));
+fn static_key(coord: TileCoord) -> TileKey {
+    (IslandId(0), coord)
+}
+
+/// Canonical border identity scoped to one island.
+pub type SeamKey = (IslandId, u64);
+type HalfEdge = (TileKey, (u32, u8));
 
 #[derive(Debug, Clone, PartialEq)]
 struct BorderRef {
-    id: u64,
+    id: SeamKey,
     reverse: bool,
     intervals: Arc<[[f64; 2]]>,
 }
@@ -70,24 +85,81 @@ impl<O> NavView<O> {
 
     /// Mounted product in the view's local coordinate frame.
     pub fn tile(&self, coord: TileCoord) -> Option<&NavTile<O>> {
-        self.root.tiles.get(&coord).map(Arc::as_ref)
+        self.root.tiles.get(&static_key(coord)).map(Arc::as_ref)
+    }
+    /// Mounted geometry in the specified frame.
+    pub fn tile_on_island(&self, island: IslandId, coord: TileCoord) -> Option<&NavTile<O>> {
+        self.root.tiles.get(&(island, coord)).map(Arc::as_ref)
+    }
+    /// Published island metadata, including incarnation and absolute pose.
+    pub fn island(&self, id: IslandId) -> Option<&IslandRecord<O>> {
+        self.root.islands.get(&id)
+    }
+    /// Host rebase offset. World-space query inputs and outputs remain absolute.
+    pub fn origin(&self) -> &O {
+        &self.root.origin
+    }
+    /// Published admission version.
+    pub fn admission_revision(&self) -> AdmissionRevision {
+        self.root.admission
+    }
+    /// Global pose and origin version.
+    pub fn pose_revision(&self) -> PoseRevision {
+        self.root.pose
     }
     /// Streaming owner, if the product was mounted with ownership checks.
     pub fn tile_owner(&self, coord: TileCoord) -> Option<TileOwner> {
-        self.root.owners.get(&coord).copied()
+        self.tile_owner_on_island(IslandId(0), coord)
+    }
+    /// Streaming owner on a specific island.
+    pub fn tile_owner_on_island(&self, island: IslandId, coord: TileCoord) -> Option<TileOwner> {
+        self.root.mounted.get(&(island, coord))?.package.owner
+    }
+    /// Current immutable selection, independent of any overlay.
+    pub fn tile_variant(&self, coord: TileCoord) -> Option<TileVariantId> {
+        self.tile_variant_on_island(IslandId(0), coord)
+    }
+    /// Selected package product on an island.
+    pub fn tile_variant_on_island(
+        &self,
+        island: IslandId,
+        coord: TileCoord,
+    ) -> Option<TileVariantId> {
+        Some(self.root.mounted.get(&(island, coord))?.variant)
+    }
+    /// Whether the visible product is a validated replacement.
+    pub fn has_overlay(&self, coord: TileCoord) -> bool {
+        self.root
+            .mounted
+            .get(&static_key(coord))
+            .is_some_and(|m| m.overlay)
+    }
+    /// Physical faces excluded by the pending safety mask in this view.
+    pub fn masked_faces(&self, coord: TileCoord) -> &[u32] {
+        self.root
+            .masks
+            .get(&static_key(coord))
+            .map_or(&[], Arc::as_ref)
     }
     /// All products in logical tile order.
-    pub fn tiles(&self) -> &BTreeMap<TileCoord, Arc<NavTile<O>>> {
+    pub fn tiles(&self) -> &PagedCowMap<TileKey, Arc<NavTile<O>>> {
         &self.root.tiles
     }
     /// Canonical seams, keyed by border identity.
-    pub fn seams(&self) -> &BTreeMap<u64, SeamBinding> {
+    pub fn seams(&self) -> &PagedCowMap<SeamKey, SeamBinding> {
         &self.root.seams
     }
     /// Published spans in edge A's parameter domain, including mounted height limits.
     pub fn seam_intervals(&self, border: u64) -> Option<&[[f64; 2]]> {
-        let b = self.root.seams.get(&border)?;
-        Some(&self.root.borders[&(b.tile_a, b.edge_a)].intervals)
+        self.seam_intervals_on_island(IslandId(0), border)
+    }
+    /// Admitted spans on the named island.
+    pub fn seam_intervals_on_island(&self, island: IslandId, border: u64) -> Option<&[[f64; 2]]> {
+        let b = self.root.seams.get(&(island, border))?;
+        if self.root.seam_masked(island, b) {
+            return Some(&[]);
+        }
+        Some(&self.root.borders[&((island, b.tile_a), b.edge_a)].intervals)
     }
     /// Resolved traversal and its two surface anchors.
     pub fn link(&self, id: OffMeshLinkId) -> Option<&ResolvedLink<O>> {
@@ -150,27 +222,118 @@ impl<O> NavView<O> {
     }
 }
 
+impl<V: SurfacePoint> NavView<V> {
+    pub(super) fn is_masked(&self, key: SurfaceKey) -> bool {
+        self.root
+            .masked(key.tile_key(), self.root.tiles[&key.tile_key()].index(key))
+    }
+}
+
+impl<V: SurfacePoint> NavSnapshot<V> {
+    fn key(&self, coord: TileKey, face: u32) -> SurfaceKey {
+        SurfaceKey {
+            island: coord.0,
+            incarnation: self.islands[&coord.0].incarnation,
+            ..self.tiles[&coord].key(coord.1, face)
+        }
+    }
+    fn frame(&self, id: IslandId) -> IslandPose<V> {
+        self.islands[&id].pose
+    }
+    fn world(&self, id: IslandId, p: DVec3) -> DVec3 {
+        self.frame(id).local_to_world(V::from_xyz(p)).xyz()
+    }
+}
+
 /// Borrowed query context for a single surface view.
 #[derive(Debug)]
 pub struct NavQuery<'a, O>(pub &'a NavView<O>);
 
 /// Retained logical state. Publication authority stays with the world.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NavSnapshot<O> {
     origin: O,
-    tiles: BTreeMap<TileCoord, Arc<NavTile<O>>>,
-    owners: BTreeMap<TileCoord, TileOwner>,
-    seams: BTreeMap<u64, SeamBinding>,
-    borders: BTreeMap<HalfEdge, BorderRef>,
-    resolved: BTreeMap<OffMeshLinkId, ResolvedLink<O>>,
+    islands: PagedCowMap<IslandId, IslandRecord<O>>,
+    retired: PagedCowMap<IslandId, IslandIncarnation>,
+    tiles: PagedCowMap<TileKey, Arc<NavTile<O>>>,
+    mounted: PagedCowMap<TileKey, Mounted<O>>,
+    obstacles: PagedCowMap<ObstacleId, DynamicObstacle<O>>,
+    masks: PagedCowMap<TileKey, Arc<[u32]>>,
+    dirty: PagedCowMap<TileKey, Pending<O>>,
+    next_group: u64,
+    provisional: Option<Arc<provisional::Candidate<O>>>,
+    seams: PagedCowMap<SeamKey, SeamBinding>,
+    borders: PagedCowMap<HalfEdge, BorderRef>,
+    resolved: PagedCowMap<OffMeshLinkId, ResolvedLink<O>>,
+    // Last bindings retained for retirement and rebinding when a carve hides an anchor.
+    dormant: PagedCowMap<OffMeshLinkId, ResolvedLink<O>>,
     face_count: usize,
     graph: Arc<RegionalGraph>,
     incomplete: bool,
     next_link: u64,
-    links: BTreeMap<OffMeshLinkId, OffMeshLinkPolicy>,
+    links: PagedCowMap<OffMeshLinkId, OffMeshLinkPolicy>,
     topology: TopologyRevision,
     pose: PoseRevision,
     admission: AdmissionRevision,
+}
+
+impl<O: Default + Clone> Default for NavSnapshot<O> {
+    fn default() -> Self {
+        let mut islands = PagedCowMap::default();
+        islands.insert(IslandId(0), IslandRecord::default());
+        Self {
+            origin: Default::default(),
+            islands,
+            retired: Default::default(),
+            tiles: Default::default(),
+            mounted: Default::default(),
+            obstacles: Default::default(),
+            masks: Default::default(),
+            dirty: Default::default(),
+            next_group: Default::default(),
+            provisional: Default::default(),
+            seams: Default::default(),
+            borders: Default::default(),
+            resolved: Default::default(),
+            dormant: Default::default(),
+            face_count: Default::default(),
+            graph: Default::default(),
+            incomplete: Default::default(),
+            next_link: Default::default(),
+            links: Default::default(),
+            topology: Default::default(),
+            pose: Default::default(),
+            admission: Default::default(),
+        }
+    }
+}
+impl<O> NavSnapshot<O> {
+    /// Published tile directory for sharing diagnostics and immutable inspection.
+    pub fn tiles(&self) -> &PagedCowMap<TileKey, Arc<NavTile<O>>> {
+        &self.tiles
+    }
+    /// Island directory, in logical order.
+    pub fn islands(&self) -> &PagedCowMap<IslandId, IslandRecord<O>> {
+        &self.islands
+    }
+    /// All island-scoped seam records.
+    pub fn seams(&self) -> &PagedCowMap<SeamKey, SeamBinding> {
+        &self.seams
+    }
+    fn seam_masked(&self, island: IslandId, b: &SeamBinding) -> bool {
+        if self.masked((island, b.tile_a), b.edge_a.0)
+            || self.masked((island, b.tile_b), b.edge_b.0)
+        {
+            return true;
+        }
+        let group = |coord| self.dirty.get(&(island, coord)).map(|p| p.group);
+        group(b.tile_a).is_some_and(|g| group(b.tile_b) == Some(g))
+    }
+    fn masked(&self, coord: TileKey, face: u32) -> bool {
+        self.masks
+            .get(&coord)
+            .is_some_and(|m| m.binary_search(&face).is_ok())
+    }
 }
 
 /// World-local writer with copy-on-write state.
@@ -179,7 +342,7 @@ pub struct NavWorld<O> {
     root: Arc<NavSnapshot<O>>,
     authority: Arc<()>,
 }
-impl<O: Default> Default for NavWorld<O> {
+impl<O: Default + Clone> Default for NavWorld<O> {
     fn default() -> Self {
         Self {
             root: Arc::default(),
@@ -212,23 +375,37 @@ impl<O: Clone> NavWorld<O> {
         self.root.clone()
     }
 
+    /// Release a retained root. Shared pages stay alive for outstanding readers.
+    pub fn recycle(&self, snapshot: Arc<NavSnapshot<O>>) {
+        drop(snapshot);
+    }
     /// Restore the retained state on a new branch.
     pub fn restore(&mut self, snapshot: &Arc<NavSnapshot<O>>) {
         self.root = snapshot.clone();
         self.authority = Arc::new(());
     }
-    fn edit(&mut self) -> &mut NavSnapshot<O> {
+    // Origin and allocator edits are independent of the streaming decision.
+    fn edit_metadata(&mut self, edit: impl Fn(&mut NavSnapshot<O>)) {
         self.authority = Arc::new(());
-        Arc::make_mut(&mut self.root)
+        let state = Arc::make_mut(&mut self.root);
+        edit(state);
+        if let Some(mut gate) = state.provisional.take() {
+            let candidate = Arc::make_mut(&mut gate);
+            candidate.prior = Arc::new(state.clone());
+            edit(Arc::make_mut(&mut candidate.after));
+            candidate.changes.pose = candidate.after.pose;
+            state.provisional = Some(gate);
+        }
     }
 
     /// Allocate an initially closed link. Exhaustion leaves state unchanged.
     pub fn allocate_link_id(&mut self) -> Option<OffMeshLinkId> {
         let id = OffMeshLinkId(self.root.next_link);
         let next = id.0.checked_add(1)?;
-        let state = self.edit();
-        state.next_link = next;
-        state.links.insert(id, OffMeshLinkPolicy::Closed);
+        self.edit_metadata(|state| {
+            state.next_link = next;
+            state.links.insert(id, OffMeshLinkPolicy::Closed);
+        });
         Some(id)
     }
 }
@@ -250,12 +427,19 @@ macro_rules! dimension {
                 if self.root.origin == origin {
                     return true;
                 }
-                let Some(next) = self.root.pose.0.checked_add(1) else {
+                if self.root.pose.0 == u64::MAX
+                    || self
+                        .root
+                        .provisional
+                        .as_ref()
+                        .is_some_and(|c| c.after.pose.0 == u64::MAX)
+                {
                     return false;
                 };
-                let state = self.edit();
-                state.origin = canonical_point(origin);
-                state.pose = PoseRevision(next);
+                self.edit_metadata(|state| {
+                    state.origin = canonical_point(origin);
+                    state.pose.0 += 1;
+                });
                 true
             }
             /// Convert absolute coordinates before any precision reduction.
@@ -276,7 +460,7 @@ dimension!(
     NavView2d,
     NavQuery2d,
     verim::DVec2,
-    "hodox.world.2d.v1"
+    "hodox.world.2d.v3"
 );
 #[cfg(feature = "3d")]
 dimension!(
@@ -284,5 +468,5 @@ dimension!(
     NavView3d,
     NavQuery3d,
     verim::DVec3,
-    "hodox.world.3d.v1"
+    "hodox.world.3d.v3"
 );

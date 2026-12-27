@@ -110,7 +110,7 @@ pub(super) struct Portal<'a> {
     pub dest: SurfaceKey,
     pub intervals: &'a [[f64; 2]],
     pub reverse: bool,
-    pub border: Option<u64>,
+    pub border: Option<SeamKey>,
 }
 impl Portal<'_> {
     fn contains(&self, t: f64) -> bool {
@@ -135,7 +135,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         for clockwise in [true, false] {
             let mut key = start;
             for _ in 0..self.face_count {
-                let tile = &self.tiles[&key.tile];
+                let tile = &self.tiles[&key.tile_key()];
                 let points = tile.points(tile.index(key)).map(V::plane);
                 let i = points
                     .iter()
@@ -176,28 +176,34 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         side: u8,
         f: &NavQueryFilter,
     ) -> Option<Portal<'_>> {
-        let tile = &self.tiles[&key.tile];
+        let tile = &self.tiles[&key.tile_key()];
         let face = tile.index(key);
+        if self.masked(key.tile_key(), face) {
+            return None;
+        }
         let portal = if let Some(p) = tile.opposite()[face as usize][side as usize] {
             Portal {
-                dest: tile.key(key.tile, p / 3),
+                dest: self.key(key.tile_key(), p / 3),
                 intervals: &[[0., 1.]],
                 reverse: false,
                 border: None,
             }
         } else {
-            let border = self.borders.get(&(key.tile, (face, side)))?;
+            let border = self.borders.get(&(key.tile_key(), (face, side)))?;
             if border.intervals.is_empty() {
                 return None;
             }
             let b = &self.seams[&border.id];
+            if self.seam_masked(key.island, b) {
+                return None;
+            }
             let (coord, other) = if border.reverse {
                 (b.tile_a, b.edge_a.0)
             } else {
                 (b.tile_b, b.edge_b.0)
             };
             Portal {
-                dest: self.tiles[&coord].key(coord, other),
+                dest: self.key((key.island, coord), other),
                 intervals: &border.intervals,
                 reverse: border.reverse,
                 border: Some(border.id),
@@ -215,7 +221,27 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         filter: impl Borrow<NavQueryFilter>,
         out: &mut [NavWallSegment<V>],
     ) -> Result<usize, QueryCapacityError> {
-        let f = filter.borrow();
+        self.walls(None, bounds_min, bounds_max, filter.borrow(), out)
+    }
+    /// Collect only the specified island's walls, with local bounds and output.
+    pub fn collect_wall_segments_on_island(
+        &self,
+        island: IslandId,
+        bounds_min: V,
+        bounds_max: V,
+        filter: impl Borrow<NavQueryFilter>,
+        out: &mut [NavWallSegment<V>],
+    ) -> Result<usize, QueryCapacityError> {
+        self.walls(Some(island), bounds_min, bounds_max, filter.borrow(), out)
+    }
+    fn walls(
+        &self,
+        local: Option<IslandId>,
+        bounds_min: V,
+        bounds_max: V,
+        f: &NavQueryFilter,
+        out: &mut [NavWallSegment<V>],
+    ) -> Result<usize, QueryCapacityError> {
         let (min, max) = (bounds_min.xyz(), bounds_max.xyz());
         if !min.is_finite()
             || !max.is_finite()
@@ -229,15 +255,35 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         }
         let root = &self.0.root;
         let mut count = 0;
-        for (&coord, tile) in &root.tiles {
-            if tile.profile() != f.profile {
+        for (&coord, tile) in root.tiles.iter() {
+            if local.is_some_and(|i| i != coord.0) || tile.profile() != f.profile {
                 continue;
             }
-            tile.visit_candidates(bounds_min, bounds_max, |face| {
-                if count > out.len() || !f.areas.contains(tile.areas()[face as usize]) {
+            let pose = if local.is_some() {
+                IslandPose::default()
+            } else {
+                root.frame(coord.0)
+            };
+            let (lo, hi) = if pose.yaw_rad == 0. {
+                (
+                    pose.world_to_local(bounds_min),
+                    pose.world_to_local(bounds_max),
+                )
+            } else {
+                let a = pose.world_to_local(bounds_min).xyz();
+                let b = pose.world_to_local(bounds_max).xyz();
+                let center = a * 0.5 + b * 0.5;
+                let extent = pose.local_extents(max * 0.5 - min * 0.5);
+                (V::from_xyz(center - extent), V::from_xyz(center + extent))
+            };
+            tile.visit_candidates(lo, hi, |face| {
+                if count > out.len()
+                    || root.masked(coord, face)
+                    || !f.areas.contains(tile.areas()[face as usize])
+                {
                     return;
                 }
-                let key = tile.key(coord, face);
+                let key = root.key(coord, face);
                 let points = tile.points(face);
                 for edge in 0..3u8 {
                     let a = points[edge as usize];
@@ -267,6 +313,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                         } else {
                             (at(start), at(end))
                         };
+                        let [p, q] = [p, q].map(|v| pose.local_to_world(V::from_xyz(v)).xyz());
                         if !intersects(p, q, min, max) {
                             continue;
                         }
@@ -280,7 +327,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                             edge,
                             fragment,
                             ends: [V::from_xyz(p), V::from_xyz(q)],
-                            normal: normal(a, b),
+                            normal: pose.local_dir_to_world(normal(a, b)),
                             height_span: [p.y.min(q.y), p.y.max(q.y)],
                             clearance: tile.wall_convention(),
                         };
@@ -304,8 +351,26 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         end: V,
         filter: impl Borrow<NavQueryFilter>,
     ) -> NavRaycastResult<V> {
+        self.ray(None, start, end, filter.borrow())
+    }
+    /// Trace a local segment on one island, returning local position and normal.
+    pub fn nav_raycast_on_island(
+        &self,
+        island: IslandId,
+        start: V,
+        end: V,
+        filter: impl Borrow<NavQueryFilter>,
+    ) -> NavRaycastResult<V> {
+        self.ray(Some(island), start, end, filter.borrow())
+    }
+    fn ray(
+        &self,
+        local: Option<IslandId>,
+        start: V,
+        end: V,
+        f: &NavQueryFilter,
+    ) -> NavRaycastResult<V> {
         use NavRaycastOutcome::*;
-        let f = filter.borrow();
         let root = &self.0.root;
         let mut result = NavRaycastResult {
             outcome: NoSurface,
@@ -318,16 +383,42 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         if !end.xyz().is_finite() {
             return result;
         }
-        let Some(anchor) = root.nearest(start, extents, Some(f), true) else {
+        let Some(anchor) = root.nearest(start, extents, Some(f), true, local) else {
             return result;
         };
-        let mut key = anchor.key;
+        let pose = if local.is_some() {
+            IslandPose::default()
+        } else {
+            root.frame(anchor.key.island)
+        };
+        result.position = anchor.point;
+        let mut hit = self.trace(
+            anchor.key,
+            anchor.point,
+            pose.world_to_local(end),
+            f,
+            result,
+        );
+        hit.position = pose.local_to_world(hit.position);
+        hit.normal = pose.local_dir_to_world(hit.normal);
+        hit
+    }
+    fn trace(
+        &self,
+        mut key: SurfaceKey,
+        start: V,
+        end: V,
+        f: &NavQueryFilter,
+        mut result: NavRaycastResult<V>,
+    ) -> NavRaycastResult<V> {
+        use NavRaycastOutcome::*;
+        let root = &self.0.root;
         let (from, to) = (start.plane(), end.plane());
         let dir = to - from;
         // Convex faces have a single ray interval. Vertex fans may consume several
         // portals at the same t, but a non-overlapping walk cannot revisit a face.
         for _ in 0..root.face_count {
-            let tile = &root.tiles[&key.tile];
+            let tile = &root.tiles[&key.tile_key()];
             let face = tile.index(key);
             let points = tile.points(face);
             result.last = Some(key);
@@ -351,7 +442,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                     match root.vertex_exit(key, vertex.plane(), to, f) {
                         Ok(destination) => Some(destination),
                         Err((last, index)) => {
-                            let owner = &root.tiles[&last.tile];
+                            let owner = &root.tiles[&last.tile_key()];
                             let incident = owner.points(owner.index(last));
                             result.outcome = Hit;
                             result.last = Some(last);

@@ -2,14 +2,14 @@ use super::*;
 use core::borrow::Borrow;
 use verim::{DVec2, DVec3};
 
-/// Closest admitted point in the view's local frame.
+/// Closest admitted point in absolute world coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceProjection<V> {
     /// Stable face identity.
     pub key: SurfaceKey,
     /// Physical indices scoped to the queried view.
     pub poly: ViewPoly,
-    /// Surface position in local coordinates.
+    /// Surface position in world coordinates.
     pub point: V,
     /// Squared Euclidean distance from the input.
     pub distance_squared: f64,
@@ -61,6 +61,36 @@ pub(super) fn closest(p: DVec3, tri: [DVec3; 3], n: DVec3, lo: DVec3, hi: DVec3)
             return Some(foot);
         }
     }
+    let (poly, len) = clip_box(tri, lo, hi)?;
+    let mut result = poly[0];
+    let mut best = f64::INFINITY;
+    for i in 0..len {
+        let mut a = poly[i];
+        let mut b = poly[(i + 1) % len];
+        // Both owners of a shared edge evaluate its projection in the same order.
+        if b.to_array() < a.to_array() {
+            core::mem::swap(&mut a, &mut b);
+        }
+        let d = b - a;
+        let t = (p - a).dot(d) / d.dot(d);
+        let q = if t >= 1. {
+            b
+        } else if t > 0. {
+            a + d * t
+        } else {
+            a
+        };
+        let distance = (q - p).dot(q - p);
+        if distance < best {
+            result = q;
+            best = distance;
+        }
+    }
+    Some(result)
+}
+
+// The same six half-spaces clip a sloped parent to an expanded obstacle box.
+pub(super) fn clip_box(tri: [DVec3; 3], lo: DVec3, hi: DVec3) -> Option<([DVec3; 9], usize)> {
     let mut poly = [DVec3::ZERO; 9];
     poly[..3].copy_from_slice(&tri);
     let mut len = 3;
@@ -90,31 +120,7 @@ pub(super) fn closest(p: DVec3, tri: [DVec3; 3], n: DVec3, lo: DVec3, hi: DVec3)
             }
         }
     }
-    let mut result = poly[0];
-    let mut best = f64::INFINITY;
-    for i in 0..len {
-        let mut a = poly[i];
-        let mut b = poly[(i + 1) % len];
-        // Both owners of a shared edge evaluate its projection in the same order.
-        if b.to_array() < a.to_array() {
-            core::mem::swap(&mut a, &mut b);
-        }
-        let d = b - a;
-        let t = (p - a).dot(d) / d.dot(d);
-        let q = if t >= 1. {
-            b
-        } else if t > 0. {
-            a + d * t
-        } else {
-            a
-        };
-        let distance = (q - p).dot(q - p);
-        if distance < best {
-            result = q;
-            best = distance;
-        }
-    }
-    Some(result)
+    Some((poly, len))
 }
 
 impl<V: SurfacePoint> NavSnapshot<V> {
@@ -124,21 +130,40 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         extents: V,
         filter: Option<&NavQueryFilter>,
         vertical: bool,
+        local: Option<IslandId>,
     ) -> Option<Anchor<V>> {
-        let p = point.xyz();
+        let input = point.xyz();
         let e = extents.xyz();
-        if !p.is_finite() || !e.is_finite() || e.to_array().iter().any(|&v| v < 0.) {
+        if !input.is_finite() || !e.is_finite() || e.to_array().iter().any(|&v| v < 0.) {
             return None;
         }
-        let (lo, hi) = (p - e, p + e);
+
         let mut best: Option<Anchor<V>> = None;
+        // Island-major ordering lets every tile in a run share the inverse transform.
+        let mut current = None;
+        let mut pose = IslandPose::default();
+        let mut p = input;
+        let mut extent = e;
         for (slot, (&coord, tile)) in self.tiles.iter().enumerate() {
-            if filter.is_some_and(|f| f.profile != tile.profile()) {
+            if local.is_some_and(|id| id != coord.0)
+                || filter.is_some_and(|f| f.profile != tile.profile())
+            {
                 continue;
             }
+            if local.is_none() && current != Some(coord.0) {
+                current = Some(coord.0);
+                pose = self.frame(coord.0);
+                p = pose.world_to_local(point).xyz();
+                extent = pose.local_extents(e);
+            }
+            if !p.is_finite() {
+                continue;
+            }
+            let (lo, hi) = (p - extent, p + extent);
             tile.visit_candidates(V::from_xyz(lo), V::from_xyz(hi), |face| {
                 let area = tile.areas()[face as usize];
-                if filter.is_some_and(|f| !f.areas.contains(area)) {
+                // Unfiltered lookups bind physical link anchors. Admission is checked later.
+                if filter.is_some_and(|f| self.masked(coord, face) || !f.areas.contains(area)) {
                     return;
                 }
                 let tri = tile.points(face).map(V::xyz);
@@ -148,8 +173,21 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     }
                     tile.height_at(face, p.x, p.z)
                         .map(|y| DVec3::new(p.x, y, p.z))
-                } else {
+                } else if pose.yaw_rad == 0. {
                     closest(p, tri, tile.normal(face), lo, hi)
+                } else {
+                    // Clip in query-aligned axes about the local query point. The
+                    // enclosing local AABB alone would admit corners outside it.
+                    let rotate = |v| pose.local_dir_to_world(V::from_xyz(v)).xyz();
+                    let n = tile.normal(face);
+                    let normal = if V::from_xyz(DVec3::Y).xyz().y == 0. {
+                        n
+                    } else {
+                        rotate(n)
+                    };
+                    closest(DVec3::ZERO, tri.map(|x| rotate(x - p)), normal, -e, e)
+                        .filter(|&q| contains(-e, e, q))
+                        .map(|q| p + pose.world_dir_to_local(V::from_xyz(q)).xyz())
                 };
                 let Some(q) = candidate.filter(|&q| contains(lo, hi, q)) else {
                     return;
@@ -158,7 +196,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 let cost = filter.map_or(tile.cooked_costs()[area.index()], |f| {
                     f.effective_cost(area, tile.cooked_costs())
                 });
-                let key = tile.key(coord, face);
+                let key = self.key(coord, face);
                 if d.is_finite()
                     && best
                         .as_ref()
@@ -180,7 +218,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
     }
 }
 impl<V: SurfacePoint> NavQuery<'_, V> {
-    /// Find the closest point within inclusive local half-extents. Ties use cost then logical key.
+    /// Find the closest point within inclusive world half-extents. Ties use cost then logical key.
     pub fn nearest_surface(
         &self,
         point: V,
@@ -190,11 +228,11 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         let hit = self
             .0
             .root
-            .nearest(point, extents, Some(filter.borrow()), false)?;
+            .nearest(point, extents, Some(filter.borrow()), false, None)?;
         Some(SurfaceProjection {
             key: hit.key,
             poly: self.0.bind(hit.slot, hit.face),
-            point: hit.point,
+            point: self.0.root.frame(hit.key.island).local_to_world(hit.point),
             distance_squared: hit.distance_squared,
             area: hit.area,
         })

@@ -1,6 +1,7 @@
 //! Owned route suffix. No view handles or references to the search arena escape.
 use super::*;
 use crate::{
+    TileKey,
     filter::{NavTraversalKind, OffMeshLinkPolicy},
     identity::*,
     surface::SurfacePoint,
@@ -39,6 +40,7 @@ pub(super) enum Crossing {
         id: OffMeshLinkId,
         start: DVec3,
         end: DVec3,
+        world: [DVec3; 2],
         traversal: NavTraversalKind,
         tag: u32,
         policy: OffMeshLinkPolicy,
@@ -53,7 +55,7 @@ pub(super) struct Visit {
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Product {
-    coord: TileCoord,
+    coord: TileKey,
     epoch: TileEpoch,
     stamp: [u8; 32],
     last: usize,
@@ -72,10 +74,10 @@ impl PathCorridor {
     }
     pub(super) fn index_products(
         &mut self,
-        lookup: impl Fn(TileCoord) -> (TileEpoch, [u8; 32]),
+        lookup: impl Fn(TileKey) -> (TileEpoch, [u8; 32]),
     ) -> Result<(), SearchOutcome> {
         for (last, v) in self.visits.iter().enumerate() {
-            let coord = v.key.tile;
+            let coord = v.key.tile_key();
             if let Some(prev) = self.products.last_mut()
                 && prev.coord == coord
             {
@@ -101,6 +103,10 @@ impl PathCorridor {
     }
     /// Unique products still referenced, in canonical tile order.
     pub fn tiles(&self) -> impl Iterator<Item = (TileCoord, TileEpoch)> + '_ {
+        self.products.iter().map(|p| (p.coord.1, p.epoch))
+    }
+    /// Island-scoped product dependencies in canonical order.
+    pub fn tile_keys(&self) -> impl Iterator<Item = (TileKey, TileEpoch)> + '_ {
         self.products.iter().map(|p| (p.coord, p.epoch))
     }
     /// Remaining link commitments and required admission policy.
@@ -158,21 +164,42 @@ impl PathCorridor {
         view: &NavView<V>,
     ) -> bool {
         let graph = view.regional_graph();
-        let touched = |coord| changes.is_none_or(|c| c.tiles.binary_search(&coord).is_ok());
+        let touched = |coord| changes.is_none_or(|c| c.tile_keys.binary_search(&coord).is_ok());
         for p in &self.products {
-            if touched(p.coord) && graph.products.get(&p.coord) != Some(&p.stamp) {
+            if touched(p.coord) && graph.product(p.coord) != Some(&p.stamp) {
                 return false;
             }
         }
         for v in &self.visits {
+            if touched(v.key.tile_key()) && view.is_masked(v.key) {
+                return false;
+            }
             if let Some(edge) = v.via {
+                if edge.from.island != edge.to.island
+                    && let Some(Crossing::Link { id, world, .. }) = v.crossing
+                {
+                    let Some(link) = view.link(id) else {
+                        return false;
+                    };
+                    let mut current = link.points.map(V::xyz);
+                    if matches!(edge.id, PortalId::Link(_, true)) {
+                        current.swap(0, 1);
+                    }
+                    if current
+                        .into_iter()
+                        .zip(world)
+                        .any(|(a, b)| (a - b).length() > link.desc.max_snap_distance)
+                    {
+                        return false;
+                    }
+                }
                 let link_changed = match edge.id {
                     PortalId::Link(id, _) => {
                         changes.is_none_or(|c| c.links.binary_search(&id).is_ok())
                     }
-                    PortalId::Seam(..) => false,
+                    PortalId::Seam(..) | PortalId::IslandSeam(..) => false,
                 };
-                if (link_changed || touched(edge.from.tile) || touched(edge.to.tile))
+                if (link_changed || touched(edge.from.tile_key()) || touched(edge.to.tile_key()))
                     && graph.portals().get(&edge.id) != Some(&edge)
                 {
                     return false;

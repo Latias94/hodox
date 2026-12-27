@@ -46,6 +46,13 @@ pub struct SurfaceKey {
     pub face: LogicalFaceId,
 }
 
+impl SurfaceKey {
+    /// Island-scoped directory key.
+    pub fn tile_key(self) -> (IslandId, TileCoord) {
+        (self.island, self.tile)
+    }
+}
+
 /// Opaque allocation identity retained for as long as a view handle exists.
 #[derive(Debug, Clone, Default)]
 pub struct ViewEpoch(pub(crate) Arc<()>);

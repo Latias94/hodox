@@ -1,0 +1,326 @@
+//! Safety masks and private work share the snapshot, never the query scratch.
+use super::*;
+use alloc::collections::BTreeSet;
+use transaction::advance;
+
+// Clip the actual plane against the slab, not the triangle's elevation extrema.
+fn overlaps<V: SurfacePoint>(
+    tile: &NavTile<V>,
+    obstacle: DynamicObstacle<V>,
+    mut visit: impl FnMut(u32),
+) -> bool {
+    let (lo, hi) = obstacle.bounds(tile.profile());
+    let mut found = false;
+    tile.visit_candidates(V::from_xyz(lo), V::from_xyz(hi), |i| {
+        if projection::clip_box(tile.points(i).map(V::xyz), lo, hi).is_some() {
+            found = true;
+            visit(i);
+        }
+    });
+    found
+}
+
+// A validated carve may share a cut edge with the closed box. A nonzero
+// projected area inside the box would still permit walking through it.
+fn intrudes<V: SurfacePoint>(tile: &NavTile<V>, o: DynamicObstacle<V>) -> bool {
+    let (lo, hi) = o.bounds(tile.profile());
+    let mut blocked = false;
+    tile.visit_candidates(V::from_xyz(lo), V::from_xyz(hi), |i| {
+        if let Some((poly, len)) = projection::clip_box(tile.points(i).map(V::xyz), lo, hi) {
+            let point = |i: usize| verim::DVec2::new(poly[i].x, poly[i].z);
+            blocked |=
+                (2..len).any(|j| crate::math::orient(point(0), point(j - 1), point(j)) != 0.);
+        }
+    });
+    blocked
+}
+
+impl<V: SurfacePoint> NavSnapshot<V> {
+    fn cover(&mut self, coord: TileKey, obstacle: DynamicObstacle<V>) -> bool {
+        let tile = &self.tiles[&coord];
+        let mut hits = Vec::new();
+        if !overlaps(tile, obstacle, |i| hits.push(i)) {
+            // A previous carve can already exclude the entire footprint. It still
+            // needs rebuilding on removal, using its immutable parent.
+            let m = &self.mounted[&coord];
+            return m.overlay && overlaps(m.selected(), obstacle, |_| {});
+        }
+        if let Some(old) = self.masks.get(&coord) {
+            hits.extend_from_slice(old);
+        }
+        hits.sort_unstable();
+        hits.dedup();
+        self.masks.insert(coord, hits.into());
+        true
+    }
+
+    // A group is an input revision. Fold intersecting groups together transitively.
+    // Only unserved work inherits age. A serviced tile that becomes dirty again
+    // must queue behind neighbors still waiting for their first unit.
+    fn enqueue(&mut self, tick: u64, coords: &BTreeSet<TileKey>) -> Result<(), TransactionError> {
+        if coords.is_empty() {
+            return Ok(());
+        }
+        let group = CoupledGroupId(self.next_group);
+        self.next_group = advance(self.next_group)?;
+        let mut members = coords.clone();
+        let superseded: BTreeSet<_> = coords
+            .iter()
+            .filter_map(|&c| self.dirty.get(&c).map(|p| p.group))
+            .collect();
+        if !superseded.is_empty() {
+            for (&c, p) in self.dirty.iter() {
+                if superseded.contains(&p.group) {
+                    members.insert(c);
+                }
+            }
+        }
+        for key in members {
+            // An independent edit can merge with pending work through one tile.
+            // Unaffected siblings keep their validated progress, subject to final
+            // joint seam validation. Workers holding the prior group are stale.
+            if !coords.contains(&key) {
+                self.dirty.get_mut(&key).unwrap().group = group;
+                continue;
+            }
+            let first = self
+                .dirty
+                .get(&key)
+                .filter(|p| p.staged.is_none())
+                .map_or(tick, |p| tick.min(p.first));
+            self.dirty.insert(
+                key,
+                Pending {
+                    group,
+                    first,
+                    staged: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_masks(
+        &mut self,
+        tick: u64,
+        edits: BTreeMap<ObstacleId, Option<DynamicObstacle<V>>>,
+        products: &BTreeSet<TileKey>,
+        changed: &mut BTreeSet<TileKey>,
+    ) -> Result<(), TransactionError> {
+        if edits.is_empty() && products.is_empty() {
+            return Ok(());
+        }
+        // Never reinterpret a mask's physical face indices on a new product.
+        // A retired participant can leave an otherwise fully staged group.
+        let mut retired_groups = BTreeSet::new();
+        for &c in products {
+            self.masks.remove(&c);
+            if !self.tiles.contains_key(&c)
+                && let Some(p) = self.dirty.remove(&c)
+            {
+                retired_groups.insert(p.group);
+            }
+        }
+        for group in retired_groups {
+            let siblings = self
+                .dirty
+                .iter()
+                .filter_map(|(&c, w)| (w.group == group).then_some(c))
+                .collect();
+            self.enqueue(tick, &siblings)?;
+        }
+        // An unchanged obstacle spanning a new selection and an existing neighbor
+        // still requires one coupled rebuild, even on a fresh streaming mount.
+        let mut inputs = edits;
+        if !products.is_empty() {
+            for (&id, &o) in self.obstacles.iter() {
+                if o.active
+                    && products.iter().any(|c| {
+                        c.0 == IslandId(0)
+                            && self.tiles.get(c).is_some_and(|t| overlaps(t, o, |_| {}))
+                    })
+                {
+                    inputs.entry(id).or_insert(Some(o));
+                }
+            }
+        }
+        let tiles = self.tiles.clone();
+        for (id, edit) in inputs {
+            if edit.is_some_and(|o| !o.valid()) {
+                return Err(TransactionError::InvalidObstacle);
+            }
+            let prior = match edit {
+                Some(o) if self.obstacles.get(&id) == Some(&o) => None,
+                Some(o) => self.obstacles.insert(id, o),
+                None => self.obstacles.remove(&id),
+            };
+            let mut coords = BTreeSet::new();
+            for o in [prior, edit].into_iter().flatten().filter(|o| o.active) {
+                for &c in tiles.keys().filter(|k| k.0 == IslandId(0)) {
+                    if self.cover(c, o) {
+                        coords.insert(c);
+                    }
+                }
+            }
+            self.enqueue(tick, &coords)?;
+            changed.extend(coords);
+        }
+        for &c in products {
+            if !changed.contains(&c) && self.dirty.contains_key(&c) {
+                // A pending sibling may still depend on this tile. Invalidate the
+                // old result even when the replacement no longer hits the box.
+                self.enqueue(tick, &BTreeSet::from([c]))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_overlay(&self, coord: TileKey, tile: &NavTile<V>) -> Result<bool, TransactionError> {
+        let base = self.mounted[&coord].selected();
+        if tile.profile() != base.profile() || tile.wall_convention() != base.wall_convention() {
+            return Err(TransactionError::InvalidOverlay);
+        }
+        let mut active = false;
+        for &o in self.obstacles.values().filter(|o| o.active) {
+            active |= overlaps(base, o, |_| {});
+            if intrudes(tile, o) {
+                return Err(TransactionError::InvalidOverlay);
+            }
+        }
+        Ok(active)
+    }
+
+    pub(super) fn publish_group(
+        &mut self,
+        group: CoupledGroupId,
+        key: TileKey,
+        tile: Arc<NavTile<V>>,
+        changed: &mut BTreeSet<TileKey>,
+    ) -> Result<(), TransactionError> {
+        self.dirty
+            .get_mut(&key)
+            .ok_or(TransactionError::Stale)?
+            .staged = Some(tile);
+        let queue = self.dirty.clone();
+        for (&k, work) in queue.iter().filter(|(_, w)| w.group == group) {
+            let replacement = work.staged.as_ref().ok_or(TransactionError::Stale)?;
+            let active = self.check_overlay(k, replacement)?;
+            let m = self.mounted.get_mut(&k).ok_or(TransactionError::Stale)?;
+            m.overlay = active;
+            let product = if active { replacement } else { m.selected() };
+            self.tiles.insert(k, product.clone());
+            changed.insert(k);
+            self.masks.remove(&k);
+            self.dirty.remove(&k);
+        }
+        Ok(())
+    }
+}
+
+/// A single atomic publication and the tick on which it became visible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirtyPublication {
+    /// Simulation tick spending the final unit.
+    pub tick: u64,
+    /// Changes covering every member.
+    pub changes: NavChangeSet,
+    /// Directed graph transition.
+    pub delta: PortalDelta,
+}
+impl<V: SurfacePoint> NavWorld<V> {
+    /// Oldest unserved tile, ties by island and coordinate. Staged results stay private.
+    pub fn next_dirty_tile(&self) -> Option<DirtyTile<'_, V>> {
+        let (&key, p) = self
+            .root
+            .dirty
+            .iter()
+            .filter(|(_, p)| p.staged.is_none())
+            .min_by_key(|(key, p)| (p.first, **key))?;
+        Some(DirtyTile {
+            key,
+            first_enqueued_tick: p.first,
+            group: p.group,
+            base: self.root.mounted[&key].selected(),
+            obstacles: &self.root.obstacles,
+        })
+    }
+    /// Stage one producer-validated overlay. The producer owns parent provenance and
+    /// clipping. Publication also checks coverage, profile, seams and link anchors.
+    /// Returns changes only when all members publish together.
+    pub fn stage_tile_replacement(
+        &mut self,
+        token: &PublicationToken,
+        group: CoupledGroupId,
+        coord: TileCoord,
+        tile: Arc<NavTile<V>>,
+    ) -> Result<Option<(NavChangeSet, PortalDelta)>, TransactionError> {
+        let key = static_key(coord);
+        if !self.validate_publication_token(token)
+            || self
+                .root
+                .dirty
+                .get(&key)
+                .is_none_or(|w| w.group != group || w.staged.is_some())
+        {
+            return Err(TransactionError::Stale);
+        }
+        if self.root.provisional.is_some() {
+            return Err(TransactionError::ProvisionalConflict);
+        }
+        self.root.check_overlay(key, &tile)?;
+        if self
+            .root
+            .dirty
+            .iter()
+            .any(|(&k, p)| k != key && p.group == group && p.staged.is_none())
+        {
+            // Private progress doesn't revoke workers on the same inputs.
+            Arc::make_mut(&mut self.root)
+                .dirty
+                .get_mut(&key)
+                .unwrap()
+                .staged = Some(tile);
+            return Ok(None);
+        }
+        let mut tx = self.begin_transaction();
+        tx.completion = Some((group, key, tile));
+        self.commit(tx).map(Some)
+    }
+    /// Spend at most `budget` units. A builder returning `None` leaves the mask
+    /// and unfinished work in place. Every builder sees the immutable selection.
+    /// A validation error rolls back this entire call, including private progress.
+    pub fn step_dirty_queue(
+        &mut self,
+        tick: u64,
+        budget: usize,
+        mut build: impl FnMut(DirtyTile<'_, V>) -> Option<Arc<NavTile<V>>>,
+    ) -> Result<Vec<DirtyPublication>, TransactionError> {
+        // Never lose the output of an earlier group if a later validation fails.
+        let mut batch = Self {
+            root: self.capture(),
+            authority: self.authority.clone(),
+        };
+        let mut published = Vec::new();
+        for _ in 0..budget {
+            let Some(input) = batch.next_dirty_tile() else {
+                break;
+            };
+            let (group, coord) = (input.group, input.key.1);
+            let Some(tile) = build(input) else { break };
+            if let Some((changes, delta)) = batch.stage_tile_replacement(
+                &batch.issue_publication_token(),
+                group,
+                coord,
+                tile,
+            )? {
+                published.push(DirtyPublication {
+                    tick,
+                    changes,
+                    delta,
+                });
+            }
+        }
+        *self = batch;
+        Ok(published)
+    }
+}

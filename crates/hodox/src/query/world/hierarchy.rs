@@ -4,7 +4,7 @@ use super::*;
 use crate::hash::CanonicalHasher;
 use SearchOutcome::*;
 
-/// Region in the static tile hierarchy.
+/// Region in the island-scoped tile hierarchy.
 pub type RegionKey = (IslandId, TileCoord, SurfaceSheetId);
 /// Recover a regional node from a logical face.
 pub fn region(key: SurfaceKey) -> RegionKey {
@@ -16,8 +16,19 @@ pub fn region(key: SurfaceKey) -> RegionKey {
 pub enum PortalId {
     /// Canonical border and reverse flag.
     Seam(u64, bool),
+    /// Island-local border identity and reverse flag.
+    IslandSeam(IslandId, u64, bool),
     /// World link and reverse flag.
     Link(OffMeshLinkId, bool),
+}
+impl PortalId {
+    pub(super) fn seam((island, id): SeamKey, reverse: bool) -> Self {
+        if island.0 == 0 {
+            Self::Seam(id, reverse)
+        } else {
+            Self::IslandSeam(island, id, reverse)
+        }
+    }
 }
 /// Regional edge with precise face dependencies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,40 +57,63 @@ struct Region {
     component: usize,
     areas: u64,
     incoming: Vec<PortalId>,
-    outgoing: Vec<PortalId>,
 }
-/// Immutable graph of profile-compatible seams and links open to new agents.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RegionalGraph {
+// Local connectivity, fingerprints and per-face indices never depend on pose.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SurfaceHierarchy {
     nodes: BTreeMap<RegionKey, Region>,
-    // Tile slots and physical face indices are used only for direct label lookup.
     labels: Vec<Vec<usize>>,
-    portals: BTreeMap<PortalId, RegionalPortal>,
-    links: BTreeMap<SurfaceKey, Vec<PortalId>>,
-    pub(in crate::query) products: BTreeMap<TileCoord, [u8; 32]>,
+    products: BTreeMap<TileKey, [u8; 32]>,
+    seams: BTreeMap<PortalId, RegionalPortal>,
 }
-impl RegionalGraph {
-    /// Directed macro edges in canonical order.
-    pub fn portals(&self) -> &BTreeMap<PortalId, RegionalPortal> {
-        &self.portals
+
+// Weak component labels are flattened once at publication for O(1) rejection.
+fn components(count: usize, edges: impl Iterator<Item = (usize, usize)>) -> Vec<usize> {
+    let mut labels: Vec<_> = (0..=count).collect();
+    fn find(labels: &mut [usize], mut i: usize) -> usize {
+        while labels[i] != i {
+            labels[i] = labels[labels[i]];
+            i = labels[i];
+        }
+        i
     }
-    /// Weak component label in this publication. Equality alone does not prove reachability.
-    pub fn component(&self, key: RegionKey) -> Option<usize> {
-        self.nodes.get(&key).map(|n| n.component)
+    for (a, b) in edges {
+        let (a, b) = (find(&mut labels, a), find(&mut labels, b));
+        labels[a.max(b)] = a.min(b);
     }
-    pub(super) fn label_at(&self, slot: u32, face: u32) -> usize {
-        self.labels[slot as usize][face as usize]
+    for i in 0..labels.len() {
+        labels[i] = find(&mut labels, i);
     }
-    /// All mounted regions in logical order.
-    pub fn regions(&self) -> impl Iterator<Item = RegionKey> + '_ {
-        self.nodes.keys().copied()
+    labels
+}
+impl SurfaceHierarchy {
+    fn edge(
+        &self,
+        id: PortalId,
+        from: SurfaceKey,
+        to: SurfaceKey,
+        mut h: CanonicalHasher,
+    ) -> RegionalPortal {
+        for k in [from, to] {
+            h.field(&self.products[&k.tile_key()]);
+        }
+        RegionalPortal {
+            id,
+            from,
+            to,
+            stamp: h.finish(),
+        }
     }
-    pub(super) fn links(&self, key: SurfaceKey) -> impl Iterator<Item = PortalId> + '_ {
-        self.links.get(&key).into_iter().flatten().copied()
+    fn labels_for(&self, edges: &BTreeMap<PortalId, RegionalPortal>) -> Vec<usize> {
+        let component = |k| self.nodes[&region(k)].component;
+        components(
+            self.nodes.len(),
+            edges.values().map(|e| (component(e.from), component(e.to))),
+        )
     }
-    pub(super) fn build<V: SurfacePoint>(root: &NavSnapshot<V>) -> Self {
-        let mut graph = Self::default();
-        for (&coord, tile) in &root.tiles {
+    fn build<V: SurfacePoint>(root: &NavSnapshot<V>) -> Self {
+        let mut surface = Self::default();
+        for (&coord, tile) in root.tiles.iter() {
             let mut h = CanonicalHasher::new("hodox.product.v1");
             // An XY corridor cannot be rebound to an otherwise identical flat XZ mesh.
             h.field(if V::from_xyz(DVec3::Y).xyz().y == 0. {
@@ -87,22 +121,28 @@ impl RegionalGraph {
             } else {
                 b"XYZ"
             });
+            h.field(&root.islands[&coord.0].incarnation.0.to_le_bytes());
             h.tile(tile);
-            graph.products.insert(coord, h.finish());
+            h.field(&root.mounted[&coord].variant.0.to_le_bytes());
+            surface.products.insert(coord, h.finish());
             for (face, area) in tile.areas().iter().enumerate() {
-                let key = tile.key(coord, face as u32);
-                graph.nodes.entry(region(key)).or_default().areas |= 1 << area.index();
+                if root.masked(coord, face as u32) {
+                    continue;
+                }
+                let key = root.key(coord, face as u32);
+                surface.nodes.entry(region(key)).or_default().areas |= 1 << area.index();
             }
         }
-        for (&id, b) in &root.seams {
+        for (&id, b) in root.seams.iter() {
             for reverse in [false, true] {
                 let (coord, (face, side)) = if reverse {
                     (b.tile_b, b.edge_b)
                 } else {
                     (b.tile_a, b.edge_a)
                 };
+                let coord = (id.0, coord);
                 let tile = &root.tiles[&coord];
-                let from = tile.key(coord, face);
+                let from = root.key(coord, face);
                 let f = NavQueryFilter::new(tile.profile(), NavAreaMask::ALL);
                 if let Some(portal) = root.portal(from, side, &f) {
                     // One regional edge represents the union. Refinement enumerates
@@ -110,12 +150,155 @@ impl RegionalGraph {
                     let to = portal.dest;
                     let mut h = CanonicalHasher::new("hodox.border.v1");
                     h.binding(b);
-                    graph.add(PortalId::Seam(id, reverse), from, to, h);
+                    let id = PortalId::seam(id, reverse);
+                    let edge = surface.edge(id, from, to, h);
+                    surface
+                        .nodes
+                        .get_mut(&region(to))
+                        .unwrap()
+                        .incoming
+                        .push(id);
+                    surface.seams.insert(id, edge);
                 }
             }
         }
-        for (&id, link) in &root.resolved {
-            if root.links[&id] != OffMeshLinkPolicy::Open {
+        for (i, node) in surface.nodes.values_mut().enumerate() {
+            node.component = i + 1;
+        }
+        let labels = surface.labels_for(&surface.seams);
+        for node in surface.nodes.values_mut() {
+            node.component = labels[node.component];
+        }
+        for (&(island, coord), tile) in root.tiles.iter() {
+            surface.labels.push(
+                tile.sheets()
+                    .iter()
+                    .map(|&sheet| {
+                        surface
+                            .nodes
+                            .get(&(island, coord, sheet))
+                            .map_or(0, |n| n.component)
+                    })
+                    .collect(),
+            );
+        }
+        surface
+    }
+}
+/// The ordered union of persistent seam portals and dynamic link portals.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PortalDirectory {
+    surface: Arc<SurfaceHierarchy>,
+    external: BTreeMap<PortalId, RegionalPortal>,
+}
+impl PortalDirectory {
+    /// Look up a directed portal.
+    pub fn get(&self, id: &PortalId) -> Option<&RegionalPortal> {
+        match id {
+            PortalId::Link(..) => self.external.get(id),
+            _ => self.surface.seams.get(id),
+        }
+    }
+    /// Total number of directed edges.
+    pub fn len(&self) -> usize {
+        self.surface.seams.len() + self.external.len()
+    }
+    /// Whether there are no directed edges.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Seams followed by links, in portal ID order.
+    pub fn iter(&self) -> impl Iterator<Item = (&PortalId, &RegionalPortal)> {
+        self.into_iter()
+    }
+    /// Directed portal identifiers in canonical order.
+    pub fn keys(&self) -> impl Iterator<Item = &PortalId> {
+        self.iter().map(|(id, _)| id)
+    }
+    /// Directed edges in canonical order.
+    pub fn values(&self) -> impl Iterator<Item = &RegionalPortal> {
+        self.iter().map(|(_, edge)| edge)
+    }
+    /// Whether this directed edge is admitted.
+    pub fn contains_key(&self, id: &PortalId) -> bool {
+        self.get(id).is_some()
+    }
+}
+impl<'a> IntoIterator for &'a PortalDirectory {
+    type Item = (&'a PortalId, &'a RegionalPortal);
+    type IntoIter = core::iter::Chain<
+        alloc::collections::btree_map::Iter<'a, PortalId, RegionalPortal>,
+        alloc::collections::btree_map::Iter<'a, PortalId, RegionalPortal>,
+    >;
+    fn into_iter(self) -> Self::IntoIter {
+        self.surface.seams.iter().chain(&self.external)
+    }
+}
+impl core::ops::Index<&PortalId> for PortalDirectory {
+    type Output = RegionalPortal;
+    fn index(&self, id: &PortalId) -> &RegionalPortal {
+        self.get(id).expect("published portal")
+    }
+}
+/// Immutable graph of profile-compatible seams and admitted links. A world
+/// anchor rebind only replaces the link indices and component remapping.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RegionalGraph {
+    portals: PortalDirectory,
+    incoming: BTreeMap<RegionKey, Vec<PortalId>>,
+    links: BTreeMap<SurfaceKey, Vec<PortalId>>,
+    components: Vec<usize>,
+}
+impl RegionalGraph {
+    /// Whether both graphs retain the exact same local hierarchy.
+    pub fn shares_surface_hierarchy(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.portals.surface, &other.portals.surface)
+    }
+    /// Directed macro edges in canonical order.
+    pub fn portals(&self) -> &PortalDirectory {
+        &self.portals
+    }
+    /// Weak component label in this publication. Equality alone does not prove reachability.
+    pub fn component(&self, key: RegionKey) -> Option<usize> {
+        self.portals
+            .surface
+            .nodes
+            .get(&key)
+            .map(|n| self.components[n.component])
+    }
+    pub(super) fn label_at(&self, slot: u32, face: u32) -> usize {
+        self.components[self.portals.surface.labels[slot as usize][face as usize]]
+    }
+    /// All mounted regions in logical order.
+    pub fn regions(&self) -> impl Iterator<Item = RegionKey> + '_ {
+        self.portals.surface.nodes.keys().copied()
+    }
+    pub(in crate::query) fn product(&self, key: TileKey) -> Option<&[u8; 32]> {
+        self.portals.surface.products.get(&key)
+    }
+    pub(super) fn links(&self, key: SurfaceKey) -> impl Iterator<Item = PortalId> + '_ {
+        self.links.get(&key).into_iter().flatten().copied()
+    }
+    pub(super) fn build<V: SurfacePoint>(root: &NavSnapshot<V>, rebuild_surface: bool) -> Self {
+        let surface = if rebuild_surface {
+            Arc::new(SurfaceHierarchy::build(root))
+        } else {
+            root.graph.portals.surface.clone()
+        };
+        let mut graph = Self {
+            portals: PortalDirectory {
+                surface,
+                external: BTreeMap::new(),
+            },
+            ..Self::default()
+        };
+        for (&id, link) in root.resolved.iter() {
+            if link
+                .faces
+                .iter()
+                .any(|&key| root.masked(key.tile_key(), root.tiles[&key.tile_key()].index(key)))
+                || root.links[&id] != OffMeshLinkPolicy::Open
+            {
                 continue;
             }
             for reverse in [false, true] {
@@ -125,80 +308,46 @@ impl RegionalGraph {
                 let i = usize::from(reverse);
                 let mut h = CanonicalHasher::new("hodox.link.v1");
                 h.resolved_link(link);
-                graph.add(
+                let edge = graph.portals.surface.edge(
                     PortalId::Link(id, reverse),
                     link.faces[i],
                     link.faces[1 - i],
                     h,
                 );
+                graph
+                    .incoming
+                    .entry(region(edge.to))
+                    .or_default()
+                    .push(edge.id);
+                graph.links.entry(edge.from).or_default().push(edge.id);
+                graph.portals.external.insert(edge.id, edge);
             }
         }
-        graph.label();
-        for (&coord, tile) in &root.tiles {
-            let mut labels = Vec::new();
-            for &sheet in tile.sheets() {
-                labels.push(graph.nodes[&(IslandId(0), coord, sheet)].component);
-            }
-            graph.labels.push(labels);
-        }
+        graph.components = graph.portals.surface.labels_for(&graph.portals.external);
         graph
-    }
-    fn add(&mut self, id: PortalId, from: SurfaceKey, to: SurfaceKey, mut h: CanonicalHasher) {
-        for k in [from, to] {
-            h.field(&self.products[&k.tile]);
-        }
-        self.portals.insert(
-            id,
-            RegionalPortal {
-                id,
-                from,
-                to,
-                stamp: h.finish(),
-            },
-        );
-        self.nodes.get_mut(&region(from)).unwrap().outgoing.push(id);
-        self.nodes.get_mut(&region(to)).unwrap().incoming.push(id);
-        if matches!(id, PortalId::Link(..)) {
-            self.links.entry(from).or_default().push(id);
-        }
-    }
-    fn label(&mut self) {
-        let mut todo = Vec::new();
-        for (i, key) in self.regions().collect::<Vec<_>>().into_iter().enumerate() {
-            if self.nodes[&key].component != 0 {
-                continue;
-            }
-            todo.push(key);
-            while let Some(k) = todo.pop() {
-                let node = self.nodes.get_mut(&k).unwrap();
-                if node.component != 0 {
-                    continue;
-                }
-                node.component = i + 1;
-                for id in &node.outgoing {
-                    todo.push(region(self.portals[id].to));
-                }
-                for id in &node.incoming {
-                    todo.push(region(self.portals[id].from));
-                }
-            }
-        }
     }
     pub(super) fn diff(&self, old: &Self) -> Vec<PortalChange> {
         let mut changes = BTreeMap::new();
-        for (&id, &edge) in &old.portals {
-            if !self.portals.contains_key(&id) {
-                changes.insert(id, PortalChange::Removed(edge));
+        let mut compare = |before: &BTreeMap<PortalId, RegionalPortal>,
+                           after: &BTreeMap<PortalId, RegionalPortal>| {
+            for (&id, &edge) in before {
+                if !after.contains_key(&id) {
+                    changes.insert(id, PortalChange::Removed(edge));
+                }
             }
+            for (&id, &edge) in after {
+                let change = match before.get(&id) {
+                    None => PortalChange::Added(edge),
+                    Some(&prior) if prior != edge => PortalChange::Updated(prior, edge),
+                    _ => continue,
+                };
+                changes.insert(id, change);
+            }
+        };
+        if !self.shares_surface_hierarchy(old) {
+            compare(&old.portals.surface.seams, &self.portals.surface.seams);
         }
-        for (&id, &edge) in &self.portals {
-            let change = match old.portals.get(&id) {
-                None => PortalChange::Added(edge),
-                Some(&before) if before != edge => PortalChange::Updated(before, edge),
-                _ => continue,
-            };
-            changes.insert(id, change);
-        }
+        compare(&old.portals.external, &self.portals.external);
         changes.into_values().collect()
     }
 }
@@ -211,15 +360,18 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
     }
     pub(super) fn allowed(&self, key: SurfaceKey, f: &NavQueryFilter) -> bool {
-        let tile = &self.tiles[&key.tile];
-        tile.profile() == f.profile && f.areas.contains(tile.areas()[tile.index(key) as usize])
+        let tile = &self.tiles[&key.tile_key()];
+        let face = tile.index(key);
+        !self.masked(key.tile_key(), face)
+            && tile.profile() == f.profile
+            && f.areas.contains(tile.areas()[face as usize])
     }
     pub(super) fn admits(&self, id: PortalId, f: &NavQueryFilter) -> bool {
         let e = self.graph.portals[&id];
         self.allowed(e.from, f)
             && self.allowed(e.to, f)
             && match id {
-                PortalId::Seam(..) => true,
+                PortalId::Seam(..) | PortalId::IslandSeam(..) => true,
                 PortalId::Link(link, _) => f.areas.contains(self.resolved[&link].desc.area),
             }
     }
@@ -236,8 +388,8 @@ impl<V: SurfacePoint> NavSnapshot<V> {
     ) -> Result<usize, SearchOutcome> {
         queue.clear();
         for key in [start, goal] {
-            let node = self.graph.nodes.get(&key).ok_or(Unknown)?;
-            if self.tiles[&key.1].profile() != f.profile || node.areas & f.areas.0 == 0 {
+            let node = self.graph.portals.surface.nodes.get(&key).ok_or(Unknown)?;
+            if self.tiles[&(key.0, key.1)].profile() != f.profile || node.areas & f.areas.0 == 0 {
                 return Err(Unknown);
             }
         }
@@ -251,7 +403,11 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             if !full && key == start {
                 return Ok(i);
             }
-            for &id in &self.graph.nodes[&key].incoming {
+            for &id in self.graph.portals.surface.nodes[&key]
+                .incoming
+                .iter()
+                .chain(self.graph.incoming.get(&key).into_iter().flatten())
+            {
                 if self.admits(id, f) {
                     queue.add(region(self.graph.portals[&id].from), Some(i))?;
                 }

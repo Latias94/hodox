@@ -90,7 +90,14 @@ impl CanonicalHasher {
             NavTraversalKind::Surface => self.field(&[0]),
             NavTraversalKind::OffMesh(tag) => self.field(&tag.to_le_bytes()),
         }
-        for (key, point) in link.faces.into_iter().zip(link.points) {
+        for anchor in link.anchors {
+            let island = anchor.parts().0;
+            self.field(&[island.is_some() as u8]);
+            if let Some(id) = island {
+                self.number(id.0);
+            }
+        }
+        for (key, point) in link.faces.into_iter().zip(link.local_points) {
             self.key(key);
             self.point(point);
         }
@@ -109,11 +116,37 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         ] {
             h.number(v);
         }
+        h.number(self.islands.len() as u64);
+        for (&id, r) in self.islands.iter() {
+            h.number(id.0);
+            h.number(r.incarnation.0);
+            h.number(r.pose_revision.0);
+            h.point(r.pose.translation);
+            h.scalar(r.pose.yaw_rad);
+        }
+        h.number(self.retired.len() as u64);
+        for (id, inc) in self.retired.iter() {
+            h.number(id.0);
+            h.number(inc.0);
+        }
         h.number(self.tiles.len() as u64);
-        for (&coord, t) in &self.tiles {
-            h.coord(coord);
+        for (&coord, t) in self.tiles.iter() {
+            h.number(coord.0.0);
+            h.coord(coord.1);
             h.tile(t);
-            if let Some(owner) = self.owners.get(&coord) {
+            let mounted = &self.mounted[&coord];
+            h.number(mounted.variant.0.into());
+            h.field(&[mounted.overlay as u8]);
+            let package = &mounted.package;
+            if mounted.variant.0 != 0 || mounted.overlay {
+                h.tile(&package.base);
+            }
+            h.number(package.variants.len() as u64);
+            for (&variant, product) in &package.variants {
+                h.number(variant.0.into());
+                h.tile(product);
+            }
+            if let Some(owner) = package.owner {
                 h.field(&[1]);
                 h.number(owner.region);
                 h.number(owner.instance);
@@ -123,17 +156,71 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             }
         }
         h.number(self.seams.len() as u64);
-        for b in self.seams.values() {
+        for (&(island, _), b) in self.seams.iter() {
+            h.number(island.0);
             h.binding(b);
         }
         h.number(self.links.len() as u64);
-        for (&id, &policy) in &self.links {
+        for (&id, &policy) in self.links.iter() {
             h.number(id.0);
             h.field(&[policy as u8]);
             let link = self.resolved.get(&id);
-            h.field(&[link.is_some() as u8]);
-            if let Some(l) = link {
+            let dormant = self.dormant.get(&id);
+            h.field(&[link.is_some() as u8, dormant.is_some() as u8]);
+            if let Some(l) = link.or(dormant) {
                 h.resolved_link(l);
+            }
+        }
+        h.number(self.obstacles.len() as u64);
+        for (&id, o) in self.obstacles.iter() {
+            h.number(id.0);
+            h.point(o.min);
+            h.point(o.max);
+            h.scalar(o.padding);
+            h.field(&[o.active as u8]);
+        }
+        h.number(self.masks.len() as u64);
+        for (&coord, faces) in self.masks.iter() {
+            h.number(coord.0.0);
+            h.coord(coord.1);
+            h.number(faces.len() as u64);
+            for &face in faces.iter() {
+                h.number(face.into());
+            }
+        }
+        h.number(self.next_group);
+        h.number(self.dirty.len() as u64);
+        for (&(island, coord), p) in self.dirty.iter() {
+            h.number(island.0);
+            h.coord(coord);
+            h.number(p.group.0);
+            h.number(p.first);
+            h.field(&[p.staged.is_some() as u8]);
+            if let Some(tile) = &p.staged {
+                h.tile(tile);
+            }
+        }
+        h.field(&[self.provisional.is_some() as u8]);
+        if let Some(gate) = &self.provisional {
+            // The visible fields above are the exact cancellation root.
+            h.field(&gate.after.digest(domain));
+            h.number(gate.changes.moved.len() as u64);
+            for id in &gate.changes.moved {
+                h.number(id.0);
+            }
+            h.number(gate.changes.tile_keys.len() as u64);
+            for &(island, c) in &gate.changes.tile_keys {
+                h.number(island.0);
+                h.coord(c);
+            }
+            h.number(gate.changes.links.len() as u64);
+            for id in &gate.changes.links {
+                h.number(id.0);
+            }
+            h.number(gate.policies.len() as u64);
+            for &(id, p) in &gate.policies {
+                h.number(id.0);
+                h.field(&[p as u8]);
             }
         }
         h.finish()

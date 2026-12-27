@@ -130,6 +130,7 @@ fn at([a, b]: [DVec3; 2], [u, v]: [f64; 2]) -> DVec3 {
     a * u + b * v
 }
 fn run<V: SurfacePoint>(
+    pose: IslandPose<V>,
     start: DVec3,
     visits: &[Visit],
     goal: DVec3,
@@ -137,6 +138,7 @@ fn run<V: SurfacePoint>(
     hulls: &mut Hulls,
     out: &mut Vec<NavPathStep<V>>,
 ) -> Work {
+    let begin = out.len();
     surface(out, start)?;
     hulls.string(start, visits, goal, budget)?;
     let mut first = 0;
@@ -174,9 +176,16 @@ fn run<V: SurfacePoint>(
         first = last;
         from = corner.point;
     }
-    surface(out, goal)
+    surface(out, goal)?;
+    for step in &mut out[begin..] {
+        if let NavPathStep::Surface(point) = step {
+            *point = pose.local_to_world(*point);
+        }
+    }
+    Ok(())
 }
 pub(super) fn pull<V: SurfacePoint>(
+    root: &NavSnapshot<V>,
     corridor: &PathCorridor,
     budget: &mut QueryBudget,
     hulls: &mut Hulls,
@@ -186,6 +195,7 @@ pub(super) fn pull<V: SurfacePoint>(
     if corridor.visits.len() > hulls.corners.capacity() {
         return Err(ScratchTooSmall);
     }
+    let mut pose = root.frame(first.key.island);
     let mut start = first.entry;
     let mut begin = 0;
     for (i, v) in rest.iter().enumerate() {
@@ -199,22 +209,31 @@ pub(super) fn pull<V: SurfacePoint>(
         }) = v.crossing
         {
             budget.charge()?;
-            run(start, &rest[begin..i], a, budget, hulls, out)?;
+            run(pose, start, &rest[begin..i], a, budget, hulls, out)?;
             push(
                 out,
                 NavPathStep::OffMeshLink {
                     id,
-                    start: V::from_xyz(a),
-                    end: V::from_xyz(b),
+                    start: pose.local_to_world(V::from_xyz(a)),
+                    end: root.frame(v.key.island).local_to_world(V::from_xyz(b)),
                     traversal,
                     tag,
                 },
             )?;
+            pose = root.frame(v.key.island);
             start = b;
             begin = i + 1;
         }
     }
-    run(start, &rest[begin..], corridor.goal, budget, hulls, out)
+    run(
+        pose,
+        start,
+        &rest[begin..],
+        corridor.goal,
+        budget,
+        hulls,
+        out,
+    )
 }
 impl<V: SurfacePoint> NavQuery<'_, V> {
     /// Revalidate and string-pull the remaining suffix into a preallocated vector.
@@ -229,7 +248,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         if !corridor.check(None, self.0) {
             return Invalidated;
         }
-        match pull(corridor, &mut budget, &mut scratch.hulls, out) {
+        match pull(&self.0.root, corridor, &mut budget, &mut scratch.hulls, out) {
             Ok(()) => Complete,
             Err(e) => {
                 out.clear();

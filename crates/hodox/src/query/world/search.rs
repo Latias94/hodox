@@ -30,13 +30,13 @@ impl Transition {
 impl<V: SurfacePoint> NavSnapshot<V> {
     pub(super) fn anchor(&self, p: V, f: &NavQueryFilter) -> Option<projection::Anchor<V>> {
         let ext = V::from_xyz(DVec3::new(0., f.profile.max_climb(), 0.));
-        self.nearest(p, ext, Some(f), true)
+        self.nearest(p, ext, Some(f), true, None)
     }
     fn face_cost(&self, key: SurfaceKey, f: &NavQueryFilter) -> f64 {
-        let t = &self.tiles[&key.tile];
+        let t = &self.tiles[&key.tile_key()];
         f.effective_cost(t.areas()[t.index(key) as usize], t.cooked_costs())
     }
-    fn link_cost(&self, coord: TileCoord, id: OffMeshLinkId, f: &NavQueryFilter) -> f64 {
+    fn link_cost(&self, coord: TileKey, id: OffMeshLinkId, f: &NavQueryFilter) -> f64 {
         let d = self.resolved[&id].desc;
         d.cost_multiplier * f.effective_cost(d.area, self.tiles[&coord].cooked_costs())
     }
@@ -51,7 +51,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             if let PortalId::Link(link, _) = id
                 && self.admits(id, f)
             {
-                scale = scale.min(self.link_cost(edge.from.tile, link, f));
+                scale = scale.min(self.link_cost(edge.from.tile_key(), link, f));
             }
         }
         scale
@@ -64,8 +64,8 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         interval_index: usize,
     ) -> Transition {
         let dest = portal.dest;
-        let a = &self.tiles[&source.tile];
-        let b = &self.tiles[&dest.tile];
+        let a = &self.tiles[&source.tile_key()];
+        let b = &self.tiles[&dest.tile_key()];
         let face = a.index(source);
         let other = b.index(dest);
         let [lo, hi] = portal.intervals[interval_index];
@@ -89,7 +89,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 binding.edge_b
             };
             incoming = ends(b.points(other), edge.1, !portal.reverse);
-            self.graph.portals()[&PortalId::Seam(id, portal.reverse)]
+            self.graph.portals()[&PortalId::seam(id, portal.reverse)]
         });
         let crease = a.normal(face) != b.normal(other)
             || a.uncertain_plane(face)
@@ -120,8 +120,9 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             via: Some(self.graph.portals()[&PortalId::Link(id, reverse)]),
             crossing: Crossing::Link {
                 id,
-                start: link.points[i].xyz(),
-                end: link.points[1 - i].xyz(),
+                start: link.local_points[i].xyz(),
+                end: link.local_points[1 - i].xyz(),
+                world: [link.points[i].xyz(), link.points[1 - i].xyz()],
                 traversal: d.traversal,
                 tag: d.tag,
                 policy: self.links[&id],
@@ -210,7 +211,12 @@ impl<V: SurfacePoint> Planner<'_, V> {
                 true,
             )?;
         }
-        let scale = root.lower_bound(f);
+        // The single-frame bound cannot compare positions in different frames.
+        let scale = if root.islands.len() > 1 {
+            0.
+        } else {
+            root.lower_bound(f)
+        };
         let heuristic = |p| {
             let bound = distance(p, self.target) * scale;
             // Leave room for rounding in the sum of short discounted edges.
@@ -254,17 +260,24 @@ impl<V: SurfacePoint> Planner<'_, V> {
                 )?;
             }
             if self.partial {
-                let tile = &root.tiles[&key.tile];
+                let tile = &root.tiles[&key.tile_key()];
                 let face = tile.index(key);
                 let tri = tile.points(face).map(V::xyz);
+                let local_target = if key.island == self.goal.island {
+                    self.target
+                } else {
+                    root.frame(key.island)
+                        .world_to_local(V::from_xyz(root.world(self.goal.island, self.target)))
+                        .xyz()
+                };
                 if let Some(p) = projection::closest(
-                    self.target,
+                    local_target,
                     tri,
                     tile.normal(face),
                     DVec3::splat(f64::NEG_INFINITY),
                     DVec3::splat(f64::INFINITY),
                 ) {
-                    let rank = (distance(p, self.target), walk(p), state.key);
+                    let rank = (distance(p, local_target), walk(p), state.key);
                     if fallback.as_ref().is_none_or(|(old, _)| rank < *old) {
                         fallback = Some((
                             rank,
@@ -284,10 +297,16 @@ impl<V: SurfacePoint> Planner<'_, V> {
                 }
                 let [a, b] = edge.anchors();
                 let rate = match edge.key.1 {
-                    Arrival::Link(id, _) => root.link_cost(key.tile, id, f),
+                    Arrival::Link(id, _) => root.link_cost(key.tile_key(), id, f),
                     _ => unit,
                 };
-                let cost = walk(a) + distance(a, b) * rate;
+                let span = match edge.crossing {
+                    Crossing::Link {
+                        world: [from, to], ..
+                    } if key.island != edge.key.0.island => distance(from, to),
+                    _ => distance(a, b),
+                };
+                let cost = walk(a) + span * rate;
                 open.relax(edge.key, b, cost, heuristic(b), Some(i))?;
             }
         }
@@ -319,7 +338,7 @@ impl<V: SurfacePoint> Planner<'_, V> {
         out.corridor.index_products(|coord| {
             (
                 self.root.tiles[&coord].epoch(),
-                self.root.graph.products[&coord],
+                *self.root.graph.product(coord).unwrap(),
             )
         })?;
         out.cost = solution.cost;
@@ -328,7 +347,7 @@ impl<V: SurfacePoint> Planner<'_, V> {
     }
 }
 impl<V: SurfacePoint> NavQuery<'_, V> {
-    /// Plan between locally projected points. The cost uses the midpoint of each
+    /// Plan between world positions. The cost uses the midpoint of each
     /// permitted span. Walking and vertical steps use the source face rate. Links
     /// use the departure tile's link-area rate times the authored multiplier.
     /// Pass a `QueryBudget` for exact search
@@ -376,6 +395,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             let solution = plan.solve(from, p, &mut budget, scratch)?;
             plan.reconstruct(&solution, &scratch.frontier, &mut scratch.route, out)?;
             funnel::pull(
+                root,
                 &out.corridor,
                 &mut budget,
                 &mut scratch.hulls,

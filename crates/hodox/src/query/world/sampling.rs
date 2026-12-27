@@ -50,7 +50,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         let mut chosen = None;
         let mut total = 0.;
         for &(key, _) in &queue.items {
-            let tile = &self.0.root.tiles[&key.tile];
+            let tile = &self.0.root.tiles[&key.tile_key()];
             let area = tile.triangle_areas()[tile.index(key) as usize];
             total += area;
             if rng.unit() * total < area {
@@ -60,7 +60,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         let Some(key) = chosen else {
             return Ok(None);
         };
-        let tile = &self.0.root.tiles[&key.tile];
+        let tile = &self.0.root.tiles[&key.tile_key()];
         let face = tile.index(key);
         let [a, b, c] = tile.points(face).map(V::xyz);
         let s = sqrt_f64(rng.unit());
@@ -71,12 +71,12 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             .root
             .tiles
             .keys()
-            .position(|&k| k == key.tile)
+            .position(|&k| k == key.tile_key())
             .unwrap();
         Ok(Some(SurfaceProjection {
             key,
             poly: self.0.bind(slot as u32, face),
-            point,
+            point: self.0.root.frame(key.island).local_to_world(point),
             distance_squared: 0.,
             area: tile.areas()[face as usize],
         }))
@@ -92,9 +92,9 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         let q = &mut scratch.samples;
         self.reachable(start, f, QueryBudget(u32::MAX), q)?;
         let root = &self.0.root;
-        for (&coord, tile) in &root.tiles {
+        for (&coord, tile) in root.tiles.iter() {
             let missing = (0..tile.triangles().len() as u32)
-                .map(|face| tile.key(coord, face))
+                .map(|face| root.key(coord, face))
                 .filter(|&key| root.allowed(key, f) && q.index(key).is_none())
                 .min();
             if missing.is_some() {

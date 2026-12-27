@@ -5,6 +5,11 @@
 
 extern crate alloc;
 
+pub mod cow;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub mod dynamic;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub use dynamic::*;
 pub mod filter;
 pub mod hash;
 pub mod identity;
@@ -16,10 +21,12 @@ pub mod wire;
 pub use query::*;
 
 #[cfg(any(feature = "2d", feature = "3d"))]
+pub mod island;
+#[cfg(any(feature = "2d", feature = "3d"))]
 pub mod link;
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub mod spatial;
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub mod surface;
 #[cfg(any(feature = "2d", feature = "3d"))]
-pub use {link::*, surface::*};
+pub use {island::*, link::*, surface::*};
