@@ -1,5 +1,6 @@
 //! Safety masks and private work share the snapshot, never the query scratch.
 use super::*;
+use crate::carve::{CarveBudget, StepCarveReport, carve_dirty_tile};
 use alloc::collections::BTreeSet;
 use transaction::advance;
 
@@ -29,6 +30,23 @@ pub(super) fn intrudes<V: SurfacePoint>(tile: &NavTile<V>, o: DynamicObstacle<V>
         blocked |= overlap::intersects(tile.points(i).map(V::xyz), lo, hi, true);
     });
     blocked
+}
+
+impl<V: SurfacePoint> NavTile<V> {
+    pub(crate) fn overlaps_carve_obstacle(&self, obstacle: DynamicObstacle<V>) -> bool {
+        overlaps(self, obstacle, |_| {})
+    }
+
+    pub(crate) fn intrudes_carve_obstacle(&self, obstacle: DynamicObstacle<V>) -> bool {
+        intrudes(self, obstacle)
+    }
+
+    pub(crate) fn validate_carve_clearance(
+        &self,
+        tile: &mut Arc<Self>,
+    ) -> Result<(), TransactionError> {
+        validation::check_clearance(self, tile)
+    }
 }
 
 impl<V: SurfacePoint> NavSnapshot<V> {
@@ -357,6 +375,73 @@ impl<V: SurfacePoint> NavWorld<V> {
         budget: usize,
         mut build: impl FnMut(DirtyTile<'_, V>) -> R,
     ) -> Result<Vec<DirtyPublication>, TransactionError> {
+        self.step_queue(tick, budget, false, |_, input| build(input).into())
+            .map(|report| report.publications)
+    }
+
+    /// Rebuild up to `max_tiles` from their immutable selections using Tier 1 carving.
+    /// Defaults to the next topology revision as the logical tick.
+    pub fn step_tier1_carving(
+        &mut self,
+        max_tiles: usize,
+        carve_budget: CarveBudget,
+    ) -> Result<StepCarveReport, TransactionError> {
+        self.step_tier1_carving_at(
+            self.root.topology.0.saturating_add(1),
+            max_tiles,
+            carve_budget,
+        )
+    }
+
+    /// Service Tier 1 work at an explicit host tick. An unsafe or over-budget
+    /// carve defers its group without preventing independent groups from publishing.
+    pub fn step_tier1_carving_at(
+        &mut self,
+        tick: u64,
+        max_tiles: usize,
+        carve_budget: CarveBudget,
+    ) -> Result<StepCarveReport, TransactionError> {
+        let mut failures = BTreeSet::new();
+        let mut report = self.step_queue(tick, max_tiles, true, |root, input| {
+            let (island, coord) = input.key;
+            let seams = root.seams.iter().filter_map(|(&(owner, _), binding)| {
+                if owner != island {
+                    return None;
+                }
+                let peer = if binding.tile_a == coord {
+                    binding.tile_b
+                } else if binding.tile_b == coord {
+                    binding.tile_a
+                } else {
+                    return None;
+                };
+                Some((
+                    binding,
+                    root.mounted.get(&(island, peer))?.selected().as_ref(),
+                ))
+            });
+            let group = input.group;
+            match carve_dirty_tile(input, seams, carve_budget) {
+                Ok(replacement) => BuildStepResult::Ready(replacement),
+                Err(_) => {
+                    failures.insert(group);
+                    BuildStepResult::Deferred
+                }
+            }
+        })?;
+        report.deferred.extend(failures);
+        report.deferred.sort_unstable();
+        report.deferred.dedup();
+        Ok(report)
+    }
+
+    fn step_queue(
+        &mut self,
+        tick: u64,
+        budget: usize,
+        defer_invalid_geometry: bool,
+        mut build: impl FnMut(&NavSnapshot<V>, DirtyTile<'_, V>) -> BuildStepResult<V>,
+    ) -> Result<StepCarveReport, TransactionError> {
         // Never lose the output of an earlier group if a later validation fails.
         let mut batch = Self {
             root: self.capture(),
@@ -371,7 +456,7 @@ impl<V: SurfacePoint> NavWorld<V> {
                 break;
             };
             let (group, coord) = (input.group, input.key.1);
-            let tile = match build(input).into() {
+            let tile = match build(&batch.root, input) {
                 BuildStepResult::Ready(t) => t,
                 BuildStepResult::Deferred => {
                     deferred.insert(group);
@@ -379,21 +464,37 @@ impl<V: SurfacePoint> NavWorld<V> {
                 }
                 BuildStepResult::BudgetExhausted => break,
             };
-            remaining -= 1;
-            if let Some((changes, delta)) = batch.stage_tile_replacement(
-                &batch.issue_publication_token(),
-                group,
-                coord,
-                tile,
-            )? {
-                published.push(DirtyPublication {
-                    tick,
-                    changes,
-                    delta,
-                });
+            match batch.stage_tile_replacement(&batch.issue_publication_token(), group, coord, tile)
+            {
+                Ok(publication) => {
+                    remaining -= 1;
+                    if let Some((changes, delta)) = publication {
+                        published.push(DirtyPublication {
+                            tick,
+                            changes,
+                            delta,
+                        });
+                    }
+                }
+                Err(
+                    TransactionError::InvalidOverlay
+                    | TransactionError::Surface(
+                        SurfaceError::InvalidSeam | SurfaceError::DuplicateSeam,
+                    ),
+                ) if defer_invalid_geometry => {
+                    deferred.insert(group);
+                }
+                Err(error) => return Err(error),
             }
         }
         *self = batch;
-        Ok(published)
+        Ok(StepCarveReport {
+            publications: published,
+            deferred: if defer_invalid_geometry {
+                deferred.into_iter().collect()
+            } else {
+                Vec::new()
+            },
+        })
     }
 }
