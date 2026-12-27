@@ -26,6 +26,13 @@ id!(OffMeshLinkId, u64, "World-local link identity.");
 id!(TopologyRevision, u64, "Revision of the surface topology.");
 id!(PoseRevision, u64, "Revision of spatial transforms.");
 id!(AdmissionRevision, u64, "Revision of traversal rules.");
+id!(
+    TileVariantId,
+    u16,
+    "Package-local selection; zero denotes the mounted base."
+);
+id!(ObstacleId, u64, "Caller-assigned stable obstacle identity.");
+id!(CoupledGroupId, u64, "Coupled rebuild input revision.");
 
 /// Signed tile grid coordinates in canonical axis order.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

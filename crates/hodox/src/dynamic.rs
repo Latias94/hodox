@@ -3,13 +3,7 @@ use crate::{NavTile, SurfacePoint, TileOwner, cow::PagedCowMap, identity::*};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use verim::DVec3;
 
-/// Package-local selection. Zero denotes the mounted base.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TileVariantId(pub u16);
-
-/// Caller-assigned stable obstacle identity. No global allocation order is involved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ObstacleId(pub u64);
+pub use crate::identity::{CoupledGroupId, ObstacleId, TileVariantId};
 
 /// A base product and its nonzero prebaked alternatives.
 #[derive(Debug, Clone, PartialEq)]
@@ -128,9 +122,6 @@ pub type DynamicObstacle3d = DynamicObstacle<DVec3>;
 
 /// Logical key for work scheduling, ordered by island then local coordinates.
 pub type TileKey = (IslandId, TileCoord);
-/// A coupled input revision. Every superseding edit issues a new group identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct CoupledGroupId(pub u64);
 
 /// One work unit. Builders always receive the selected immutable input, never the previous carve.
 #[derive(Debug)]

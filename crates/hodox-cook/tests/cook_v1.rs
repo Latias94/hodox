@@ -217,13 +217,8 @@ fn link() -> AuthoredLink {
     }
 }
 fn products<const D: usize>(mut b: CookedBundle<D>) -> CookedBundle<D> {
-    b.profiles.push(ProfileProduct {
-        profile: AgentProfile::new(0.5, 2., 1., 1.).unwrap(),
-        wall_clearance: WallClearanceConvention::ErodedAgentCenter,
-    });
-    for (mut k, mut t) in b.tiles.clone() {
+    for (mut k, t) in b.tiles.clone() {
         k.variant = TileVariantId(7);
-        t.profile_index = 1;
         b.tiles.insert(k, t);
     }
     for (id, mut s) in b.seams.clone() {
@@ -258,6 +253,17 @@ fn canonical_bundles_and_reference_checks() {
     assert_eq!(b.encode(), Err(CookError::InvalidSeam));
     let mut b = rect().compile(grid()).unwrap();
     b.tiles.get_mut(&TileKey::default()).unwrap().profile_index = 1;
+    assert_eq!(b.encode(), Err(CookError::InvalidReference));
+    let mut b = products(rect().compile(grid()).unwrap());
+    b.profiles.push(ProfileProduct {
+        profile: AgentProfile::new(0.5, 2., 1., 1.).unwrap(),
+        wall_clearance: WallClearanceConvention::ErodedAgentCenter,
+    });
+    let alternative = TileKey {
+        variant: TileVariantId(7),
+        ..TileKey::default()
+    };
+    b.tiles.get_mut(&alternative).unwrap().profile_index = 1;
     assert_eq!(b.encode(), Err(CookError::InvalidReference));
 }
 
@@ -405,10 +411,10 @@ fn v1_wire_fingerprints() {
     assert_eq!(
         hashes.map(|h| alloc::format!("{h}")),
         [
-            "add0c014090d7b5dc17ebe311ea5dc1c6aed283ecbd0ab9d7c56a99a04195dc1",
-            "8b45071271f02b02783c7fb56918818f473712bf2a7a9c14c33470b7197e2996",
-            "1e2cefb2aabf19314c231eba935d2eadf3e2a119d9eea51329f545be4d2c5771",
-            "bee87eceb97a1a0e0b3a52dcc030ebbc3635967e5a39748020c7a54234deebbb",
+            "fea0f15d9adab8d749062c11f0ee9311d6c77e86bfe99b8ef6cbea3090571ce2",
+            "0bfab01922ccd062f76f6589a2e55a4e228c8b66fd837e8959a8a434f7bb1acf",
+            "5cc964796b7209f0a5a4b0a89ab7247c6d32e304700dfee96dd19c253f334ece",
+            "9dd93a31b8e673a0e002da011736702953c862fe43946ee64c0c8b6d3eb730c1",
         ]
     );
 }
@@ -491,12 +497,15 @@ fn budget_covers_map_nodes_and_transient_seam_set() {
         + leaf::<u64, CookedSeam>()
         + leaf::<(TileKey, (u32, u8)), ()>();
     assert!(budget.used() >= minimum as u64);
-    let mut cp = PortableCheckpoint::default();
-    cp.seam_masks.extend((0..12).map(|i| (i, 1)));
+    let mut cp = state();
+    cp.seam_masks
+        .extend((0..12).map(|part| ((IslandId(0), 30), part)));
     let bytes = cp.encode().unwrap();
     let mut budget = BinaryBudget::default();
     PortableCheckpoint::decode_with_budget(&bytes, &mut budget).unwrap();
     assert!(
-        budget.used() >= (bytes.len() + 3 * leaf::<u64, u64>() + 12 * size_of::<usize>()) as u64
+        budget.used()
+            >= (bytes.len() + 3 * leaf::<(PortableSeamKey, u32), ()>() + 12 * size_of::<usize>())
+                as u64
     );
 }

@@ -2,7 +2,12 @@
 //! (u8 tag, u64 length) entries and tightly packed bodies in ascending tag order.
 //! Integers are little endian. Collection counts are u64, including on Wasm.
 use crate::{BinaryBudget, CookError, CookedEnvelope};
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    vec::Vec,
+};
 use hodox::{
     filter::*,
     identity::*,
@@ -127,6 +132,9 @@ pub(crate) struct Reader<'a, 'b> {
     budget: &'b mut BinaryBudget,
 }
 impl<'a> Reader<'a, '_> {
+    pub(crate) fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.budget.charge(bytes as u64).map_err(Into::into)
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let (head, tail) = self.bytes.split_at_checked(n).ok_or(WireError::Truncated)?;
         self.bytes = tail;
@@ -174,7 +182,38 @@ macro_rules! integer {
         }
     )*};
 }
-integer!(u8, u32, i32, u64);
+integer!(u8, u16, u32, i32, u64);
+impl<T: Wire> Wire for Box<T> {
+    const MIN_BYTES: usize = T::MIN_BYTES;
+    fn write(&self, out: &mut Vec<u8>) {
+        self.as_ref().write(out)
+    }
+    fn read(reader: &mut Reader<'_, '_>) -> Result<Self> {
+        reader.charge(size_of::<T>())?;
+        Ok(Box::new(T::read(reader)?))
+    }
+}
+impl<T: Wire + Ord> Wire for BTreeSet<T> {
+    const MIN_BYTES: usize = 8;
+    fn write(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).write(out);
+        for value in self {
+            value.write(out);
+        }
+    }
+    fn read(reader: &mut Reader<'_, '_>) -> Result<Self> {
+        let count = reader.count::<T>(tree_bytes::<(T, ())>)?;
+        let mut values = Self::new();
+        for _ in 0..count {
+            let value = T::read(reader)?;
+            if values.last().is_some_and(|prior| prior >= &value) {
+                return Err(CookError::NonCanonical);
+            }
+            values.insert(value);
+        }
+        Ok(values)
+    }
+}
 impl Wire for f64 {
     const MIN_BYTES: usize = 8;
     fn write(&self, out: &mut Vec<u8>) {
@@ -318,14 +357,15 @@ macro_rules! ids {
         }
     )*};
 }
-use crate::TileVariantId;
 ids!(
     IslandId: u64,
     IslandIncarnation: u64,
     SurfaceSheetId: u32,
     LogicalFaceId: u64,
     OffMeshLinkId: u64,
-    TileVariantId: u64,
+    TileVariantId: u16,
+    ObstacleId: u64,
+    CoupledGroupId: u64,
     TileEpoch: u64,
     TopologyRevision: u64,
     PoseRevision: u64,

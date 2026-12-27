@@ -5,9 +5,7 @@ use hodox::{
     filter::*, identity::*, math::is_canonical_finite_f64 as finite, seam::*, wire::WireProtocol,
 };
 
-/// Stable selection within an island tile.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TileVariantId(pub u64);
+pub use hodox::identity::{CoupledGroupId, ObstacleId, TileVariantId};
 /// Product location in the tile directory.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TileKey {
@@ -178,6 +176,7 @@ impl Wire for SeamProvenance {
     }
     fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
         match <(u8, u64)>::read(r)? {
+            (0, 0) => Ok(Self::None),
             (1, id) => Ok(Self::SharedSourceEdge(id)),
             (2, id) => Ok(Self::ContinuousSourceFace(id)),
             (3, id) => Ok(Self::ExplicitBorderContract(id)),

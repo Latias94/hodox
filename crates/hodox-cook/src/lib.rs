@@ -15,7 +15,9 @@
 //!
 //! * HODXBN tags 1–5 hold dimension/grid/flags, profiles, tiles, seams and
 //!   links. Flag bit zero selects the optional debug string table at tag 6.
-//! * HODXCP tags 1–9 follow the field order of [`PortableCheckpoint`].
+//! * HODXCP tags 1–11 follow the field order of [`PortableCheckpoint`].
+//!   The optional candidate stores the same ordered fields inline, with no
+//!   section directory and a mandatory absent candidate flag of its own.
 //! * HODXDL tag 1 holds the base and target digests. Remaining tags are the
 //!   checkpoint tags plus one, omitting sections without changes.
 //!
@@ -34,6 +36,10 @@ use alloc::vec::Vec;
 use hodox::wire::{EnvelopeHeader, WireError, WireProtocol};
 
 pub use hodox::wire::{BinaryBudget, BinaryLimits};
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub mod bridge;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub use bridge::*;
 pub mod bundle;
 pub mod checkpoint;
 mod codec;
@@ -70,6 +76,11 @@ pub enum CookError {
     BaseDigestMismatch,
     /// Reconstructed state does not match the declared target.
     TargetDigestMismatch,
+    /// Checkpoint was captured against a different stripped bundle.
+    BundleDigestMismatch,
+    /// The bound logical state violates a runtime invariant.
+    #[cfg(any(feature = "2d", feature = "3d"))]
+    World(hodox::TransactionError),
     /// Compact output would change a protected property.
     QuantizationLoss(QuantizationLoss),
     /// HODX framing or budget failure.
@@ -79,6 +90,12 @@ pub enum CookError {
 impl From<WireError> for CookError {
     fn from(error: WireError) -> Self {
         Self::Wire(error)
+    }
+}
+#[cfg(any(feature = "2d", feature = "3d"))]
+impl From<hodox::TransactionError> for CookError {
+    fn from(error: hodox::TransactionError) -> Self {
+        Self::World(error)
     }
 }
 

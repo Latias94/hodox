@@ -120,6 +120,16 @@ impl<const D: usize> CookedBundle<D> {
             }
         }
         for (&key, tile) in &self.tiles {
+            let base = self
+                .tiles
+                .get(&TileKey {
+                    variant: TileVariantId(0),
+                    ..key
+                })
+                .ok_or(CookError::InvalidReference)?;
+            if base.profile_index != tile.profile_index {
+                return Err(CookError::InvalidReference);
+            }
             let p = self
                 .profiles
                 .get(tile.profile_index as usize)

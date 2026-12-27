@@ -1,10 +1,17 @@
 //! HODXDL v1 carries only changed sections. Within a map, a present value
 //! replaces or inserts one logical record and a tombstone removes it.
-use crate::{AuthoredLink, BinaryBudget, BinaryLimits, CookError, checkpoint::*, codec::*};
-use alloc::{collections::BTreeMap, vec::Vec};
+use crate::{
+    BinaryBudget, BinaryLimits, CookError,
+    checkpoint::{validation::*, *},
+    codec::*,
+};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 use hodox::{
-    filter::OffMeshLinkPolicy, identity::*, math::is_canonical_finite_f64 as finite,
-    wire::WireProtocol,
+    identity::*, math::is_canonical_finite_f64 as finite, seam::SeamBinding, wire::WireProtocol,
 };
 
 /// Sparse world fields. Each origin coordinate is independently replaceable.
@@ -24,8 +31,8 @@ pub struct MetadataDelta {
     pub admission: Option<AdmissionRevision>,
     /// Updated link allocator.
     pub next_link_id: Option<u64>,
-    /// Updated obstacle allocator.
-    pub next_obstacle_id: Option<u64>,
+    /// Updated coupled group allocator.
+    pub next_group: Option<u64>,
     /// Updated streaming status.
     pub connectivity_complete: Option<bool>,
 }
@@ -38,7 +45,7 @@ record!(
     pose: Option<PoseRevision>,
     admission: Option<AdmissionRevision>,
     next_link_id: Option<u64>,
-    next_obstacle_id: Option<u64>,
+    next_group: Option<u64>,
     connectivity_complete: Option<bool>,
 );
 fn changed<T: PartialEq>(a: T, b: T) -> Option<T> {
@@ -54,7 +61,7 @@ impl MetadataDelta {
             pose: changed(a.pose, b.pose),
             admission: changed(a.admission, b.admission),
             next_link_id: changed(a.next_link_id, b.next_link_id),
-            next_obstacle_id: changed(a.next_obstacle_id, b.next_obstacle_id),
+            next_group: changed(a.next_group, b.next_group),
             connectivity_complete: changed(a.connectivity_complete, b.connectivity_complete),
         }
     }
@@ -67,7 +74,7 @@ impl MetadataDelta {
             pose: self.pose.unwrap_or(m.pose),
             admission: self.admission.unwrap_or(m.admission),
             next_link_id: self.next_link_id.unwrap_or(m.next_link_id),
-            next_obstacle_id: self.next_obstacle_id.unwrap_or(m.next_obstacle_id),
+            next_group: self.next_group.unwrap_or(m.next_group),
             connectivity_complete: self
                 .connectivity_complete
                 .unwrap_or(m.connectivity_complete),
@@ -85,22 +92,26 @@ pub struct SparseDelta {
     pub target_digest: [u8; 32],
     /// World replacements.
     pub meta: MetadataDelta,
-    /// Product and epoch edits.
-    pub variants: Changes<TileAddress, ActiveVariant>,
-    /// Link edits.
-    pub links: Changes<OffMeshLinkId, AuthoredLink>,
-    /// Admission edits.
-    pub policies: Changes<OffMeshLinkId, OffMeshLinkPolicy>,
+    /// Live occupant and pose edits.
+    pub islands: Changes<IslandId, PortableIsland>,
+    /// Retired occupant edits.
+    pub retired_islands: Changes<IslandId, IslandIncarnation>,
+    /// Package selection, ownership and overlay edits.
+    pub tiles: Changes<TileAddress, PortableTileState>,
+    /// Registered source binding edits.
+    pub seams: Changes<PortableSeamKey, SeamBinding>,
+    /// Link slot, binding and admission edits.
+    pub links: Changes<OffMeshLinkId, PortableLink>,
     /// Footprint edits.
-    pub obstacles: Changes<u64, DynamicObstacle>,
+    pub obstacles: Changes<ObstacleId, PortableObstacle>,
     /// Face exclusions.
-    pub face_masks: Changes<SurfaceKey, u64>,
-    /// Seam exclusions.
-    pub seam_masks: Changes<u64, u64>,
+    pub face_masks: Changes<TileAddress, Vec<u32>>,
+    /// Insert (true) or remove (false) a masked source fragment.
+    pub seam_masks: BTreeMap<(PortableSeamKey, u32), bool>,
     /// Pending work edits.
-    pub dirty_queue: Changes<TileAddress, DirtyEntry>,
-    /// Staging edits.
-    pub staged: Changes<TileAddress, StagedProgress>,
+    pub dirty_queue: Changes<TileAddress, PortableDirtyWork>,
+    /// Unchanged (`None`), removed (`Some(None)`), or replaced candidate.
+    pub provisional: Option<Option<Box<PortableCheckpoint>>>,
 }
 fn changes<K: Copy + Ord, V: Clone + PartialEq>(
     a: &BTreeMap<K, V>,
@@ -125,15 +136,40 @@ pub fn compute_delta(base: &PortableCheckpoint, target: &PortableCheckpoint) -> 
         base_digest: base.digest(),
         target_digest: target.digest(),
         meta: MetadataDelta::between(base.meta, target.meta),
-        variants: changes(&base.variants, &target.variants),
+        islands: changes(&base.islands, &target.islands),
+        retired_islands: changes(&base.retired_islands, &target.retired_islands),
+        tiles: changes(&base.tiles, &target.tiles),
+        seams: changes(&base.seams, &target.seams),
         links: changes(&base.links, &target.links),
-        policies: changes(&base.policies, &target.policies),
         obstacles: changes(&base.obstacles, &target.obstacles),
         face_masks: changes(&base.face_masks, &target.face_masks),
-        seam_masks: changes(&base.seam_masks, &target.seam_masks),
+        seam_masks: base
+            .seam_masks
+            .difference(&target.seam_masks)
+            .map(|&key| (key, false))
+            .chain(
+                target
+                    .seam_masks
+                    .difference(&base.seam_masks)
+                    .map(|&key| (key, true)),
+            )
+            .collect(),
         dirty_queue: changes(&base.dirty_queue, &target.dirty_queue),
-        staged: changes(&base.staged, &target.staged),
+        provisional: (base.provisional != target.provisional).then(|| target.provisional.clone()),
     }
+}
+fn patch_set<K: Copy + Ord>(set: &mut BTreeSet<K>, edits: &BTreeMap<K, bool>) -> Result<()> {
+    for (&key, &present) in edits {
+        let changed = if present {
+            set.insert(key)
+        } else {
+            set.remove(&key)
+        };
+        if !changed {
+            return Err(CookError::NonCanonical);
+        }
+    }
+    Ok(())
 }
 fn patch<K: Copy + Ord, V: Clone + PartialEq>(
     map: &mut BTreeMap<K, V>,
@@ -160,20 +196,27 @@ pub fn apply_delta(base: &PortableCheckpoint, delta: &SparseDelta) -> Result<Por
     if base.digest() != delta.base_digest {
         return Err(CookError::BaseDigestMismatch);
     }
-    delta.validate()?;
+    delta.validate(None)?;
     let mut result = base.clone();
     result.meta = delta.meta.apply(base.meta);
     if MetadataDelta::between(base.meta, result.meta) != delta.meta {
         return Err(CookError::NonCanonical);
     }
-    patch(&mut result.variants, &delta.variants)?;
+    patch(&mut result.islands, &delta.islands)?;
+    patch(&mut result.retired_islands, &delta.retired_islands)?;
+    patch(&mut result.tiles, &delta.tiles)?;
+    patch(&mut result.seams, &delta.seams)?;
     patch(&mut result.links, &delta.links)?;
-    patch(&mut result.policies, &delta.policies)?;
     patch(&mut result.obstacles, &delta.obstacles)?;
     patch(&mut result.face_masks, &delta.face_masks)?;
-    patch(&mut result.seam_masks, &delta.seam_masks)?;
+    patch_set(&mut result.seam_masks, &delta.seam_masks)?;
     patch(&mut result.dirty_queue, &delta.dirty_queue)?;
-    patch(&mut result.staged, &delta.staged)?;
+    if let Some(candidate) = &delta.provisional {
+        if &result.provisional == candidate {
+            return Err(CookError::NonCanonical);
+        }
+        result.provisional.clone_from(candidate);
+    }
     result.validate()?;
     if result.digest() != delta.target_digest {
         return Err(CookError::TargetDigestMismatch);
@@ -191,60 +234,74 @@ fn optional<T: Default + PartialEq + Wire>(f: &mut Sections<'_, '_>, tag: u8) ->
     Ok(v)
 }
 impl SparseDelta {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, mut budget: Option<&mut BinaryBudget>) -> Result<()> {
+        let dim = self.meta.dimension.unwrap_or(3);
         if self.meta.dimension.is_some_and(|d| !matches!(d, 2 | 3))
             || !self.meta.origin.into_iter().flatten().all(finite)
             || self.meta.dimension == Some(2) && self.meta.origin[1].is_some_and(|v| v != 0.)
             || self
                 .face_masks
                 .values()
-                .chain(self.seam_masks.values())
-                .any(|v| *v == Some(0))
+                .flatten()
+                .any(|faces| faces.is_empty() || !ordered(faces))
         {
             return Err(CookError::NonCanonical);
         }
+        if self
+            .islands
+            .values()
+            .flatten()
+            .any(|island| !island.valid(dim))
+            || self
+                .obstacles
+                .values()
+                .flatten()
+                .any(|obstacle| !obstacle.valid(dim))
+        {
+            return Err(CookError::InvalidGeometry);
+        }
+        for (&key, binding) in &self.seams {
+            if binding
+                .as_ref()
+                .is_some_and(|binding| !valid_seam(key, binding))
+            {
+                return Err(CookError::InvalidSeam);
+            }
+        }
+        for tile in self.tiles.values().flatten() {
+            tile.validate(dim, &mut budget)?;
+        }
         for link in self.links.values().flatten() {
-            link.validate(self.meta.dimension.unwrap_or(3))?
+            link.validate(dim)?;
         }
-        for obstacle in self.obstacles.values().flatten() {
-            obstacle.validate()?
+        for work in self.dirty_queue.values().flatten() {
+            work.validate(dim, &mut budget)?;
         }
-        for progress in self.staged.values().flatten() {
-            progress.validate()?
+        if let Some(Some(candidate)) = &self.provisional {
+            if candidate.provisional.is_some() {
+                return Err(CookError::NonCanonical);
+            }
+            candidate.validate_budgeted(budget)?;
         }
         Ok(())
     }
     /// Encode only nonempty edits, in directory order.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.validate()?;
+        self.validate(None)?;
         let mut f = Frame::default();
         f.section(1, &(self.base_digest, self.target_digest));
         if self.meta != MetadataDelta::default() {
             f.section(2, &self.meta)
         }
-        if !self.variants.is_empty() {
-            f.section(3, &self.variants)
+        macro_rules! section {
+            ($($tag:literal => $field:ident),+ $(,)?) => {
+                $(if !self.$field.is_empty() { f.section($tag, &self.$field); })+
+            };
         }
-        if !self.links.is_empty() {
-            f.section(4, &self.links)
-        }
-        if !self.policies.is_empty() {
-            f.section(5, &self.policies)
-        }
-        if !self.obstacles.is_empty() {
-            f.section(6, &self.obstacles)
-        }
-        if !self.face_masks.is_empty() {
-            f.section(7, &self.face_masks)
-        }
-        if !self.seam_masks.is_empty() {
-            f.section(8, &self.seam_masks)
-        }
-        if !self.dirty_queue.is_empty() {
-            f.section(9, &self.dirty_queue)
-        }
-        if !self.staged.is_empty() {
-            f.section(10, &self.staged)
+        section!(3 => islands, 4 => retired_islands, 5 => tiles, 6 => seams, 7 => links,
+            8 => obstacles, 9 => face_masks, 10 => seam_masks, 11 => dirty_queue);
+        if let Some(candidate) = &self.provisional {
+            f.section(12, candidate);
         }
         Ok(f.finish(WireProtocol::Delta))
     }
@@ -264,17 +321,19 @@ impl SparseDelta {
             base_digest,
             target_digest,
             meta: optional(&mut f, 2)?,
-            variants: optional(&mut f, 3)?,
-            links: optional(&mut f, 4)?,
-            policies: optional(&mut f, 5)?,
-            obstacles: optional(&mut f, 6)?,
-            face_masks: optional(&mut f, 7)?,
-            seam_masks: optional(&mut f, 8)?,
-            dirty_queue: optional(&mut f, 9)?,
-            staged: optional(&mut f, 10)?,
+            islands: optional(&mut f, 3)?,
+            retired_islands: optional(&mut f, 4)?,
+            tiles: optional(&mut f, 5)?,
+            seams: optional(&mut f, 6)?,
+            links: optional(&mut f, 7)?,
+            obstacles: optional(&mut f, 8)?,
+            face_masks: optional(&mut f, 9)?,
+            seam_masks: optional(&mut f, 10)?,
+            dirty_queue: optional(&mut f, 11)?,
+            provisional: if f.has(12) { Some(f.read(12)?) } else { None },
         };
         f.finish()?;
-        result.validate()?;
+        result.validate(Some(budget))?;
         Ok(result)
     }
 }

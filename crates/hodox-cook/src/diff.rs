@@ -1,51 +1,18 @@
 //! Offline structural and bit-level comparison of portable checkpoints and M0 frames.
 
-use crate::CookedEnvelope;
+mod envelope;
+
+pub use envelope::{CheckpointDiff, FieldDiff, diff_envelopes};
+
+use crate::{AuthoredLink, checkpoint::*, codec::Wire};
 use alloc::vec::Vec;
-use hodox::wire::WireProtocol;
-
-/// One differing field or payload byte. Missing data stays distinct from zero.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FieldDiff {
-    /// Different payload schemas.
-    Protocol(WireProtocol, WireProtocol),
-    /// Different declared payload lengths.
-    Length(u64, u64),
-    /// Offset and original bytes for bit inspection.
-    Payload(usize, Option<u8>, Option<u8>),
-}
-
-/// Header differences followed by payload differences in offset order.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct CheckpointDiff(pub Vec<FieldDiff>);
-/// Report all differences without encoding temporary frames.
-pub fn diff_envelopes(a: CookedEnvelope<'_>, b: CookedEnvelope<'_>) -> CheckpointDiff {
-    let mut fields = Vec::new();
-    if a.protocol != b.protocol {
-        fields.push(FieldDiff::Protocol(a.protocol, b.protocol));
-    }
-    if a.payload.len() != b.payload.len() {
-        fields.push(FieldDiff::Length(
-            a.header().payload_len,
-            b.header().payload_len,
-        ));
-    }
-    for i in 0..a.payload.len().max(b.payload.len()) {
-        let x = a.payload.get(i).copied();
-        let y = b.payload.get(i).copied();
-        if x != y {
-            fields.push(FieldDiff::Payload(i, x, y));
-        }
-    }
-    CheckpointDiff(fields)
-}
-
-use crate::{
-    ActiveVariant, AuthoredLink, DirtyEntry, DynamicObstacle, PortableCheckpoint, StagedProgress,
-    codec::Wire,
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
 };
-use alloc::{collections::BTreeMap, format, string::String};
 use core::fmt::Debug;
+use hodox::seam::SeamBinding;
 
 /// Presence and equality are independent. Missing values never stand for zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +48,7 @@ fn bits<T: Wire>(v: &T) -> Vec<u8> {
 }
 struct Report<'a> {
     section: &'static str,
+    prefix: &'static str,
     fields: &'a mut Vec<CheckpointDifference>,
 }
 impl Report<'_> {
@@ -97,7 +65,7 @@ impl Report<'_> {
         };
         self.fields.push(CheckpointDifference {
             section: self.section,
-            path,
+            path: format!("{}{path}", self.prefix),
             kind,
             left_bits,
             right_bits,
@@ -108,38 +76,76 @@ impl Report<'_> {
             self.field(format!("{path}[{i}]"), a.get(i), b.get(i))
         }
     }
-}
-impl CheckpointFieldDiff {
-    /// Whether no logical fields differ.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    fn sequence<T: Wire>(
+        &mut self,
+        path: &str,
+        left: &[T],
+        right: &[T],
+        compare: impl Fn(&mut Self, &str, &T, &T),
+    ) {
+        for index in 0..left.len().max(right.len()) {
+            let path = format!("{path}[{index}]");
+            self.optional(path, left.get(index), right.get(index), &compare);
+        }
+    }
+    fn optional<T: Wire>(
+        &mut self,
+        path: String,
+        left: Option<&T>,
+        right: Option<&T>,
+        compare: impl FnOnce(&mut Self, &str, &T, &T),
+    ) {
+        match (left, right) {
+            (Some(left), Some(right)) => compare(self, &path, left, right),
+            (left, right) => self.field(path, left, right),
+        }
     }
     fn map<K: Debug + Ord, V: Wire>(
         &mut self,
-        section: &'static str,
-        a: &BTreeMap<K, V>,
-        b: &BTreeMap<K, V>,
-        compare: impl Fn(&mut Report<'_>, &str, &V, &V),
+        path: &str,
+        left: &BTreeMap<K, V>,
+        right: &BTreeMap<K, V>,
+        compare: impl Fn(&mut Self, &str, &V, &V),
     ) {
-        let mut r = Report {
-            section,
-            fields: &mut self.0,
-        };
-        let mut left = a.keys().peekable();
-        let mut right = b.keys().peekable();
-        while let Some(&key) = left.peek().into_iter().chain(right.peek()).min() {
+        for key in left.keys().merge_keys(right.keys()) {
+            self.optional(
+                format!("{path}[{key:?}]"),
+                left.get(key),
+                right.get(key),
+                &compare,
+            );
+        }
+    }
+    fn set<K: Debug + Ord + Wire>(&mut self, left: &BTreeSet<K>, right: &BTreeSet<K>) {
+        for key in left.iter().merge_keys(right.iter()) {
+            self.field(format!("[{key:?}]"), left.get(key), right.get(key));
+        }
+    }
+}
+trait MergeKeys: Iterator + Sized {
+    fn merge_keys(self, other: Self) -> impl Iterator<Item = Self::Item>
+    where
+        Self::Item: Ord + Copy,
+    {
+        let mut left = self.peekable();
+        let mut right = other.peekable();
+        core::iter::from_fn(move || {
+            let key = *left.peek().into_iter().chain(right.peek()).min()?;
             if left.peek() == Some(&key) {
                 left.next();
             }
             if right.peek() == Some(&key) {
                 right.next();
             }
-            let path = format!("[{key:?}]");
-            match (a.get(key), b.get(key)) {
-                (Some(x), Some(y)) => compare(&mut r, &path, x, y),
-                (x, y) => r.field(path, x, y),
-            }
-        }
+            Some(key)
+        })
+    }
+}
+impl<I: Iterator> MergeKeys for I {}
+impl CheckpointFieldDiff {
+    /// Whether no logical fields differ.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 fn scalar<T: Wire>(r: &mut Report<'_>, path: &str, x: &T, y: &T) {
@@ -151,10 +157,169 @@ macro_rules! fields {
         $(scalar($r, &format!("{prefix}{}", stringify!($field)), &$x.$field, &$y.$field);)+
     }};
 }
-fn variant(r: &mut Report<'_>, p: &str, x: &ActiveVariant, y: &ActiveVariant) {
-    fields!(r, format!("{p}."), x, y, variant, epoch)
+fn island(report: &mut Report<'_>, path: &str, left: &PortableIsland, right: &PortableIsland) {
+    fields!(
+        report,
+        format!("{path}."),
+        left,
+        right,
+        incarnation,
+        yaw_rad,
+        pose_revision
+    );
+    report.array(
+        &format!("{path}.translation"),
+        &left.translation,
+        &right.translation,
+    );
 }
-fn link(r: &mut Report<'_>, p: &str, x: &AuthoredLink, y: &AuthoredLink) {
+fn tile(report: &mut Report<'_>, path: &str, left: &PortableTileState, right: &PortableTileState) {
+    fields!(report, format!("{path}."), left, right, variant, epoch);
+    report.optional(
+        format!("{path}.owner"),
+        left.owner.as_ref(),
+        right.owner.as_ref(),
+        |report, path, left, right| {
+            fields!(
+                report,
+                format!("{path}."),
+                left,
+                right,
+                region,
+                instance,
+                generation
+            )
+        },
+    );
+    report.map(
+        &format!("{path}.package_epochs"),
+        &left.package_epochs,
+        &right.package_epochs,
+        scalar,
+    );
+    report.optional(
+        format!("{path}.overlay"),
+        left.overlay.as_ref(),
+        right.overlay.as_ref(),
+        replacement,
+    );
+}
+fn product(report: &mut Report<'_>, path: &str, left: &PortableNavTile, right: &PortableNavTile) {
+    fields!(
+        report,
+        format!("{path}."),
+        left,
+        right,
+        wall_clearance,
+        epoch
+    );
+    let left_profile = left.profile;
+    let right_profile = right.profile;
+    for (field, left_value, right_value) in [
+        ("radius", left_profile.radius(), right_profile.radius()),
+        ("height", left_profile.height(), right_profile.height()),
+        (
+            "max_climb",
+            left_profile.max_climb(),
+            right_profile.max_climb(),
+        ),
+        (
+            "max_slope_rad",
+            left_profile.max_slope_rad(),
+            right_profile.max_slope_rad(),
+        ),
+    ] {
+        scalar(
+            report,
+            &format!("{path}.profile.{field}"),
+            &left_value,
+            &right_value,
+        );
+    }
+    report.sequence(
+        &format!("{path}.vertices"),
+        &left.vertices,
+        &right.vertices,
+        |report, path, left, right| report.array(path, left, right),
+    );
+    report.sequence(
+        &format!("{path}.triangles"),
+        &left.triangles,
+        &right.triangles,
+        |report, path, left, right| report.array(path, left, right),
+    );
+    report.array(&format!("{path}.areas"), &left.areas, &right.areas);
+    report.array(
+        &format!("{path}.area_costs"),
+        &left.area_costs,
+        &right.area_costs,
+    );
+    report.array(
+        &format!("{path}.logical_faces"),
+        &left.logical_faces,
+        &right.logical_faces,
+    );
+    report.array(&format!("{path}.sheets"), &left.sheets, &right.sheets);
+    report.map(
+        &format!("{path}.edge_clearance"),
+        &left.edge_clearance,
+        &right.edge_clearance,
+        scalar,
+    );
+}
+fn replacement(
+    report: &mut Report<'_>,
+    path: &str,
+    left: &PortableReplacement,
+    right: &PortableReplacement,
+) {
+    scalar(report, &format!("{path}.kind"), &left.kind(), &right.kind());
+    report.optional(format!("{path}.tile"), left.tile(), right.tile(), product);
+    report.sequence(
+        &format!("{path}.seams"),
+        left.seams(),
+        right.seams(),
+        |report, path, left, right| {
+            fields!(report, format!("{path}."), left, right, border, edge);
+            report.array(&format!("{path}.interval"), &left.interval, &right.interval);
+        },
+    );
+}
+fn seam(report: &mut Report<'_>, path: &str, left: &SeamBinding, right: &SeamBinding) {
+    fields!(
+        report,
+        format!("{path}."),
+        left,
+        right,
+        tile_a,
+        edge_a,
+        tile_b,
+        edge_b
+    );
+    let left = &left.seam;
+    let right = &right.seam;
+    fields!(
+        report,
+        format!("{path}."),
+        left,
+        right,
+        border,
+        sheet,
+        provenance
+    );
+    report.array(&format!("{path}.interval"), &left.interval, &right.interval);
+    report.array(
+        &format!("{path}.outgoing"),
+        left.outgoing.knots(),
+        right.outgoing.knots(),
+    );
+    report.array(
+        &format!("{path}.incoming"),
+        left.incoming.knots(),
+        right.incoming.knots(),
+    );
+}
+fn descriptor(r: &mut Report<'_>, p: &str, x: &AuthoredLink, y: &AuthoredLink) {
     r.array(&format!("{p}.start"), &x.start, &y.start);
     r.array(&format!("{p}.end"), &x.end, &y.end);
     fields!(
@@ -170,47 +335,127 @@ fn link(r: &mut Report<'_>, p: &str, x: &AuthoredLink, y: &AuthoredLink) {
         max_snap_distance
     )
 }
-fn obstacle(r: &mut Report<'_>, p: &str, x: &DynamicObstacle, y: &DynamicObstacle) {
-    fields!(r, format!("{p}."), x, y, island);
-    for i in 0..x.footprint.len().max(y.footprint.len()) {
-        let path = format!("{p}.footprint[{i}]");
-        match (x.footprint.get(i), y.footprint.get(i)) {
-            (Some(a), Some(b)) => r.array(&path, a, b),
-            (a, b) => r.field(path, a, b),
-        }
-    }
-    r.array(&format!("{p}.heights"), &x.heights, &y.heights)
+fn anchor(report: &mut Report<'_>, path: &str, left: &PortableAnchor, right: &PortableAnchor) {
+    let island = |anchor| match anchor {
+        PortableAnchor::World(_) => None,
+        PortableAnchor::IslandLocal { island, .. } => Some(island),
+    };
+    let (a, b) = (island(*left), island(*right));
+    scalar(report, &format!("{path}.kind"), &a.is_some(), &b.is_some());
+    report.field(format!("{path}.island"), a.as_ref(), b.as_ref());
+    report.array(&format!("{path}.point"), &left.point(), &right.point());
 }
-fn dirty(r: &mut Report<'_>, p: &str, x: &DirtyEntry, y: &DirtyEntry) {
+fn link(report: &mut Report<'_>, path: &str, left: &PortableLink, right: &PortableLink) {
+    fields!(report, format!("{path}."), left, right, policy, dormant);
+    report.optional(
+        format!("{path}.binding"),
+        left.binding.as_ref(),
+        right.binding.as_ref(),
+        |report, path, left, right| {
+            descriptor(report, &format!("{path}.desc"), &left.desc, &right.desc);
+            report.sequence(
+                &format!("{path}.anchors"),
+                &left.anchors,
+                &right.anchors,
+                anchor,
+            );
+            report.sequence(
+                &format!("{path}.faces"),
+                &left.faces,
+                &right.faces,
+                |report, path, left, right| {
+                    fields!(
+                        report,
+                        format!("{path}."),
+                        left,
+                        right,
+                        island,
+                        incarnation,
+                        tile,
+                        sheet,
+                        face
+                    );
+                },
+            );
+            report.sequence(
+                &format!("{path}.local_points"),
+                &left.local_points,
+                &right.local_points,
+                |report, path, left, right| report.array(path, left, right),
+            );
+            report.sequence(
+                &format!("{path}.points"),
+                &left.points,
+                &right.points,
+                |report, path, left, right| report.array(path, left, right),
+            );
+        },
+    );
+}
+fn obstacle(
+    report: &mut Report<'_>,
+    path: &str,
+    left: &PortableObstacle,
+    right: &PortableObstacle,
+) {
+    report.array(&format!("{path}.min"), &left.min, &right.min);
+    report.array(&format!("{path}.max"), &left.max, &right.max);
+    fields!(report, format!("{path}."), left, right, padding, active);
+}
+fn dirty(report: &mut Report<'_>, path: &str, left: &PortableDirtyWork, right: &PortableDirtyWork) {
     fields!(
-        r,
-        format!("{p}."),
-        x,
-        y,
-        waiting_age,
-        coupled_group,
-        generation
-    )
+        report,
+        format!("{path}."),
+        left,
+        right,
+        group,
+        first_enqueued_tick
+    );
+    report.sequence(
+        &format!("{path}.footprints"),
+        &left.footprints,
+        &right.footprints,
+        obstacle,
+    );
+    report.array(&format!("{path}.sheets"), &left.sheets, &right.sheets);
+    report.optional(
+        format!("{path}.staged"),
+        left.staged.as_ref(),
+        right.staged.as_ref(),
+        replacement,
+    );
 }
-fn staged(r: &mut Report<'_>, p: &str, x: &StagedProgress, y: &StagedProgress) {
-    fields!(r, format!("{p}."), x, y, generation, completed, total);
-    r.array(
-        &format!("{p}.result_digest"),
-        &x.result_digest,
-        &y.result_digest,
-    )
-}
+
 /// Compare by logical key so insertions cannot shift the paths of later records.
 pub fn diff_checkpoints(
     left: &PortableCheckpoint,
     right: &PortableCheckpoint,
 ) -> CheckpointFieldDiff {
     let mut out = CheckpointFieldDiff::default();
+    compare_root(&mut out.0, "", left, right);
+    match (left.provisional.as_deref(), right.provisional.as_deref()) {
+        (Some(left), Some(right)) => compare_root(&mut out.0, "provisional.", left, right),
+        (left, right) => Report {
+            section: "PROVISIONAL",
+            prefix: "",
+            fields: &mut out.0,
+        }
+        .field("candidate".into(), left, right),
+    }
+    out
+}
+fn compare_root(
+    out: &mut Vec<CheckpointDifference>,
+    prefix: &'static str,
+    left: &PortableCheckpoint,
+    right: &PortableCheckpoint,
+) {
     let x = &left.meta;
     let y = &right.meta;
     let r = &mut Report {
         section: "META",
-        fields: &mut out.0,
+        prefix,
+        fields: out,
     };
     fields!(r, "", x, y, dimension);
     r.array("bundle_digest", &x.bundle_digest, &y.bundle_digest);
@@ -224,16 +469,44 @@ pub fn diff_checkpoints(
         pose,
         admission,
         next_link_id,
-        next_obstacle_id,
+        next_group,
         connectivity_complete
     );
-    out.map("VARIANTS", &left.variants, &right.variants, variant);
-    out.map("LINKS", &left.links, &right.links, link);
-    out.map("POLICIES", &left.policies, &right.policies, scalar);
-    out.map("OBSTACLES", &left.obstacles, &right.obstacles, obstacle);
-    out.map("FACE_MASKS", &left.face_masks, &right.face_masks, scalar);
-    out.map("SEAM_MASKS", &left.seam_masks, &right.seam_masks, scalar);
-    out.map("DIRTY_QUEUE", &left.dirty_queue, &right.dirty_queue, dirty);
-    out.map("STAGED", &left.staged, &right.staged, staged);
-    out
+    macro_rules! section {
+        ($name:literal, $field:ident, $compare:expr) => {
+            Report {
+                section: $name,
+                prefix,
+                fields: out,
+            }
+            .map("", &left.$field, &right.$field, $compare)
+        };
+    }
+    section!("ISLANDS", islands, island);
+    section!(
+        "RETIRED_ISLANDS",
+        retired_islands,
+        |report: &mut Report<'_>, path, left, right| scalar(
+            report,
+            &format!("{path}.incarnation"),
+            left,
+            right
+        )
+    );
+    section!("TILES", tiles, tile);
+    section!("SEAMS", seams, seam);
+    section!("LINKS", links, link);
+    section!("OBSTACLES", obstacles, obstacle);
+    section!(
+        "FACE_MASKS",
+        face_masks,
+        |report: &mut Report<'_>, path, left, right| report.array(path, left, right)
+    );
+    Report {
+        section: "SEAM_MASKS",
+        prefix,
+        fields: out,
+    }
+    .set(&left.seam_masks, &right.seam_masks);
+    section!("DIRTY_QUEUE", dirty_queue, dirty);
 }
