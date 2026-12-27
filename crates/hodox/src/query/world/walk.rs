@@ -110,7 +110,7 @@ pub(super) struct Portal<'a> {
     pub dest: SurfaceKey,
     pub intervals: &'a [[f64; 2]],
     pub reverse: bool,
-    pub border: Option<SeamKey>,
+    pub border: Option<(PortalId, u8)>,
 }
 impl Portal<'_> {
     fn contains(&self, t: f64) -> bool {
@@ -193,20 +193,15 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             if border.intervals.is_empty() {
                 return None;
             }
-            let b = &self.seams[&border.id];
-            if self.seam_masked(key.island, b) {
+            if border.masked {
                 return None;
             }
-            let (coord, other) = if border.reverse {
-                (b.tile_a, b.edge_a.0)
-            } else {
-                (b.tile_b, b.edge_b.0)
-            };
+            let (coord, (other, other_side)) = border.other;
             Portal {
-                dest: self.key((key.island, coord), other),
+                dest: self.key(coord, other),
                 intervals: &border.intervals,
                 reverse: border.reverse,
-                border: Some(border.id),
+                border: Some((PortalId::segment(border), other_side)),
             }
         };
         self.allowed(portal.dest, f).then_some(portal)
@@ -329,7 +324,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                             ends: [V::from_xyz(p), V::from_xyz(q)],
                             normal: pose.local_dir_to_world(normal(a, b)),
                             height_span: [p.y.min(q.y), p.y.max(q.y)],
-                            clearance: tile.wall_convention(),
+                            clearance: tile.edge_clearance(face, edge),
                         };
                         count += 1;
                     }
@@ -396,6 +391,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             anchor.key,
             anchor.point,
             pose.world_to_local(end),
+            pose.roundtrip_error_bound(end),
             f,
             result,
         );
@@ -408,6 +404,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         mut key: SurfaceKey,
         start: V,
         end: V,
+        error: f64,
         f: &NavQueryFilter,
         mut result: NavRaycastResult<V>,
     ) -> NavRaycastResult<V> {
@@ -422,6 +419,19 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             let face = tile.index(key);
             let points = tile.points(face);
             result.last = Some(key);
+            if error > 0.
+                && let Some(q) = projection::horizontal_foot(end.xyz(), points.map(V::xyz), error)
+            {
+                result.outcome = Clear;
+                result.t = 1.;
+                result.normal = V::default();
+                result.position = V::from_xyz(DVec3::new(
+                    q.x,
+                    elevation(points.map(V::xyz), DVec2::new(q.x, q.z)),
+                    q.z,
+                ));
+                return result;
+            }
             let mut exit = None;
             for side in 0..3u8 {
                 let a = points[side as usize];

@@ -107,6 +107,23 @@ impl<V: SurfacePoint> IslandPose<V> {
             self.local_dir_to_world(p).xyz() + self.translation.xyz(),
         ))
     }
+    // A two-term dot product costs at most gamma(2) times the absolute
+    // product sum (unit roundoff EPSILON/2). The two rotations use the
+    // same coefficients: R^T R = (s²+c²)I. Include their measured norm
+    // defect, two rounded translations and both dot products. The factor
+    // 16 covers rounding of the norm, conversion to an infinity norm and
+    // second-order terms. Scale before adding to avoid overflow.
+    pub(crate) fn roundtrip_error_bound(self, world_point: V) -> f64 {
+        let t = self.translation.xyz();
+        if t == DVec3::ZERO && self.yaw_rad == 0. {
+            return 0.;
+        }
+        let w = world_point.xyz();
+        let (s, c) = rotation(self.yaw_rad);
+        let factor = 16. * f64::EPSILON + (s * s + c * c - 1.).abs() * 2.;
+        let norm = |v: DVec3| v.x.abs().max(v.y.abs()).max(v.z.abs());
+        factor * norm(t) + factor * norm(w) + factor * norm(w - t) + 16. * f64::from_bits(1)
+    }
     pub(crate) fn local_extents(self, e: DVec3) -> DVec3 {
         let (s, c) = rotation(self.yaw_rad);
         DVec3::new(

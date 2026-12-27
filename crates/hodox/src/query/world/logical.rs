@@ -1,0 +1,304 @@
+//! Logical interchange for checkpoint adapters. Never export the snapshot's
+//! physical page tree, publication authority or derived search indices.
+use super::*;
+use TransactionError::InvalidLogicalState;
+use alloc::{boxed::Box, collections::BTreeSet};
+
+/// One allocated slot. A dormant binding retains its old logical endpoints
+/// for rebinding and retirement even while no portal is available.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogicalLink<V> {
+    /// Current admission policy.
+    pub policy: OffMeshLinkPolicy,
+    /// Authored descriptor and most recent snapped endpoints.
+    pub binding: Option<ResolvedLink<V>>,
+    /// Whether the binding is currently unavailable.
+    pub dormant: bool,
+}
+
+/// Canonical directories with shared immutable geometry. A provisional state
+/// contains only the candidate side. The outer state is the cancellation side.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavWorldLogicalState<V> {
+    /// Absolute rebase origin.
+    pub origin: V,
+    /// Published surface revision.
+    pub topology: TopologyRevision,
+    /// Published transform revision.
+    pub pose: PoseRevision,
+    /// Published admission revision.
+    pub admission: AdmissionRevision,
+    /// First unallocated world-local link ID.
+    pub next_link_id: u64,
+    /// First unused coupled rebuild revision.
+    pub next_group: u64,
+    /// Whether missing connections prove disconnection.
+    pub connectivity_complete: bool,
+    /// Live island occupants and poses.
+    pub islands: BTreeMap<IslandId, IslandRecord<V>>,
+    /// Last retired incarnation of each vacant slot.
+    pub retired_islands: BTreeMap<IslandId, IslandIncarnation>,
+    /// Immutable packages, selections and published replacements.
+    pub tiles: BTreeMap<TileKey, LogicalTile<V>>,
+    /// Original source bindings, retained through carving.
+    pub seams: BTreeMap<SeamKey, SeamBinding>,
+    /// All allocated link slots including dormant bindings.
+    pub links: BTreeMap<OffMeshLinkId, LogicalLink<V>>,
+    /// Current input boxes including inactive obstacles.
+    pub obstacles: BTreeMap<ObstacleId, DynamicObstacle<V>>,
+    /// Sorted excluded faces on the visible products.
+    pub face_masks: BTreeMap<TileKey, Arc<[u32]>>,
+    /// Source border and zero-based fragment index in canonical order.
+    pub seam_masks: BTreeSet<(SeamKey, u32)>,
+    /// Work keyed by tile, scheduled by waiting age then tile key.
+    pub dirty_queue: BTreeMap<TileKey, DirtyWork<V>>,
+    /// Optional validated successor pending a host decision.
+    pub provisional: Option<Box<Self>>,
+}
+fn export<K: Ord + Copy, T: Clone>(map: &PagedCowMap<K, T>) -> BTreeMap<K, T> {
+    map.iter().map(|(&k, v)| (k, v.clone())).collect()
+}
+fn directory<K: Ord + Clone, T: Clone>(map: BTreeMap<K, T>) -> PagedCowMap<K, T> {
+    let mut result = PagedCowMap::default();
+    for (k, v) in map {
+        result.insert(k, v);
+    }
+    result
+}
+impl<V: SurfacePoint> NavSnapshot<V> {
+    pub(super) fn seam_masks(&self) -> BTreeSet<(SeamKey, u32)> {
+        self.borders
+            .iter()
+            .filter_map(|(_, r)| (!r.reverse && r.masked).then_some((r.id, r.part)))
+            .collect()
+    }
+    fn logical(&self) -> NavWorldLogicalState<V> {
+        let links = self
+            .links
+            .iter()
+            .map(|(&id, &policy)| {
+                (
+                    id,
+                    LogicalLink {
+                        policy,
+                        binding: self
+                            .resolved
+                            .get(&id)
+                            .or_else(|| self.dormant.get(&id))
+                            .copied(),
+                        dormant: self.dormant.contains_key(&id),
+                    },
+                )
+            })
+            .collect();
+        NavWorldLogicalState {
+            origin: self.origin,
+            topology: self.topology,
+            pose: self.pose,
+            admission: self.admission,
+            next_link_id: self.next_link,
+            next_group: self.next_group,
+            connectivity_complete: !self.incomplete,
+            islands: export(&self.islands),
+            retired_islands: export(&self.retired),
+            tiles: export(&self.mounted),
+            seams: export(&self.seams),
+            links,
+            obstacles: export(&self.obstacles),
+            face_masks: export(&self.masks),
+            seam_masks: self.seam_masks(),
+            dirty_queue: export(&self.dirty),
+            provisional: self
+                .provisional
+                .as_ref()
+                .map(|gate| Box::new(gate.after.logical())),
+        }
+    }
+    fn validate_work(&self) -> Result<(), TransactionError> {
+        let mut waiting = BTreeSet::new();
+        if self.masks.keys().any(|k| !self.dirty.contains_key(k)) {
+            return Err(InvalidLogicalState);
+        }
+        for (&key, p) in self.dirty.iter() {
+            let base = self
+                .mounted
+                .get(&key)
+                .ok_or(InvalidLogicalState)?
+                .selected();
+            if key.0 != IslandId(0) || p.group.0 >= self.next_group || p.footprints.is_empty() {
+                return Err(InvalidLogicalState);
+            }
+            let mut faces = BTreeSet::new();
+            let mut sheets = BTreeSet::new();
+            for &o in &p.footprints {
+                if !o.active || !o.valid() {
+                    return Err(InvalidLogicalState);
+                }
+                rebuild::overlaps(base, o, |i| {
+                    sheets.insert(base.sheets()[i as usize]);
+                });
+                rebuild::overlaps(&self.tiles[&key], o, |i| {
+                    faces.insert(i);
+                });
+            }
+            if !sheets.iter().eq(&p.sheets)
+                || !faces
+                    .iter()
+                    .eq(self.masks.get(&key).map_or(&[][..], Arc::as_ref))
+            {
+                return Err(InvalidLogicalState);
+            }
+            if let Some(staged) = &p.staged {
+                let mut checked = staged.clone();
+                self.check_overlay(key, &mut checked)?;
+                if &checked != staged {
+                    return Err(InvalidLogicalState);
+                }
+            } else {
+                waiting.insert(p.group);
+            }
+        }
+        if self.dirty.values().any(|p| !waiting.contains(&p.group)) {
+            return Err(InvalidLogicalState);
+        }
+        for (&key, tile) in self.tiles.iter().filter(|(k, _)| k.0 == IslandId(0)) {
+            for &o in self.obstacles.values().filter(|o| o.active) {
+                if !self
+                    .dirty
+                    .get(&key)
+                    .is_some_and(|p| p.footprints.contains(&o))
+                    && rebuild::intrudes(tile, o)
+                {
+                    return Err(InvalidLogicalState);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn rebuild(state: NavWorldLogicalState<V>) -> Result<Arc<Self>, TransactionError> {
+        if !state.origin.xyz().is_finite()
+            || state.islands.get(&IslandId(0)) != Some(&IslandRecord::default())
+            || state
+                .retired_islands
+                .keys()
+                .any(|k| state.islands.contains_key(k))
+            || state
+                .islands
+                .values()
+                .any(|i| IslandPose::new(i.pose.translation, i.pose.yaw_rad) != Some(i.pose))
+            || state.obstacles.values().any(|o| !o.valid())
+        {
+            return Err(InvalidLogicalState);
+        }
+        let mut root = Self {
+            origin: state.origin,
+            topology: state.topology,
+            pose: state.pose,
+            admission: state.admission,
+            next_link: state.next_link_id,
+            next_group: state.next_group,
+            incomplete: !state.connectivity_complete,
+            islands: directory(state.islands),
+            retired: directory(state.retired_islands),
+            mounted: directory(state.tiles),
+            seams: directory(state.seams),
+            obstacles: directory(state.obstacles),
+            masks: directory(state.face_masks),
+            dirty: directory(state.dirty_queue),
+            ..Self::default()
+        };
+        for (&key, m) in root.mounted.iter() {
+            if !root.islands.contains_key(&key.0)
+                || !m.package.valid()
+                || m.package.select(m.variant).is_none()
+            {
+                return Err(InvalidLogicalState);
+            }
+        }
+        // Cross-tile checks below may resolve any participant's selection.
+        for (&key, m) in root.mounted.iter() {
+            let mut product = m.product();
+            if m.overlay.is_some() {
+                if key.0 != IslandId(0)
+                    || (product.triangles().is_empty()
+                        != matches!(m.overlay, Some(TileReplacement::FullyBlocked)))
+                    || product.profile() != m.selected().profile()
+                    || product.wall_convention() != m.selected().wall_convention()
+                {
+                    return Err(InvalidLogicalState);
+                }
+                if let Some(TileReplacement::Surface { seams, .. }) = &m.overlay {
+                    root.check_fragments(key, &product, seams)
+                        .map_err(TransactionError::Surface)?;
+                }
+                let prior = product.clone();
+                validation::check_clearance(m.selected(), &mut product)?;
+                if product != prior {
+                    return Err(InvalidLogicalState);
+                }
+            }
+            root.tiles.insert(key, product);
+        }
+        if root.seams.iter().any(|(id, b)| id.1 != b.seam.border) {
+            return Err(InvalidLogicalState);
+        }
+        root.validate_work()?;
+        let empty = Self::default();
+        root.validate_borders(&empty, &BTreeSet::new())
+            .map_err(TransactionError::Surface)?;
+        root.refresh_openings(&empty, &mut BTreeSet::new());
+        if root.seam_masks() != state.seam_masks {
+            return Err(InvalidLogicalState);
+        }
+        for (id, l) in state.links {
+            if id.0 >= root.next_link || (l.dormant && l.binding.is_none()) {
+                return Err(InvalidLogicalState);
+            }
+            root.links.insert(id, l.policy);
+            if let Some(link) = l.binding {
+                let snapped = root.snap_link(link.desc, link.anchors, None);
+                if l.dormant {
+                    if snapped.is_some() {
+                        return Err(InvalidLogicalState);
+                    }
+                    root.dormant.insert(id, link);
+                } else {
+                    if snapped != Some(link) {
+                        return Err(InvalidLogicalState);
+                    }
+                    root.resolved.insert(id, link);
+                }
+            }
+        }
+        root.graph = Arc::new(RegionalGraph::build(&root, true));
+        if let Some(after) = state.provisional {
+            if after.provisional.is_some()
+                || after.next_link_id != root.next_link
+                || after.origin != root.origin
+            {
+                return Err(InvalidLogicalState);
+            }
+            root.provisional = Some(Arc::new(provisional::Candidate {
+                prior: Arc::new(root.clone()),
+                after: Self::rebuild(*after)?,
+            }));
+        }
+        Ok(Arc::new(root))
+    }
+}
+impl<V: SurfacePoint> NavWorld<V> {
+    /// Export ordered simulation state without branch authority or derived indices.
+    pub fn logical_state(&self) -> NavWorldLogicalState<V> {
+        self.root.logical()
+    }
+    /// Restore producer-validated logical products, checking dependencies and
+    /// rebuilding search indices. Issues fresh branch and decision authority.
+    pub fn from_logical_state(state: NavWorldLogicalState<V>) -> Result<Self, TransactionError> {
+        let root = NavSnapshot::rebuild(state)?;
+        Ok(Self {
+            decision: root.provisional.as_ref().map(|_| ProvisionalToken::fresh()),
+            root,
+            authority: Arc::new(()),
+        })
+    }
+}

@@ -17,7 +17,9 @@ mod anchors;
 mod digest;
 mod funnel;
 mod hierarchy;
+mod logical;
 mod motion;
+mod overlap;
 mod projection;
 mod provisional;
 mod rebuild;
@@ -29,7 +31,9 @@ mod validation;
 mod walk;
 
 pub use hierarchy::*;
+pub use logical::*;
 pub use projection::*;
+pub use provisional::ProvisionalToken;
 pub use rebuild::DirtyPublication;
 pub use scratch::QueryScratch;
 pub use transaction::*;
@@ -46,6 +50,11 @@ type HalfEdge = (TileKey, (u32, u8));
 #[derive(Debug, Clone, PartialEq)]
 struct BorderRef {
     id: SeamKey,
+    other: HalfEdge,
+    part: u32,
+    span: [f64; 2],
+    elevations: [f64; 2],
+    masked: bool,
     reverse: bool,
     intervals: Arc<[[f64; 2]]>,
 }
@@ -132,7 +141,7 @@ impl<O> NavView<O> {
         self.root
             .mounted
             .get(&static_key(coord))
-            .is_some_and(|m| m.overlay)
+            .is_some_and(|m| m.overlay.is_some())
     }
     /// Physical faces excluded by the pending safety mask in this view.
     pub fn masked_faces(&self, coord: TileCoord) -> &[u32] {
@@ -155,11 +164,7 @@ impl<O> NavView<O> {
     }
     /// Admitted spans on the named island.
     pub fn seam_intervals_on_island(&self, island: IslandId, border: u64) -> Option<&[[f64; 2]]> {
-        let b = self.root.seams.get(&(island, border))?;
-        if self.root.seam_masked(island, b) {
-            return Some(&[]);
-        }
-        Some(&self.root.borders[&((island, b.tile_a), b.edge_a)].intervals)
+        self.root.openings.get(&(island, border)).map(Arc::as_ref)
     }
     /// Resolved traversal and its two surface anchors.
     pub fn link(&self, id: OffMeshLinkId) -> Option<&ResolvedLink<O>> {
@@ -256,13 +261,14 @@ pub struct NavSnapshot<O> {
     islands: PagedCowMap<IslandId, IslandRecord<O>>,
     retired: PagedCowMap<IslandId, IslandIncarnation>,
     tiles: PagedCowMap<TileKey, Arc<NavTile<O>>>,
-    mounted: PagedCowMap<TileKey, Mounted<O>>,
+    mounted: PagedCowMap<TileKey, LogicalTile<O>>,
     obstacles: PagedCowMap<ObstacleId, DynamicObstacle<O>>,
     masks: PagedCowMap<TileKey, Arc<[u32]>>,
-    dirty: PagedCowMap<TileKey, Pending<O>>,
+    dirty: PagedCowMap<TileKey, DirtyWork<O>>,
     next_group: u64,
     provisional: Option<Arc<provisional::Candidate<O>>>,
     seams: PagedCowMap<SeamKey, SeamBinding>,
+    openings: PagedCowMap<SeamKey, Arc<[[f64; 2]]>>,
     borders: PagedCowMap<HalfEdge, BorderRef>,
     resolved: PagedCowMap<OffMeshLinkId, ResolvedLink<O>>,
     // Last bindings retained for retirement and rebinding when a carve hides an anchor.
@@ -293,6 +299,7 @@ impl<O: Default + Clone> Default for NavSnapshot<O> {
             next_group: Default::default(),
             provisional: Default::default(),
             seams: Default::default(),
+            openings: Default::default(),
             borders: Default::default(),
             resolved: Default::default(),
             dormant: Default::default(),
@@ -320,15 +327,6 @@ impl<O> NavSnapshot<O> {
     pub fn seams(&self) -> &PagedCowMap<SeamKey, SeamBinding> {
         &self.seams
     }
-    fn seam_masked(&self, island: IslandId, b: &SeamBinding) -> bool {
-        if self.masked((island, b.tile_a), b.edge_a.0)
-            || self.masked((island, b.tile_b), b.edge_b.0)
-        {
-            return true;
-        }
-        let group = |coord| self.dirty.get(&(island, coord)).map(|p| p.group);
-        group(b.tile_a).is_some_and(|g| group(b.tile_b) == Some(g))
-    }
     fn masked(&self, coord: TileKey, face: u32) -> bool {
         self.masks
             .get(&coord)
@@ -341,16 +339,24 @@ impl<O> NavSnapshot<O> {
 pub struct NavWorld<O> {
     root: Arc<NavSnapshot<O>>,
     authority: Arc<()>,
+    decision: Option<ProvisionalToken>,
 }
 impl<O: Default + Clone> Default for NavWorld<O> {
     fn default() -> Self {
         Self {
             root: Arc::default(),
             authority: Arc::new(()),
+            decision: None,
         }
     }
 }
 
+impl<O: Default + Clone> NavWorld<O> {
+    /// Create an empty world with the static island mounted.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 impl<O: Clone> NavWorld<O> {
     /// Create an immutable read epoch for the current root.
     pub fn view(&self) -> NavView<O> {
@@ -382,6 +388,10 @@ impl<O: Clone> NavWorld<O> {
     /// Restore the retained state on a new branch.
     pub fn restore(&mut self, snapshot: &Arc<NavSnapshot<O>>) {
         self.root = snapshot.clone();
+        self.decision = snapshot
+            .provisional
+            .as_ref()
+            .map(|_| ProvisionalToken::fresh());
         self.authority = Arc::new(());
     }
     // Origin and allocator edits are independent of the streaming decision.
@@ -393,7 +403,6 @@ impl<O: Clone> NavWorld<O> {
             let candidate = Arc::make_mut(&mut gate);
             candidate.prior = Arc::new(state.clone());
             edit(Arc::make_mut(&mut candidate.after));
-            candidate.changes.pose = candidate.after.pose;
             state.provisional = Some(gate);
         }
     }
@@ -446,9 +455,13 @@ macro_rules! dimension {
             pub fn to_local(&self, world: $vec) -> $vec {
                 world - self.root.origin
             }
+            /// Hash the same logical fields as `capture_with_digest`.
+            pub fn digest(&self) -> [u8; 32] {
+                self.root.digest($domain)
+            }
             /// Capture and hash every future-affecting field in logical order.
             pub fn capture_with_digest(&self) -> (Arc<NavSnapshot<$vec>>, [u8; 32]) {
-                (self.capture(), self.root.digest($domain))
+                (self.capture(), self.digest())
             }
         }
     };
@@ -460,7 +473,7 @@ dimension!(
     NavView2d,
     NavQuery2d,
     verim::DVec2,
-    "hodox.world.2d.v3"
+    "hodox.world.2d.v4"
 );
 #[cfg(feature = "3d")]
 dimension!(
@@ -468,5 +481,5 @@ dimension!(
     NavView3d,
     NavQuery3d,
     verim::DVec3,
-    "hodox.world.3d.v3"
+    "hodox.world.3d.v4"
 );

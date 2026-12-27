@@ -33,6 +33,11 @@ impl CanonicalHasher {
             self.scalar(v);
         }
         self.field(&[t.wall_convention() as u8]);
+        self.number(t.overrides().len() as u64);
+        for (&(face, side), &c) in t.overrides() {
+            self.number(face.into());
+            self.field(&[side, c as u8]);
+        }
         self.number(t.vertices().len() as u64);
         for &v in t.vertices() {
             self.point(v);
@@ -49,6 +54,34 @@ impl CanonicalHasher {
         for &c in t.cooked_costs() {
             self.scalar(c);
         }
+    }
+    fn replacement<V: SurfacePoint>(&mut self, r: &TileReplacement<V>) {
+        match r {
+            TileReplacement::FullyBlocked => self.field(&[0]),
+            TileReplacement::Inherited(tile) => {
+                self.field(&[1]);
+                self.tile(tile);
+            }
+            TileReplacement::Surface { tile, seams } => {
+                self.field(&[2]);
+                self.tile(tile);
+                self.number(seams.len() as u64);
+                for s in seams {
+                    self.number(s.border);
+                    for t in s.interval {
+                        self.scalar(t);
+                    }
+                    self.number(s.edge.0.into());
+                    self.field(&[s.edge.1]);
+                }
+            }
+        }
+    }
+    fn obstacle<V: SurfacePoint>(&mut self, o: &DynamicObstacle<V>) {
+        self.point(o.min);
+        self.point(o.max);
+        self.scalar(o.padding);
+        self.field(&[o.active as u8]);
     }
     pub(super) fn binding(&mut self, b: &SeamBinding) {
         let s = &b.seam;
@@ -130,17 +163,17 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             h.number(inc.0);
         }
         h.number(self.tiles.len() as u64);
-        for (&coord, t) in self.tiles.iter() {
+        for (&coord, mounted) in self.mounted.iter() {
             h.number(coord.0.0);
             h.coord(coord.1);
-            h.tile(t);
-            let mounted = &self.mounted[&coord];
+
             h.number(mounted.variant.0.into());
-            h.field(&[mounted.overlay as u8]);
-            let package = &mounted.package;
-            if mounted.variant.0 != 0 || mounted.overlay {
-                h.tile(&package.base);
+            h.field(&[mounted.overlay.is_some() as u8]);
+            if let Some(r) = &mounted.overlay {
+                h.replacement(r);
             }
+            let package = &mounted.package;
+            h.tile(&package.base);
             h.number(package.variants.len() as u64);
             for (&variant, product) in &package.variants {
                 h.number(variant.0.into());
@@ -169,15 +202,15 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             h.field(&[link.is_some() as u8, dormant.is_some() as u8]);
             if let Some(l) = link.or(dormant) {
                 h.resolved_link(l);
+                for point in l.points {
+                    h.point(point);
+                }
             }
         }
         h.number(self.obstacles.len() as u64);
         for (&id, o) in self.obstacles.iter() {
             h.number(id.0);
-            h.point(o.min);
-            h.point(o.max);
-            h.scalar(o.padding);
-            h.field(&[o.active as u8]);
+            h.obstacle(o);
         }
         h.number(self.masks.len() as u64);
         for (&coord, faces) in self.masks.iter() {
@@ -188,40 +221,39 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 h.number(face.into());
             }
         }
+        // The mask derives from face exclusions and coupled sheet coverage.
+        // Include its effective fragment identities for checkpoint comparison.
+        let masked = self.seam_masks();
+        h.number(masked.len() as u64);
+        for ((island, border), part) in masked {
+            h.number(island.0);
+            h.number(border);
+            h.number(part.into());
+        }
         h.number(self.next_group);
         h.number(self.dirty.len() as u64);
         for (&(island, coord), p) in self.dirty.iter() {
             h.number(island.0);
             h.coord(coord);
             h.number(p.group.0);
-            h.number(p.first);
+            h.number(p.first_enqueued_tick);
+            h.number(p.footprints.len() as u64);
+            for o in &p.footprints {
+                h.obstacle(o);
+            }
+            h.number(p.sheets.len() as u64);
+            for sheet in &p.sheets {
+                h.number(sheet.0.into());
+            }
             h.field(&[p.staged.is_some() as u8]);
             if let Some(tile) = &p.staged {
-                h.tile(tile);
+                h.replacement(tile);
             }
         }
         h.field(&[self.provisional.is_some() as u8]);
         if let Some(gate) = &self.provisional {
             // The visible fields above are the exact cancellation root.
             h.field(&gate.after.digest(domain));
-            h.number(gate.changes.moved.len() as u64);
-            for id in &gate.changes.moved {
-                h.number(id.0);
-            }
-            h.number(gate.changes.tile_keys.len() as u64);
-            for &(island, c) in &gate.changes.tile_keys {
-                h.number(island.0);
-                h.coord(c);
-            }
-            h.number(gate.changes.links.len() as u64);
-            for id in &gate.changes.links {
-                h.number(id.0);
-            }
-            h.number(gate.policies.len() as u64);
-            for &(id, p) in &gate.policies {
-                h.number(id.0);
-                h.field(&[p as u8]);
-            }
         }
         h.finish()
     }

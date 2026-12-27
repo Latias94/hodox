@@ -52,6 +52,9 @@ pub struct Bvh<const N: usize>(Vec<Node<N>>);
 
 impl<const N: usize> Bvh<N> {
     pub(crate) fn build(boxes: &[Aabb<N>]) -> Self {
+        if boxes.is_empty() {
+            return Self(Vec::new());
+        }
         let mut order: Vec<_> = (0..boxes.len() as u32).collect();
         let mut tree = Self(Vec::with_capacity(boxes.len() * 2 - 1));
         tree.split(boxes, &mut order);
@@ -88,6 +91,9 @@ impl<const N: usize> Bvh<N> {
 
     /// Visit overlapping faces in deterministic tree order.
     pub fn visit(&self, min: [f64; N], max: [f64; N], mut visitor: impl FnMut(u32)) {
+        if self.0.is_empty() {
+            return;
+        }
         // Median splits and u32 face indices bound the stack to 33 entries.
         let mut stack = [0u32; 64];
         stack[0] = (self.0.len() - 1) as u32;

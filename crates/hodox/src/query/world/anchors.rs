@@ -81,7 +81,7 @@ impl<V: Copy> LinkEdits<V> {
     }
 }
 impl<V: SurfacePoint> NavSnapshot<V> {
-    fn snap_link(
+    pub(super) fn snap_link(
         &self,
         mut desc: OffMeshLinkDesc<V>,
         anchors: [LinkAnchor<V>; 2],

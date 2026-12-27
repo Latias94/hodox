@@ -179,7 +179,10 @@ fn scenario_three_docking_boarding_and_rebase() {
     assert_eq!(plan(&v, l.points[0], l.points[1]).cost, l.distance());
     let (small, _) = w.set_island_pose(SHIP, pose(4.01, FRAC_PI_2)).unwrap();
     assert!(cross.corridor.validate(&small, &w.view()));
-    assert!(core::ptr::eq(v.regional_graph(), w.view().regional_graph()));
+    assert!(
+        v.regional_graph()
+            .shares_surface_hierarchy(w.view().regional_graph())
+    );
     let (away, _) = w.set_island_pose(SHIP, pose(6., FRAC_PI_2)).unwrap();
     assert!(!cross.corridor.validate(&away, &w.view()));
     assert!(w.view().link(id).unwrap().distance() > l.distance());
@@ -270,7 +273,8 @@ fn final_state_anchor_swap_can_be_cancelled_or_published_atomically() {
         w.provisional_view().unwrap().link(first).unwrap().faces[0].island,
         SHIP
     );
-    w.cancel_provisional().unwrap();
+    w.cancel_provisional(&w.provisional_token().unwrap())
+        .unwrap();
     assert!(Arc::ptr_eq(&root, &w.capture()));
     let mut bad = swap(&w);
     bad.set_link_anchors(second, World(Q::ZERO), reverse.start);
@@ -488,63 +492,4 @@ fn two_ships_swap_world_berths_in_one_tick() {
     assert_eq!(plan(&view, a, b).cost, route.cost);
 }
 
-#[test]
-fn provisional_motion_and_independent_rebase_advance_distinct_pose_ticks() {
-    let (mut w, _) = dock(Open);
-    let mut tx = w.begin_transaction();
-    tx.set_island_pose(SHIP, pose(10., 0.));
-    w.publish_provisional(tx).unwrap();
-    assert!(w.shift_origin(BASE));
-    let saved = w.capture();
-    w.cancel_provisional().unwrap();
-    assert_eq!(w.view().pose_revision(), PoseRevision(1));
-    assert_eq!(ship(&w.view()), pose(3., FRAC_PI_4));
-    w.restore(&saved);
-    let (changes, _) = w.finalize_provisional().unwrap();
-    assert_eq!(changes.pose, PoseRevision(2));
-    assert_eq!(w.view().pose_revision(), changes.pose);
-    assert_eq!(ship(&w.view()), pose(10., 0.));
-    assert_eq!(*w.view().origin(), BASE);
-}
-
-#[test]
-fn ship_local_link_and_corridor_follow_the_same_rigid_motion() {
-    let (mut w, id) = dock(Open);
-    let mut tx = w.begin_transaction();
-    tx.remove_seam_on_island(SHIP, 3);
-    tx.set_link_anchors(
-        id,
-        IslandLocal {
-            island: SHIP,
-            point: BOARD,
-        },
-        IslandLocal {
-            island: SHIP,
-            point: CABIN,
-        },
-    );
-    w.commit(tx).unwrap();
-    let before = w.view();
-    let [a, b] = before.link(id).unwrap().points;
-    let route = plan(&before, a, b);
-    assert_eq!(route.corridor.links().count(), 1);
-    let p = pose(100., -FRAC_PI_2);
-    let (changes, delta) = w.set_island_pose(SHIP, p).unwrap();
-    let v = w.view();
-    assert!(delta.1.is_empty());
-    assert!(route.corridor.validate(&changes, &v));
-    let [a, b] = v.link(id).unwrap().points;
-    assert_eq!([a, b], [BOARD, CABIN].map(|x| p.local_to_world(x)));
-    let mut steps = Vec::with_capacity(16);
-    let mut scratch = QueryScratch::with_capacity(64, 16);
-    assert_eq!(
-        v.query()
-            .pull_funnel(&route.corridor, WORK, &mut scratch, &mut steps),
-        Complete
-    );
-    assert!(
-        steps
-            .iter()
-            .any(|s| matches!(s,NavPathStep::OffMeshLink{start,end,..} if (*start,*end)==(a,b)))
-    );
-}
+mod audit;

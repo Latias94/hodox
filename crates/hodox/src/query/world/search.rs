@@ -81,15 +81,9 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         };
         let outgoing = ends(a.points(face), side, portal.reverse);
         let mut incoming = outgoing;
-        let via = portal.border.map(|id| {
-            let binding = &self.seams[&id];
-            let edge = if portal.reverse {
-                binding.edge_a
-            } else {
-                binding.edge_b
-            };
-            incoming = ends(b.points(other), edge.1, !portal.reverse);
-            self.graph.portals()[&PortalId::seam(id, portal.reverse)]
+        let via = portal.border.map(|(id, other_side)| {
+            incoming = ends(b.points(other), other_side, !portal.reverse);
+            self.graph.portals()[&id]
         });
         let crease = a.normal(face) != b.normal(other)
             || a.uncertain_plane(face)

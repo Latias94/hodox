@@ -18,11 +18,20 @@ pub enum PortalId {
     Seam(u64, bool),
     /// Island-local border identity and reverse flag.
     IslandSeam(IslandId, u64, bool),
+    /// Additional ordered fragment of a carved source seam.
+    Segment(SeamKey, u32, bool),
     /// World link and reverse flag.
     Link(OffMeshLinkId, bool),
 }
 impl PortalId {
-    pub(super) fn seam((island, id): SeamKey, reverse: bool) -> Self {
+    pub(super) fn segment(r: &BorderRef) -> Self {
+        if r.part == 0 {
+            Self::seam(r.id, r.reverse)
+        } else {
+            Self::Segment(r.id, r.part, r.reverse)
+        }
+    }
+    fn seam((island, id): SeamKey, reverse: bool) -> Self {
         if island.0 == 0 {
             Self::Seam(id, reverse)
         } else {
@@ -41,6 +50,15 @@ pub struct RegionalPortal {
     pub to: SurfaceKey,
     /// Geometry, cost and endpoint product fingerprint.
     pub stamp: [u8; 32],
+    pub(in crate::query) dependency_stamp: [u8; 32],
+}
+impl RegionalPortal {
+    fn price(&mut self, distance: f64) {
+        let mut cost = CanonicalHasher::new("hodox.crossing.v1");
+        cost.field(&self.dependency_stamp);
+        cost.field(&distance.to_le_bytes());
+        self.stamp = cost.finish();
+    }
 }
 /// Regional graph change, ordered by directed portal identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,11 +115,13 @@ impl SurfaceHierarchy {
         for k in [from, to] {
             h.field(&self.products[&k.tile_key()]);
         }
+        let stamp = h.finish();
         RegionalPortal {
             id,
             from,
             to,
-            stamp: h.finish(),
+            stamp,
+            dependency_stamp: stamp,
         }
     }
     fn labels_for(&self, edges: &BTreeMap<PortalId, RegionalPortal>) -> Vec<usize> {
@@ -133,36 +153,30 @@ impl SurfaceHierarchy {
                 surface.nodes.entry(region(key)).or_default().areas |= 1 << area.index();
             }
         }
-        for (&id, b) in root.seams.iter() {
-            for reverse in [false, true] {
-                let (coord, (face, side)) = if reverse {
-                    (b.tile_b, b.edge_b)
-                } else {
-                    (b.tile_a, b.edge_a)
-                };
-                let coord = (id.0, coord);
-                let tile = &root.tiles[&coord];
-                let from = root.key(coord, face);
-                let f = NavQueryFilter::new(tile.profile(), NavAreaMask::ALL);
-                if let Some(portal) = root.portal(from, side, &f) {
-                    // One regional edge represents the union. Refinement enumerates
-                    // every interval independently, using the same border record.
-                    let to = portal.dest;
-                    let mut h = CanonicalHasher::new("hodox.border.v1");
-                    h.binding(b);
-                    let id = PortalId::seam(id, reverse);
-                    let edge = surface.edge(id, from, to, h);
-                    surface
-                        .nodes
-                        .get_mut(&region(to))
-                        .unwrap()
-                        .incoming
-                        .push(id);
-                    surface.seams.insert(id, edge);
+        for (&(coord, (face, side)), border) in root.borders.iter() {
+            let from = root.key(coord, face);
+            let f = NavQueryFilter::new(root.tiles[&coord].profile(), NavAreaMask::ALL);
+            if let Some(portal) = root.portal(from, side, &f) {
+                let to = portal.dest;
+                let mut h = CanonicalHasher::new("hodox.border.v1");
+                h.binding(&root.seams[&border.id]);
+                h.field(&[side, border.other.1.1]);
+                for t in border.span {
+                    h.field(&t.to_le_bytes());
                 }
+                let id = PortalId::segment(border);
+                let edge = surface.edge(id, from, to, h);
+                surface
+                    .nodes
+                    .get_mut(&region(to))
+                    .unwrap()
+                    .incoming
+                    .push(id);
+                surface.seams.insert(id, edge);
             }
         }
         for (i, node) in surface.nodes.values_mut().enumerate() {
+            node.incoming.sort_unstable();
             node.component = i + 1;
         }
         let labels = surface.labels_for(&surface.seams);
@@ -245,9 +259,9 @@ impl core::ops::Index<&PortalId> for PortalDirectory {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RegionalGraph {
     portals: PortalDirectory,
-    incoming: BTreeMap<RegionKey, Vec<PortalId>>,
-    links: BTreeMap<SurfaceKey, Vec<PortalId>>,
-    components: Vec<usize>,
+    incoming: Arc<BTreeMap<RegionKey, Vec<PortalId>>>,
+    links: Arc<BTreeMap<SurfaceKey, Vec<PortalId>>>,
+    components: Arc<Vec<usize>>,
 }
 impl RegionalGraph {
     /// Whether both graphs retain the exact same local hierarchy.
@@ -308,23 +322,59 @@ impl RegionalGraph {
                 let i = usize::from(reverse);
                 let mut h = CanonicalHasher::new("hodox.link.v1");
                 h.resolved_link(link);
-                let edge = graph.portals.surface.edge(
+                let mut edge = graph.portals.surface.edge(
                     PortalId::Link(id, reverse),
                     link.faces[i],
                     link.faces[1 - i],
                     h,
                 );
-                graph
-                    .incoming
+                if edge.from.island != edge.to.island {
+                    edge.price(link.distance());
+                }
+                Arc::make_mut(&mut graph.incoming)
                     .entry(region(edge.to))
                     .or_default()
                     .push(edge.id);
-                graph.links.entry(edge.from).or_default().push(edge.id);
+                Arc::make_mut(&mut graph.links)
+                    .entry(edge.from)
+                    .or_default()
+                    .push(edge.id);
                 graph.portals.external.insert(edge.id, edge);
             }
         }
-        graph.components = graph.portals.surface.labels_for(&graph.portals.external);
+        graph.components = Arc::new(graph.portals.surface.labels_for(&graph.portals.external));
         graph
+    }
+    // Pose-only repricing leaves connectivity and every local index shared.
+    pub(super) fn reprice<V: SurfacePoint>(
+        root: &mut NavSnapshot<V>,
+        changed: &[OffMeshLinkId],
+    ) -> Vec<PortalChange> {
+        let mut result = Vec::new();
+        for &id in changed {
+            let Some(link) = root.resolved.get(&id) else {
+                continue;
+            };
+            if link.faces[0].island == link.faces[1].island {
+                continue;
+            }
+            for reverse in [false, true] {
+                let key = PortalId::Link(id, reverse);
+                let Some(&old) = root.graph.portals.external.get(&key) else {
+                    continue;
+                };
+                let mut edge = old;
+                edge.price(link.distance());
+                if edge != old {
+                    Arc::make_mut(&mut root.graph)
+                        .portals
+                        .external
+                        .insert(key, edge);
+                    result.push(PortalChange::Updated(old, edge));
+                }
+            }
+        }
+        result
     }
     pub(super) fn diff(&self, old: &Self) -> Vec<PortalChange> {
         let mut changes = BTreeMap::new();
@@ -371,7 +421,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         self.allowed(e.from, f)
             && self.allowed(e.to, f)
             && match id {
-                PortalId::Seam(..) | PortalId::IslandSeam(..) => true,
+                PortalId::Seam(..) | PortalId::IslandSeam(..) | PortalId::Segment(..) => true,
                 PortalId::Link(link, _) => f.areas.contains(self.resolved[&link].desc.area),
             }
     }
