@@ -197,6 +197,18 @@ fn tile(report: &mut Report<'_>, path: &str, left: &PortableTileState, right: &P
         &right.package_epochs,
         scalar,
     );
+    // An absent product map means no overrides. Report even the first or
+    // last changed label at its individual half-edge.
+    let empty = EdgeClearance::new();
+    let (a, b) = (&left.variant_overrides, &right.variant_overrides);
+    for id in a.keys().merge_keys(b.keys()) {
+        report.map(
+            &format!("{path}.variant_overrides[{id:?}]"),
+            a.get(id).unwrap_or(&empty),
+            b.get(id).unwrap_or(&empty),
+            scalar,
+        );
+    }
     report.optional(
         format!("{path}.overlay"),
         left.overlay.as_ref(),

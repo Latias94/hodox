@@ -55,7 +55,7 @@ fn export_product<V: SurfacePoint>(tile: &NavTile<V>) -> PortableNavTile {
     }
 }
 fn import_product<V: SurfacePoint>(tile: &PortableNavTile) -> Result<Arc<NavTile<V>>> {
-    let mut result = nav_tile(TileInput {
+    let result = nav_tile(TileInput {
         vertices: tile.vertices.iter().copied().map(point).collect(),
         triangles: &tile.triangles,
         areas: &tile.areas,
@@ -66,12 +66,18 @@ fn import_product<V: SurfacePoint>(tile: &PortableNavTile) -> Result<Arc<NavTile
         clearance: tile.wall_clearance,
     })?
     .with_epoch(tile.epoch);
-    for (&(face, side), &clearance) in &tile.edge_clearance {
+    Ok(Arc::new(with_clearance(result, &tile.edge_clearance)?))
+}
+pub(super) fn with_clearance<V: SurfacePoint>(
+    mut result: NavTile<V>,
+    edges: &EdgeClearance,
+) -> Result<NavTile<V>> {
+    for (&(face, side), &clearance) in edges {
         result = result
             .with_edge_clearance(face, side, clearance)
             .map_err(|_| CookError::InvalidReference)?;
     }
-    Ok(Arc::new(result))
+    Ok(result)
 }
 pub(super) fn export_replacement<V: SurfacePoint>(
     replacement: &TileReplacement<V>,

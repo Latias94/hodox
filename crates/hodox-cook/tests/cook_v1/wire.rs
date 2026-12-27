@@ -18,7 +18,12 @@ pub(super) fn state() -> PortableCheckpoint {
         },
     );
     cp.retired_islands.insert(IslandId(2), IslandIncarnation(2));
-    cp.tiles.insert(TILE, PortableTileState::default());
+    let mut tile = PortableTileState::default();
+    tile.variant_overrides.insert(
+        TileVariantId(0),
+        BTreeMap::from([((0, 2), WallClearanceConvention::SolidBoundary)]),
+    );
+    cp.tiles.insert(TILE, tile);
     cp.tiles.insert(PEER, PortableTileState::default());
     cp.seams.insert(
         (IslandId(0), 30),
@@ -92,7 +97,14 @@ pub(super) fn flipped() -> PortableCheckpoint {
     b.meta.origin[0] = f64::from_bits(1f64.to_bits() ^ 1);
     b.islands.get_mut(&IslandId(1)).unwrap().translation[0] = b.meta.origin[0];
     b.retired_islands.get_mut(&IslandId(2)).unwrap().0 ^= 1;
-    b.tiles.get_mut(&TILE).unwrap().epoch.0 ^= 1;
+    let tile = b.tiles.get_mut(&TILE).unwrap();
+    tile.epoch.0 ^= 1;
+    tile.variant_overrides
+        .get_mut(&TileVariantId(0))
+        .unwrap()
+        .insert((0, 2), WallClearanceConvention::ErodedAgentCenter);
+    b.seams.get_mut(&(IslandId(0), 30)).unwrap().seam.provenance =
+        SeamProvenance::ExplicitBorderContract(7);
     b.links
         .get_mut(&LINK)
         .unwrap()
@@ -108,6 +120,8 @@ pub(super) fn flipped() -> PortableCheckpoint {
     let candidate = b.provisional.as_mut().unwrap();
     candidate.meta.origin = b.meta.origin;
     candidate.meta.topology.0 ^= 1;
+    candidate.meta.pose.0 ^= 1;
+    candidate.meta.admission.0 ^= 1;
     b
 }
 #[test]
@@ -117,39 +131,66 @@ fn logical_diff_localizes_bits_and_absence_in_every_section() {
     let diff = diff_checkpoints(&a, &b);
     let paths = [
         ("META", "origin[0]"),
-        ("ISLANDS", ".translation[0]"),
-        ("RETIRED_ISLANDS", ".incarnation"),
-        ("TILES", ".epoch"),
-        ("LINKS", ".policy"),
-        ("LINKS", ".desc.tag"),
-        ("OBSTACLES", ".max[0]"),
-        ("FACE_MASKS", "][0]"),
-        ("DIRTY_QUEUE", ".first_enqueued_tick"),
+        ("ISLANDS", "[IslandId(1)].translation[0]"),
+        ("RETIRED_ISLANDS", "[IslandId(2)].incarnation"),
+        ("TILES", "[(IslandId(0), TileCoord(0, 0))].epoch"),
+        (
+            "TILES",
+            "[(IslandId(0), TileCoord(0, 0))].variant_overrides[TileVariantId(0)][(0, 2)]",
+        ),
+        ("SEAMS", "[(IslandId(0), 30)].provenance"),
+        ("LINKS", "[OffMeshLinkId(0)].policy"),
+        ("LINKS", "[OffMeshLinkId(0)].binding.desc.tag"),
+        ("OBSTACLES", "[ObstacleId(0)].max[0]"),
+        ("FACE_MASKS", "[(IslandId(0), TileCoord(0, 0))][0]"),
+        (
+            "DIRTY_QUEUE",
+            "[(IslandId(0), TileCoord(0, 0))].first_enqueued_tick",
+        ),
         ("META", "provisional.origin[0]"),
         ("META", "provisional.topology"),
+        ("META", "provisional.pose"),
+        ("META", "provisional.admission"),
     ];
     assert_eq!(diff.0.len(), paths.len());
     for (d, (section, path)) in diff.0.iter().zip(paths) {
         assert_eq!(d.section, section);
-        assert!(d.path.contains(path));
+        assert_eq!(d.path, path);
         assert_eq!(d.kind, DiffKind::Changed);
         let l = d.left_bits.as_ref().unwrap();
         let r = d.right_bits.as_ref().unwrap();
-        assert_eq!(l.len(), r.len());
-        assert_eq!(l[0] ^ r[0], 1);
-        assert_eq!(l[1..], r[1..]);
+        // The provenance tag precedes the contract ID. Every other change
+        // flips the low bit of the first byte of the reported field.
+        let mut expected = l.clone();
+        expected[usize::from(section == "SEAMS")] ^= 1;
+        assert_eq!(&expected, r, "{section} {path}");
     }
     let empty = PortableCheckpoint {
         meta: a.meta,
         ..Default::default()
     };
+    let missing_paths = [
+        ("ISLANDS", "[IslandId(1)]"),
+        ("RETIRED_ISLANDS", "[IslandId(2)]"),
+        ("TILES", "[(IslandId(0), TileCoord(0, 0))]"),
+        ("TILES", "[(IslandId(0), TileCoord(1, 0))]"),
+        ("SEAMS", "[(IslandId(0), 30)]"),
+        ("LINKS", "[OffMeshLinkId(0)]"),
+        ("OBSTACLES", "[ObstacleId(0)]"),
+        ("FACE_MASKS", "[(IslandId(0), TileCoord(0, 0))]"),
+        ("SEAM_MASKS", "[((IslandId(0), 30), 4)]"),
+        ("DIRTY_QUEUE", "[(IslandId(0), TileCoord(0, 0))]"),
+        ("DIRTY_QUEUE", "[(IslandId(0), TileCoord(1, 0))]"),
+        ("PROVISIONAL", "candidate"),
+    ];
     for (left, right, kind) in [
         (&a, &empty, DiffKind::MissingRight),
         (&empty, &a, DiffKind::MissingLeft),
     ] {
         let missing = diff_checkpoints(left, right);
-        assert_eq!(missing.0.len(), 12);
-        for d in &missing.0 {
+        assert_eq!(missing.0.len(), missing_paths.len());
+        for (d, expected) in missing.0.iter().zip(missing_paths) {
+            assert_eq!((d.section, d.path.as_str()), expected);
             assert_eq!(d.kind, kind);
             assert_eq!(d.left_bits.is_none(), kind == DiffKind::MissingLeft);
             assert_ne!(d.left_bits.is_some(), d.right_bits.is_some())
@@ -308,10 +349,15 @@ fn invalid_nested_lengths_floats_indices_and_keys_are_rejected() {
             .try_into()
             .unwrap(),
     ) as usize;
-    let tri = first_vertex_count + 16 + n * 24;
+    // Three u64 counts precede the first triangle index (vertices, sources, triangles).
+    let tri = first_vertex_count + 24 + n * 24;
     bad[tri..tri + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(CookedBundle2d::decode(&bad).is_err());
+    assert_eq!(
+        CookedBundle2d::decode(&bad),
+        Err(CookError::InvalidReference)
+    );
     let mut cp = state();
+    cp.provisional.as_mut().unwrap().meta.topology.0 += 1;
     cp.islands.insert(
         IslandId(3),
         PortableIsland {
@@ -421,3 +467,6 @@ fn truncated_mutated_and_cumulatively_over_budget_frames() {
             .unwrap()
     );
 }
+
+#[path = "validation.rs"]
+mod validation;

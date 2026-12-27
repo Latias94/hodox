@@ -99,7 +99,7 @@ struct Endpoint {
     parent: u64,
     sources: [u64; 2],
     source: Option<u64>,
-    profile: u32,
+    profile: AgentProfile,
 }
 impl<const D: usize> CookedBundle<D> {
     /// Check geometry, manifold topology, source lineage and every reference.
@@ -127,13 +127,18 @@ impl<const D: usize> CookedBundle<D> {
                     ..key
                 })
                 .ok_or(CookError::InvalidReference)?;
-            if base.profile_index != tile.profile_index {
-                return Err(CookError::InvalidReference);
-            }
             let p = self
                 .profiles
                 .get(tile.profile_index as usize)
                 .ok_or(CookError::InvalidReference)?;
+            if self
+                .profiles
+                .get(base.profile_index as usize)
+                .map(|p| p.profile)
+                != Some(p.profile)
+            {
+                return Err(CookError::InvalidReference);
+            }
             tile.validate(
                 p.profile,
                 self.grid.bounds(key.coord)?,
@@ -178,7 +183,7 @@ impl<const D: usize> CookedBundle<D> {
                     parent: tile.logical_faces[f].0 as u32 as u64,
                     sources: [u, v],
                     source: common_edge(u, v),
-                    profile: tile.profile_index,
+                    profile: self.profiles[tile.profile_index as usize].profile,
                 })
             };
             let a = endpoint(b.tile_a, b.edge_a)?;

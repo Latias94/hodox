@@ -220,7 +220,7 @@ impl Stitch {
                     }
                 }
             }
-            knots.sort_by(f64::total_cmp);
+            knots.sort_unstable_by(f64::total_cmp);
             knots.dedup();
             let mut spans = BTreeMap::new();
             for edge in &edges {

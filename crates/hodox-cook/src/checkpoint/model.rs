@@ -34,6 +34,8 @@ pub struct PortableIsland {
 }
 record!(PortableIsland, incarnation: IslandIncarnation, translation: [f64; 3],
     yaw_rad: f64, pose_revision: PoseRevision);
+/// Explicit boundary labels, including entries equal to the product default.
+pub type EdgeClearance = BTreeMap<(u32, u8), WallClearanceConvention>;
 /// Immutable product selection and its published overlay.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PortableTileState {
@@ -45,11 +47,14 @@ pub struct PortableTileState {
     pub owner: Option<PortableTileOwner>,
     /// Content epochs of alternatives other than the selection, plus base zero if nonzero.
     pub package_epochs: BTreeMap<TileVariantId, TileEpoch>,
+    /// Nonempty override maps for mounted products, including the base (zero).
+    pub variant_overrides: BTreeMap<TileVariantId, EdgeClearance>,
     /// Published replacement on the selected immutable base.
     pub overlay: Option<PortableReplacement>,
 }
 record!(PortableTileState, variant: TileVariantId, epoch: TileEpoch,
     owner: Option<PortableTileOwner>, package_epochs: BTreeMap<TileVariantId, TileEpoch>,
+    variant_overrides: BTreeMap<TileVariantId, EdgeClearance>,
     overlay: Option<PortableReplacement>);
 /// Canonical replacement geometry; no BVH, page tree or physical handle is stored.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,14 +76,14 @@ pub struct PortableNavTile {
     /// Default clearance convention for the surface.
     pub wall_clearance: WallClearanceConvention,
     /// Per-boundary-half-edge clearance overrides, including explicit defaults.
-    pub edge_clearance: BTreeMap<(u32, u8), WallClearanceConvention>,
+    pub edge_clearance: EdgeClearance,
     /// Producer content generation.
     pub epoch: TileEpoch,
 }
 record!(PortableNavTile, vertices: Vec<[f64; 3]>, triangles: Vec<[u32; 3]>,
     areas: Vec<NavAreaId>, area_costs: [f64; AREA_COUNT], logical_faces: Vec<LogicalFaceId>,
     sheets: Vec<SurfaceSheetId>, profile: AgentProfile, wall_clearance: WallClearanceConvention,
-    edge_clearance: BTreeMap<(u32, u8), WallClearanceConvention>, epoch: TileEpoch);
+    edge_clearance: EdgeClearance, epoch: TileEpoch);
 /// One surviving source border fragment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PortableReplacementSeam {

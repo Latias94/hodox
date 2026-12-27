@@ -17,6 +17,9 @@ use hodox_cook::{
     diff::diff_checkpoints,
 };
 
+#[path = "checkpoint_world/products.rs"]
+mod products;
+
 const SHIP: IslandId = IslandId(1);
 const STATIC: IslandId = IslandId(0);
 const BERTH: TileCoord = TileCoord(0, 0);
@@ -246,6 +249,7 @@ fn lifecycle<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>) {
     );
     live.commit(transaction).unwrap();
     let before = fixture.export(&live);
+    products::pose_only_candidate(fixture, &before, dormant);
 
     let mut transaction = live.begin_transaction_at(3);
     transaction.set_island_pose(SHIP, pose(12.));
@@ -442,7 +446,7 @@ fn reject_bad_references<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D
 
     let mut bad_seam = checkpoint.clone();
     bad_seam.seams.values_mut().next().unwrap().edge_a.0 = u32::MAX;
-    assert!(matches!(restore(&bad_seam), Some(CookError::World(_))));
+    assert_eq!(restore(&bad_seam), Some(CookError::InvalidReference));
 
     let mut removed_seams = checkpoint;
     removed_seams.seams.clear();
@@ -453,7 +457,7 @@ fn reject_bad_references<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D
 struct Fixture<V, const D: usize> {
     bundle: CookedBundle<D>,
     mount_world: fn(&CookedBundle<D>) -> Result<NavWorld<V>, CookError>,
-    export_world: fn(&NavWorld<V>, [u8; 32]) -> Result<PortableCheckpoint, CookError>,
+    export_world: fn(&NavWorld<V>, &CookedBundle<D>) -> Result<PortableCheckpoint, CookError>,
     restore_world: fn(&PortableCheckpoint, &CookedBundle<D>) -> Result<NavWorld<V>, CookError>,
     digest_world: fn(&NavWorld<V>) -> [u8; 32],
 }
@@ -465,7 +469,7 @@ impl<V, const D: usize> Fixture<V, D> {
         (self.restore_world)(checkpoint, &self.bundle).unwrap()
     }
     fn export(&self, world: &NavWorld<V>) -> PortableCheckpoint {
-        (self.export_world)(world, self.bundle.digest().unwrap()).unwrap()
+        (self.export_world)(world, &self.bundle).unwrap()
     }
     fn digest(&self, world: &NavWorld<V>) -> [u8; 32] {
         (self.digest_world)(world)
@@ -485,6 +489,22 @@ macro_rules! qualify {
                     restore_world: hodox_cook::$restore,
                     digest_world: NavWorld::<$point>::digest,
                 }
+            }
+            #[test]
+            fn selected_and_unselected_edge_clearance() {
+                products::clearance(&fixture());
+            }
+            #[test]
+            fn all_products_need_bundle_backing() {
+                products::backing(&fixture());
+            }
+            #[test]
+            fn source_seams_need_selected_product_evidence() {
+                products::provenance(fixture());
+            }
+            #[test]
+            fn same_agent_with_different_wall_conventions() {
+                products::profiles(fixture());
             }
             #[test]
             fn pose_bits_at_equal_revision() {

@@ -413,8 +413,8 @@ fn v1_wire_fingerprints() {
         [
             "fea0f15d9adab8d749062c11f0ee9311d6c77e86bfe99b8ef6cbea3090571ce2",
             "0bfab01922ccd062f76f6589a2e55a4e228c8b66fd837e8959a8a434f7bb1acf",
-            "5cc964796b7209f0a5a4b0a89ab7247c6d32e304700dfee96dd19c253f334ece",
-            "9dd93a31b8e673a0e002da011736702953c862fe43946ee64c0c8b6d3eb730c1",
+            "3011f9040213927a81653fb57d7d035d1223d7d6cb45c87e2ba388ebb520a85f",
+            "a189be9377228b1c21447d84cced00aec23be2873990191fc473c682273e283f",
         ]
     );
 }
@@ -497,15 +497,49 @@ fn budget_covers_map_nodes_and_transient_seam_set() {
         + leaf::<u64, CookedSeam>()
         + leaf::<(TileKey, (u32, u8)), ()>();
     assert!(budget.used() >= minimum as u64);
+    let used = |cp: &PortableCheckpoint| {
+        let bytes = cp.encode().unwrap();
+        let mut budget = BinaryBudget::default();
+        PortableCheckpoint::decode_with_budget(&bytes, &mut budget).unwrap();
+        budget.used() - bytes.len() as u64
+    };
     let mut cp = state();
+    cp.provisional = None;
+    cp.seam_masks.clear();
+    let baseline = used(&cp);
     cp.seam_masks
         .extend((0..12).map(|part| ((IslandId(0), 30), part)));
-    let bytes = cp.encode().unwrap();
-    let mut budget = BinaryBudget::default();
-    PortableCheckpoint::decode_with_budget(&bytes, &mut budget).unwrap();
-    assert!(
-        budget.used()
-            >= (bytes.len() + 3 * leaf::<(PortableSeamKey, u32), ()>() + 12 * size_of::<usize>())
-                as u64
-    );
+    let minimum = 3 * leaf::<(PortableSeamKey, u32), ()>() + 12 * size_of::<usize>();
+    assert!(used(&cp) - baseline >= minimum as u64);
+}
+
+#[test]
+fn mixed_exponent_normals_keep_the_slope_when_cofactors_underflow() {
+    let pow = |e: i32| f64::from_bits(((1023 + e) as u64) << 52);
+    let agent = AgentProfile::new(0.1, 1.8, 0.4, 0.5).unwrap();
+    // Both raw cofactors underflow at -450. Common scaling leaves two
+    // subnormal cofactors at +273 and loses the smaller one at +300.
+    for exponent in [-450, 273, 300] {
+        let points = [[0.; 3], [pow(exponent), 0., 0.], [0., pow(-800), pow(-750)]];
+        assert!(walkable_3d(points, agent));
+        let strict = AgentProfile::new(0.1, 1.8, 0.4, pow(-51)).unwrap();
+        assert!(!walkable_3d(points, strict));
+        let raw = RawMesh3d {
+            vertices: points.to_vec(),
+            triangles: vec![[0, 1, 2]],
+            areas: vec![area(0)],
+            area_costs: [1.; AREA_COUNT],
+            profile: agent,
+            wall_clearance: WallClearanceConvention::SolidBoundary,
+        };
+        let grid = TileGridSpec {
+            tile_size: pow(exponent.max(0)),
+            ..grid()
+        };
+        let asset = raw.compile(grid).unwrap();
+        assert_eq!(
+            CookedBundle3d::decode(&asset.encode().unwrap()).unwrap(),
+            asset
+        );
+    }
 }

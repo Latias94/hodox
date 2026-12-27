@@ -96,7 +96,7 @@ pub struct SparseDelta {
     pub islands: Changes<IslandId, PortableIsland>,
     /// Retired occupant edits.
     pub retired_islands: Changes<IslandId, IslandIncarnation>,
-    /// Package selection, ownership and overlay edits.
+    /// Package selection, ownership, per-variant clearance and overlay edits.
     pub tiles: Changes<TileAddress, PortableTileState>,
     /// Registered source binding edits.
     pub seams: Changes<PortableSeamKey, SeamBinding>,

@@ -173,7 +173,7 @@ pub fn bake_surface_2d(input: &RawSurface2d) -> Result<RawMesh2d, BakeError> {
     for r in &rings {
         for (a, b) in edges(r) {
             let mut e = [key(a), key(b)];
-            e.sort();
+            e.sort_unstable();
             constraints.insert(e);
         }
     }

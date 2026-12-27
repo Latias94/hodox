@@ -392,7 +392,7 @@ fn join_borders<const D: usize>(bundle: &CookedBundle<D>) -> Result<BTreeMap<u64
                 let source = common_edge(u, v);
                 let id = source.unwrap_or(tile.logical_faces[f].0 as u32 as u64);
                 let mut points = [a.map(f64::to_bits), b.map(f64::to_bits)];
-                points.sort();
+                points.sort_unstable();
                 let witness = (source.is_some(), id, points);
                 let edge = (f as u32, s as u8);
                 if let Some((tile_a, edge_a)) = pending.remove(&witness) {

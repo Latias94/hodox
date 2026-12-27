@@ -1,5 +1,5 @@
 use super::*;
-use hodox::{math::is_canonical_finite_f64 as finite, wire::WireError};
+use hodox::{filter::OffMeshLinkPolicy, math::is_canonical_finite_f64 as finite, wire::WireError};
 
 pub(crate) fn point(point: [f64; 3], dim: u8) -> bool {
     point.into_iter().all(finite) && (dim != 2 || point[1] == 0.)
@@ -72,6 +72,20 @@ impl PortableTileState {
             || self.package_epochs.get(&TileVariantId(0)) == Some(&TileEpoch(0))
         {
             return Err(CookError::NonCanonical);
+        }
+        for (&id, edges) in &self.variant_overrides {
+            if edges.is_empty() {
+                return Err(CookError::NonCanonical);
+            }
+            // The zero-epoch base is implicit. Actual boundary membership
+            // is checked against the named product when binding the root.
+            if (id.0 != 0 && id != self.variant && !self.package_epochs.contains_key(&id))
+                || edges
+                    .keys()
+                    .any(|&(face, side)| face >= u32::MAX / 3 || side >= 3)
+            {
+                return Err(CookError::InvalidReference);
+            }
         }
         if let Some(overlay) = &self.overlay {
             overlay.validate(dim, budget)?;
@@ -257,14 +271,88 @@ impl PortableCheckpoint {
             if candidate.provisional.is_some()
                 || candidate.meta.dimension != self.meta.dimension
                 || candidate.meta.bundle_digest != self.meta.bundle_digest
-                || candidate.meta.origin != self.meta.origin
-                || candidate.meta.next_link_id != self.meta.next_link_id
+                || candidate.meta.next_link_id < self.meta.next_link_id
+                || candidate.meta.next_group < self.meta.next_group
+                || candidate.meta.topology < self.meta.topology
+                || candidate.meta.pose < self.meta.pose
+                || candidate.meta.admission < self.meta.admission
             {
                 return Err(CookError::NonCanonical);
             }
             candidate.validate_root(&mut budget)?;
+            self.check_revisions(candidate)?;
         }
         Ok(())
+    }
+
+    fn check_revisions(&self, next: &Self) -> Result<()> {
+        let moved = self.islands.iter().any(|(id, prior)| {
+            next.islands
+                .get(id)
+                .is_some_and(|after| after.incarnation == prior.incarnation && after != prior)
+        });
+        if self.meta.pose == next.meta.pose && (moved || self.meta.origin != next.meta.origin) {
+            return Err(CookError::NonCanonical);
+        }
+        if self.meta.admission == next.meta.admission && !self.policies().eq(next.policies()) {
+            return Err(CookError::NonCanonical);
+        }
+        if self.meta.topology == next.meta.topology
+            && (self.meta.connectivity_complete != next.meta.connectivity_complete
+                || self.tiles != next.tiles
+                || self.seams != next.seams
+                || self.face_masks != next.face_masks
+                || self.seam_masks != next.seam_masks
+                || self.dirty_queue != next.dirty_queue
+                || self.obstacles != next.obstacles
+                || self.retired_islands != next.retired_islands
+                || !self
+                    .islands
+                    .iter()
+                    .map(|(id, i)| (id, i.incarnation))
+                    .eq(next.islands.iter().map(|(id, i)| (id, i.incarnation)))
+                || !self.same_link_topology(next))
+        {
+            return Err(CookError::NonCanonical);
+        }
+        Ok(())
+    }
+
+    fn policies(&self) -> impl Iterator<Item = (OffMeshLinkId, OffMeshLinkPolicy)> {
+        // An unallocated or retired slot has no admission rights.
+        self.links.iter().filter_map(|(id, link)| {
+            (link.policy != OffMeshLinkPolicy::Closed).then_some((*id, link.policy))
+        })
+    }
+
+    fn same_link_topology(&self, next: &Self) -> bool {
+        if self.links.len() != next.links.len() {
+            return false;
+        }
+        let pose = |island: &PortableIsland| (island.translation, island.yaw_rad);
+        let moved = |face: SurfaceKey| {
+            self.islands.get(&face.island).map(pose) != next.islands.get(&face.island).map(pose)
+        };
+        for ((id, a), (other, b)) in self.links.iter().zip(&next.links) {
+            if id != other {
+                return false;
+            }
+            if a.binding == b.binding && a.dormant == b.dormant {
+                continue;
+            }
+            let (Some(old), Some(new)) = (&a.binding, &b.binding) else {
+                return false;
+            };
+            // Pose-only motion may resnap a world anchor or move a pinned
+            // endpoint. The runtime verifies the resulting snaps on restore.
+            if old.desc != new.desc
+                || old.anchors != new.anchors
+                || !old.faces.into_iter().chain(new.faces).any(moved)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn validate_root(&self, budget: &mut Option<&mut BinaryBudget>) -> Result<()> {
