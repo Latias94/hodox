@@ -7,6 +7,10 @@ use alloc::collections::BTreeSet;
 pub enum TransactionError {
     /// Another root or rollback branch is now authoritative.
     Stale,
+    /// The decision was issued for a different candidate or branch.
+    StaleToken,
+    /// Logical restore data violates a world invariant.
+    InvalidLogicalState,
     /// Unknown, duplicate or reserved island identity.
     InvalidIsland,
     /// Non-finite translation or yaw.
@@ -81,7 +85,7 @@ pub struct NavTransaction<V> {
     tick: u64,
     variants: BTreeMap<TileKey, TileVariantId>,
     obstacles: BTreeMap<ObstacleId, Option<DynamicObstacle<V>>>,
-    pub(super) completion: Option<(CoupledGroupId, TileKey, Arc<NavTile<V>>)>,
+    pub(super) completion: Option<(CoupledGroupId, TileKey, TileReplacement<V>)>,
     tiles: BTreeMap<TileKey, TileEdit<V>>,
     seams: BTreeMap<SeamKey, SeamBinding>,
     removed_seams: BTreeSet<SeamKey>,
@@ -298,10 +302,9 @@ impl<V: SurfacePoint> NavWorld<V> {
             // Geometry alone cannot prove that a new product owns the old source edges.
             TileEdit::Mount(package) => {
                 tx.motion.removals.contains(&coord.0)
-                    || old
-                        .mounted
-                        .get(coord)
-                        .is_none_or(|m| m.package != *package || m.variant.0 != 0 || m.overlay)
+                    || old.mounted.get(coord).is_none_or(|m| {
+                        m.package != *package || m.variant.0 != 0 || m.overlay.is_some()
+                    })
                     || old.seams.iter().any(|(id, b)| {
                         id.0 == coord.0 && (b.tile_a == coord.1 || b.tile_b == coord.1)
                     })
@@ -356,20 +359,16 @@ impl<V: SurfacePoint> NavWorld<V> {
                 if !next.islands.contains_key(&coord.0) {
                     return Err(TransactionError::InvalidIsland);
                 }
-                if package
-                    .variants
-                    .iter()
-                    .any(|(id, t)| id.0 == 0 || t.profile() != package.base.profile())
-                {
+                if !package.valid() {
                     return Err(TransactionError::InvalidVariant);
                 }
                 next.tiles.insert(coord, package.base.clone());
                 next.mounted.insert(
                     coord,
-                    Mounted {
+                    LogicalTile {
                         package,
                         variant: TileVariantId(0),
-                        overlay: false,
+                        overlay: None,
                     },
                 );
             } else {
@@ -387,7 +386,7 @@ impl<V: SurfacePoint> NavWorld<V> {
                 .select(id)
                 .ok_or(TransactionError::InvalidVariant)?;
             m.variant = id;
-            m.overlay = false;
+            m.overlay = None;
             next.tiles.insert(coord, tile.clone());
             tiles.insert(coord);
         }
@@ -415,17 +414,16 @@ impl<V: SurfacePoint> NavWorld<V> {
         if !completing {
             next.update_masks(tx.tick, tx.obstacles, &tiles, &mut masked)?;
         }
-        if !tiles.is_empty() || next.seams != old.seams {
+        let seams_changed = next.seams != old.seams;
+        if seams_changed {
+            next.revoke_stale_fragments(old);
+        }
+        if !tiles.is_empty() || seams_changed {
             next.validate_borders(old, &tiles)
                 .map_err(TransactionError::Surface)?;
-            for (id, b) in old.seams.iter().chain(next.seams.iter()) {
-                let edge = ((id.0, b.tile_a), b.edge_a);
-                if old.seams.get(id) != next.seams.get(id)
-                    || old.borders.get(&edge) != next.borders.get(&edge)
-                {
-                    tiles.extend([(id.0, b.tile_a), (id.0, b.tile_b)]);
-                }
-            }
+        }
+        if !tiles.is_empty() || seams_changed || !masked.is_empty() {
+            next.refresh_openings(old, &mut masked);
         }
         next.incomplete = tx.incomplete.unwrap_or(old.incomplete);
         let structural = !tiles.is_empty()
@@ -452,7 +450,10 @@ impl<V: SurfacePoint> NavWorld<V> {
         if topology || links.rebind || !delta.is_empty() {
             next.graph = Arc::new(RegionalGraph::build(&next, rebuild_surface));
             portals = next.graph.diff(&old.graph);
+        } else if !moved.is_empty() {
+            portals = RegionalGraph::reprice(&mut next, &links.changed);
         }
+        PortalDelta::include_endpoints(&portals, &mut tiles);
         if edited || topology || !moved.is_empty() || !delta.is_empty() {
             self.root = Arc::new(next);
             self.authority = Arc::new(());
@@ -472,5 +473,20 @@ impl<V: SurfacePoint> NavWorld<V> {
             },
             PortalDelta(delta, portals),
         ))
+    }
+}
+
+impl PortalDelta {
+    pub(super) fn include_endpoints(portals: &[PortalChange], tiles: &mut BTreeSet<TileKey>) {
+        let mut include = |p: &RegionalPortal| tiles.extend([p.from.tile_key(), p.to.tile_key()]);
+        for change in portals {
+            match change {
+                PortalChange::Added(p) | PortalChange::Removed(p) => include(p),
+                PortalChange::Updated(a, b) => {
+                    include(a);
+                    include(b);
+                }
+            }
+        }
     }
 }

@@ -1,51 +1,284 @@
 use super::*;
-use crate::seam::climb_span;
+use crate::{math::orient, seam::climb_span};
 use alloc::collections::BTreeSet;
+use verim::DVec2;
 
-// A clipped border retains the authored parameterization of its parent. Never
-// stretch a partial permission or a height opening across a shorter edge.
-fn source_span<V: SurfacePoint>(
-    mounted: &Mounted<V>,
-    (face, side): (u32, u8),
-    p: V,
-    q: V,
-) -> Result<[f64; 2], SurfaceError> {
-    if !mounted.overlay {
-        return Ok([0., 1.]);
-    }
-    let base = mounted.selected();
-    if base
+type Edge = (u32, u8);
+fn endpoints<V: SurfacePoint>(
+    tile: &NavTile<V>,
+    (face, side): Edge,
+    sheet: SurfaceSheetId,
+) -> Result<[V; 2], SurfaceError> {
+    if tile
         .opposite()
         .get(face as usize)
-        .is_none_or(|edges| edges[side as usize].is_some())
+        .and_then(|t| t.get(side as usize))
+        != Some(&None)
+        || tile.sheets()[face as usize] != sheet
     {
         return Err(SurfaceError::InvalidSeam);
     }
-    let points = base.points(face).map(V::plane);
-    let (a, b) = (points[side as usize], points[(side as usize + 1) % 3]);
+    let p = tile.points(face);
+    Ok([p[side as usize], p[(side as usize + 1) % 3]])
+}
+fn parameter([a, b]: [DVec2; 2], p: DVec2) -> Option<f64> {
+    if p == a {
+        return Some(0.);
+    }
+    if p == b {
+        return Some(1.);
+    }
+    if orient(a, b, p) != 0. || p.min(a.min(b)) != a.min(b) || p.max(a.max(b)) != a.max(b) {
+        return None;
+    }
     let d = b - a;
-    let parameter = |v: V| {
-        let x = v.plane();
-        if crate::math::orient(a, b, x) != 0. {
-            return Err(SurfaceError::InvalidSeam);
-        }
-        let u = if d.x.abs() > d.y.abs() {
-            (x.x - a.x) / d.x
-        } else {
-            (x.y - a.y) / d.y
-        };
-        (0.0..=1.)
-            .contains(&u)
-            .then_some(u)
-            .ok_or(SurfaceError::InvalidSeam)
+    let t = if d.x.abs() > d.y.abs() {
+        (p.x - a.x) / d.x
+    } else {
+        (p.y - a.y) / d.y
     };
-    let span = [parameter(p)?, parameter(q)?];
-    (span[0] < span[1])
-        .then_some(span)
-        .ok_or(SurfaceError::InvalidSeam)
+    (0.0..=1.).contains(&t).then_some(t)
 }
 
+// A child wall inherits physical clearance only when the entire segment is
+// on an original wall of that sheet. All new cuts bound agent centers.
+pub(super) fn check_clearance<V: SurfacePoint>(
+    base: &NavTile<V>,
+    tile: &mut Arc<NavTile<V>>,
+) -> Result<(), TransactionError> {
+    for face in 0..tile.triangles().len() as u32 {
+        let sheet = tile.sheets()[face as usize];
+        for side in 0..3 {
+            let Ok(pair) = endpoints(tile, (face, side), sheet) else {
+                continue;
+            };
+            let mut expected = WallClearanceConvention::ErodedAgentCenter;
+            base.visit_candidates(
+                V::from_xyz(pair[0].xyz().min(pair[1].xyz())),
+                V::from_xyz(pair[0].xyz().max(pair[1].xyz())),
+                |i| {
+                    for j in 0..3 {
+                        if let Ok(parent) = endpoints(base, (i, j), sheet)
+                            && pair
+                                .iter()
+                                .all(|p| parameter(parent.map(V::plane), p.plane()).is_some())
+                        {
+                            expected = base.edge_clearance(i, j);
+                        }
+                    }
+                },
+            );
+            if tile.edge_clearance(face, side) != expected {
+                if tile.overrides().contains_key(&(face, side)) {
+                    return Err(TransactionError::InvalidOverlay);
+                }
+                Arc::make_mut(tile).set_clearance((face, side), expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Fragment<V> {
+    edge: Edge,
+    points: [V; 2],
+    span: [f64; 2],
+}
+impl<V: SurfacePoint> Fragment<V> {
+    fn new(
+        tile: &NavTile<V>,
+        edge: Edge,
+        b: &SeamBinding,
+        parent: [DVec2; 2],
+        reverse: bool,
+    ) -> Result<Self, SurfaceError> {
+        let mut points = endpoints(tile, edge, b.seam.sheet)?;
+        if reverse {
+            points.reverse();
+        }
+        let [u, v] = points.map(|p| parameter(parent, p.plane()).ok_or(SurfaceError::InvalidSeam));
+        let span = [u?, v?];
+        if span[0] >= span[1] {
+            return Err(SurfaceError::InvalidSeam);
+        }
+        Ok(Self { edge, points, span })
+    }
+}
 impl<V: SurfacePoint> NavSnapshot<V> {
+    // Check local geometry before accepting private progress. A bad first
+    // member must not strand the group waiting for its peer to correct it.
+    pub(super) fn check_fragments(
+        &self,
+        key: TileKey,
+        tile: &NavTile<V>,
+        seams: &[ReplacementSeam],
+    ) -> Result<(), SurfaceError> {
+        let mut claimed = BTreeSet::new();
+        let mut previous = None;
+        for s in seams {
+            let b = self
+                .seams
+                .get(&(key.0, s.border))
+                .ok_or(SurfaceError::InvalidSeam)?;
+            let parent = endpoints(
+                self.mounted
+                    .get(&(key.0, b.tile_a))
+                    .ok_or(SurfaceError::InvalidSeam)?
+                    .selected(),
+                b.edge_a,
+                b.seam.sheet,
+            )?
+            .map(V::plane);
+            let reverse = key.1 == b.tile_b;
+            let fragment = Fragment::new(tile, s.edge, b, parent, reverse)?;
+            if (!reverse && key.1 != b.tile_a)
+                || !claimed.insert(s.edge)
+                || fragment.span != s.interval
+                || previous.is_some_and(|(border, end)| {
+                    border > s.border || (border == s.border && end > s.interval[0])
+                })
+            {
+                return Err(SurfaceError::InvalidSeam);
+            }
+            previous = Some((s.border, s.interval[1]));
+        }
+        Ok(())
+    }
+    fn fragments(
+        &self,
+        key: TileKey,
+        source: Edge,
+        b: &SeamBinding,
+        parent: [DVec2; 2],
+        reverse: bool,
+    ) -> Result<Vec<Fragment<V>>, SurfaceError> {
+        let fragment = |edge| Fragment::new(&self.tiles[&key], edge, b, parent, reverse);
+        match &self.mounted[&key].overlay {
+            Some(TileReplacement::FullyBlocked) => Ok(Vec::new()),
+            Some(TileReplacement::Surface { seams, .. }) => seams
+                .iter()
+                .filter(|s| s.border == b.seam.border)
+                .map(|s| {
+                    let f = fragment(s.edge)?;
+                    if f.span != s.interval {
+                        return Err(SurfaceError::InvalidSeam);
+                    }
+                    Ok(f)
+                })
+                .collect(),
+            _ => Ok(alloc::vec![fragment(source)?]),
+        }
+    }
+    fn bind_segments(
+        &self,
+        id: SeamKey,
+        b: &SeamBinding,
+    ) -> Result<Vec<(HalfEdge, BorderRef)>, SurfaceError> {
+        let [lo, hi] = b.seam.interval;
+        if b.tile_a == b.tile_b || lo == hi || ![lo, hi].iter().all(|v| (0.0..=1.).contains(v)) {
+            return Err(SurfaceError::InvalidSeam);
+        }
+        let (a, c) = ((id.0, b.tile_a), (id.0, b.tile_b));
+        let base = |key| {
+            self.mounted
+                .get(&key)
+                .map(LogicalTile::selected)
+                .ok_or(SurfaceError::InvalidSeam)
+        };
+        let (left, right) = (base(a)?, base(c)?);
+        let profile = left.profile();
+        if profile != right.profile() {
+            return Err(SurfaceError::InvalidProfile);
+        }
+        let parent = endpoints(left, b.edge_a, b.seam.sheet)?.map(V::plane);
+        let [q, p] = endpoints(right, b.edge_b, b.seam.sheet)?.map(V::plane);
+        if parent != [p, q] {
+            return Err(SurfaceError::InvalidSeam);
+        }
+        let lhs = self.fragments(a, b.edge_a, b, parent, false)?;
+        let rhs = self.fragments(c, b.edge_b, b, parent, true)?;
+        if (lhs.is_empty() && self.mounted[&c].overlay.is_none())
+            || (rhs.is_empty() && self.mounted[&a].overlay.is_none())
+            || [a, c]
+                .iter()
+                .any(|k| matches!(self.mounted[k].overlay, Some(TileReplacement::FullyBlocked)))
+        {
+            return Ok(Vec::new());
+        }
+        if lhs.len() != rhs.len() {
+            return Err(SurfaceError::InvalidSeam);
+        }
+        let mut refs = Vec::new();
+        for (part, (x, y)) in lhs.into_iter().zip(rhs).enumerate() {
+            if x.span != y.span || x.points.map(V::plane) != y.points.map(V::plane) {
+                return Err(SurfaceError::InvalidSeam);
+            }
+            let [u, v] = x.span;
+            let heights = [0, 1].map(|i| y.points[i].xyz().y - x.points[i].xyz().y);
+            let mut spans = b.seam.admissible_intervals(profile, false);
+            if let Some([low, high]) = climb_span([0., 1.], heights, profile.max_climb()) {
+                spans.retain_mut(|[l, h]| {
+                    *l = ((l.max(u) - u) / (v - u)).max(low);
+                    *h = ((h.min(v) - u) / (v - u)).min(high);
+                    *l < *h
+                });
+            } else {
+                spans.clear();
+            }
+            let elevations = x
+                .points
+                .into_iter()
+                .chain(y.points)
+                .map(|p| p.xyz().y)
+                .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], v| {
+                    [lo.min(v), hi.max(v)]
+                });
+            let intervals: Arc<[[f64; 2]]> = spans.into();
+            let (first, second) = ((a, x.edge), (c, y.edge));
+            for (key, other, reverse) in [(first, second, false), (second, first, true)] {
+                refs.push((
+                    key,
+                    BorderRef {
+                        id,
+                        other,
+                        part: part as u32,
+                        span: x.span,
+                        elevations,
+                        masked: false,
+                        reverse,
+                        intervals: intervals.clone(),
+                    },
+                ));
+            }
+        }
+        Ok(refs)
+    }
+    // A changed source binding revokes any explicit staged references to
+    // its old endpoints. Leave independent groups and their ages intact.
+    pub(super) fn revoke_stale_fragments(&mut self, old: &Self) {
+        for (&id, b) in old.seams.iter() {
+            if self.seams.get(&id) == Some(b) {
+                continue;
+            }
+            for key in [(id.0, b.tile_a), (id.0, b.tile_b)] {
+                if let Some(TileReplacement::Surface { seams, .. }) =
+                    self.dirty.get(&key).and_then(|p| p.staged.as_ref())
+                    && seams.iter().any(|s| s.border == id.1)
+                {
+                    self.dirty.get_mut(&key).unwrap().staged = None;
+                }
+                if self
+                    .seams
+                    .get(&id)
+                    .is_none_or(|next| next.tile_a != key.1 && next.tile_b != key.1)
+                    && let Some(m) = self.mounted.get_mut(&key)
+                    && let Some(TileReplacement::Surface { seams, .. }) = &mut m.overlay
+                {
+                    seams.retain(|s| s.border != id.1);
+                }
+            }
+        }
+    }
     pub(super) fn validate_borders(
         &mut self,
         old: &Self,
@@ -55,91 +288,91 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             return Err(SurfaceError::InvalidCount);
         }
         self.face_count = self.tiles.values().map(|t| t.triangles().len()).sum();
-        // Keep unaffected border pages and their single shared interval arrays.
         let affected = |id: &SeamKey, b: &SeamBinding| {
             tiles.contains(&(id.0, b.tile_a))
                 || tiles.contains(&(id.0, b.tile_b))
                 || old.seams.get(id) != self.seams.get(id)
         };
-        for (id, b) in old.seams.iter() {
-            if affected(id, b) {
-                self.borders.remove(&((id.0, b.tile_a), b.edge_a));
-                self.borders.remove(&((id.0, b.tile_b), b.edge_b));
+        for (key, r) in old.borders.iter() {
+            if affected(&r.id, &old.seams[&r.id]) {
+                self.borders.remove(key);
             }
         }
+        let mut claimed = BTreeSet::new();
         for (&id, b) in self.seams.iter() {
+            if !claimed.insert(((id.0, b.tile_a), b.edge_a))
+                || !claimed.insert(((id.0, b.tile_b), b.edge_b))
+            {
+                return Err(SurfaceError::DuplicateSeam);
+            }
             if !affected(&id, b) {
                 continue;
             }
-            let [lo, hi] = b.seam.interval;
-            if b.tile_a == b.tile_b || lo == hi || ![lo, hi].iter().all(|v| (0.0..=1.).contains(v))
-            {
-                return Err(SurfaceError::InvalidSeam);
-            }
-            let edge = |coord, (face, side): (u32, u8)| {
-                let t = self.tiles.get(&(id.0, coord))?;
-                if t.opposite()
-                    .get(face as usize)?
-                    .get(side as usize)?
-                    .is_some()
-                    || t.sheets()[face as usize] != b.seam.sheet
-                {
-                    return None;
-                }
-                let p = t.points(face);
-                Some((t.profile(), p[side as usize], p[(side as usize + 1) % 3]))
-            };
-            let (a, p, q) = edge(b.tile_a, b.edge_a).ok_or(SurfaceError::InvalidSeam)?;
-            let (c, s, r) = edge(b.tile_b, b.edge_b).ok_or(SurfaceError::InvalidSeam)?;
-            if a != c {
-                return Err(SurfaceError::InvalidProfile);
-            }
-            if p.plane() != r.plane() || q.plane() != s.plane() {
-                return Err(SurfaceError::InvalidSeam);
-            }
-            // The authored functions may add constraints between vertices. A stale
-            // profile must never authorize a jump between distant mounted floors.
-            let start = r.xyz().y - p.xyz().y;
-            let end = s.xyz().y - q.xyz().y;
-            // Absolute climb is symmetric. Both references share one sorted
-            // array in A's domain, clipped against the actual mounted floors.
-            let mut spans = b.seam.admissible_intervals(a, false);
-            let [u, v] = source_span(&self.mounted[&(id.0, b.tile_a)], b.edge_a, p, q)?;
-            source_span(&self.mounted[&(id.0, b.tile_b)], b.edge_b, s, r)?;
-            if [u, v] != [0., 1.] {
-                spans.retain_mut(|[l, h]| {
-                    *l = (l.max(u) - u) / (v - u);
-                    *h = (h.min(v) - u) / (v - u);
-                    *l < *h
-                });
-            }
-            if let Some([low, high]) = climb_span([0., 1.], [start, end], a.max_climb()) {
-                spans.retain_mut(|[l, h]| {
-                    *l = l.max(low);
-                    *h = h.min(high);
-                    *l < *h
-                });
-            } else {
-                spans.clear();
-            }
-            let intervals: Arc<[[f64; 2]]> = spans.into();
-            for key in [((id.0, b.tile_a), b.edge_a), ((id.0, b.tile_b), b.edge_b)] {
-                if self
-                    .borders
-                    .insert(
-                        key,
-                        BorderRef {
-                            id,
-                            reverse: key.0.1 == b.tile_b,
-                            intervals: intervals.clone(),
-                        },
-                    )
-                    .is_some()
-                {
+            for (key, r) in self.bind_segments(id, b)? {
+                if self.borders.insert(key, r).is_some() {
                     return Err(SurfaceError::DuplicateSeam);
                 }
             }
         }
         Ok(())
+    }
+    // Closure follows the affected sheet through a transitive group merge.
+    // A sheet can itself span multiple levels. Exclude vertically disjoint edges.
+    fn seam_masked(&self, key: HalfEdge, r: &BorderRef) -> bool {
+        let other = r.other;
+        if self.masked(key.0, key.1.0) || self.masked(other.0, other.1.0) {
+            return true;
+        }
+        let sheet = self.seams[&r.id].seam.sheet;
+        let [low, high] = r.elevations;
+        let group = |k: &TileKey| {
+            let work = self.dirty.get(k)?;
+            (work.sheets.binary_search(&sheet).is_ok()
+                && work.footprints.iter().any(|o| {
+                    let (lo, hi) = o.bounds(self.tiles[k].profile());
+                    low <= hi.y && high >= lo.y
+                }))
+            .then_some(work.group)
+        };
+        group(&key.0).is_some_and(|g| group(&other.0) == Some(g))
+    }
+    // Keep public intervals in the source parameterization. Search and rays
+    // consume the same spans in the corresponding child edge's domain.
+    pub(super) fn refresh_openings(&mut self, old: &Self, changed: &mut BTreeSet<TileKey>) {
+        let mut spans: BTreeMap<SeamKey, Vec<[f64; 2]>> = BTreeMap::new();
+        for (&key, r) in self.borders.clone().iter() {
+            if r.reverse {
+                continue;
+            }
+            let masked = self.seam_masked(key, r);
+            if masked != r.masked {
+                self.borders.get_mut(&key).unwrap().masked = masked;
+                self.borders.get_mut(&r.other).unwrap().masked = masked;
+                changed.extend([key.0, r.other.0]);
+            }
+            if masked {
+                continue;
+            }
+            let [u, v] = r.span;
+            spans.entry(r.id).or_default().extend(
+                r.intervals
+                    .iter()
+                    .map(|s| s.map(|t| if t == 1. { v } else { u + t * (v - u) })),
+            );
+        }
+        for (id, b) in old.seams.iter() {
+            if self.seams.get(id) != Some(b) {
+                self.openings.remove(id);
+                changed.extend([(id.0, b.tile_a), (id.0, b.tile_b)]);
+            }
+        }
+        for (&id, b) in self.seams.iter() {
+            let mut values = spans.remove(&id).unwrap_or_default();
+            values.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            if self.openings.get(&id).map(Arc::as_ref) != Some(values.as_slice()) {
+                self.openings.insert(id, values.into());
+                changed.extend([(id.0, b.tile_a), (id.0, b.tile_b)]);
+            }
+        }
     }
 }

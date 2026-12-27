@@ -1,6 +1,6 @@
 //! Immutable variant packages and inputs to coupled obstacle rebuilds.
 use crate::{NavTile, SurfacePoint, TileOwner, cow::PagedCowMap, identity::*};
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use verim::DVec3;
 
 /// Package-local selection. Zero denotes the mounted base.
@@ -34,6 +34,15 @@ impl<V> TilePackage<V> {
             variants: BTreeMap::new(),
             owner: None,
         }
+    }
+    pub(crate) fn valid(&self) -> bool
+    where
+        V: SurfacePoint,
+    {
+        !self.base.triangles().is_empty()
+            && self.variants.iter().all(|(id, t)| {
+                id.0 != 0 && !t.triangles().is_empty() && t.profile() == self.base.profile()
+            })
     }
     /// Resolve a selection without applying a carve.
     pub fn select(&self, id: TileVariantId) -> Option<&Arc<NavTile<V>>> {
@@ -77,10 +86,30 @@ impl<V: SurfacePoint> DynamicObstacle<V> {
     }
     pub(crate) fn bounds(self, profile: AgentProfile) -> (DVec3, DVec3) {
         let d = self.padding + profile.radius();
-        (
-            self.min.xyz() - DVec3::new(d, profile.height(), d),
-            self.max.xyz() + DVec3::new(d, 0., d),
-        )
+        let min = self.min.xyz();
+        let max = self.max.xyz();
+        let mut lo = min - DVec3::new(d, profile.height(), d);
+        let mut hi = max + DVec3::new(d, 0., d);
+        // TwoSum recovers the residual of y_min - H. Round the lower
+        // constraint outwards only if the subtraction rounded up.
+        let delta = lo.y - min.y;
+        if (min.y - (lo.y - delta)) + (-profile.height() - delta) < 0. {
+            lo.y = lo.y.next_down();
+        }
+        // At a large offset even a positive radius can disappear entirely.
+        if lo.x == min.x {
+            lo.x = lo.x.next_down();
+        }
+        if lo.z == min.z {
+            lo.z = lo.z.next_down();
+        }
+        if hi.x == max.x {
+            hi.x = hi.x.next_up();
+        }
+        if hi.z == max.z {
+            hi.z = hi.z.next_up();
+        }
+        (lo, hi)
     }
 }
 
@@ -118,22 +147,95 @@ pub struct DirtyTile<'a, V> {
     pub obstacles: &'a PagedCowMap<ObstacleId, DynamicObstacle<V>>,
 }
 
+/// Immutable package, selection and optional active carve. Epoch and owner
+/// are read from the product and package respectively.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Mounted<V> {
+pub struct LogicalTile<V> {
+    /// Immutable base, variants and streaming owner.
     pub package: Arc<TilePackage<V>>,
+    /// Selected package-local product.
     pub variant: TileVariantId,
-    pub overlay: bool,
+    /// Published replacement, if any.
+    pub overlay: Option<TileReplacement<V>>,
 }
-impl<V> Mounted<V> {
-    pub fn selected(&self) -> &Arc<NavTile<V>> {
+impl<V> LogicalTile<V> {
+    pub(crate) fn selected(&self) -> &Arc<NavTile<V>> {
         self.package
             .select(self.variant)
             .expect("validated variant")
     }
 }
+/// Pending work, including old footprints retained until group publication.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Pending<V> {
+pub struct DirtyWork<V> {
+    /// Coupled publication and dependency revision.
     pub group: CoupledGroupId,
-    pub first: u64,
-    pub staged: Option<Arc<NavTile<V>>>,
+    /// Original scheduling age of this unserved item.
+    pub first_enqueued_tick: u64,
+    /// Private replacement awaiting other members.
+    pub staged: Option<TileReplacement<V>>,
+    /// Active and superseded footprints retained until publication.
+    pub footprints: Vec<DynamicObstacle<V>>,
+    /// Sorted affected sheets on the immutable selection.
+    pub sheets: Vec<SurfaceSheetId>,
+}
+
+/// One surviving boundary half-edge. Both sides use the original A edge's
+/// increasing parameter, even though B's physical edge runs in reverse.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReplacementSeam {
+    /// Source border identity, never inferred from touching walls.
+    pub border: u64,
+    /// Positive-width, non-overlapping span within [0, 1].
+    pub interval: [f64; 2],
+    /// Replacement face and side after winding normalization.
+    pub edge: (u32, u8),
+}
+
+/// Complete output for one tile. The mounted package remains immutable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TileReplacement<V> {
+    /// Explicit surviving bindings. Omitted borders are closed.
+    Surface {
+        /// Producer-validated carved product.
+        tile: Arc<NavTile<V>>,
+        /// All surviving border fragments in canonical order.
+        seams: Vec<ReplacementSeam>,
+    },
+    /// One surviving edge per original binding, retaining its face and side.
+    Inherited(Arc<NavTile<V>>),
+    /// No walkable face or passable seam remains.
+    FullyBlocked,
+}
+impl<V> From<Arc<NavTile<V>>> for TileReplacement<V> {
+    fn from(tile: Arc<NavTile<V>>) -> Self {
+        Self::Inherited(tile)
+    }
+}
+/// Control deterministic servicing of the dirty queue.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BuildStepResult<V> {
+    /// Spend a work unit and stage a complete tile.
+    Ready(TileReplacement<V>),
+    /// Skip this group for this tick without spending a completion unit.
+    Deferred,
+    /// End this tick immediately.
+    BudgetExhausted,
+}
+impl<V> From<Option<Arc<NavTile<V>>>> for BuildStepResult<V> {
+    fn from(tile: Option<Arc<NavTile<V>>>) -> Self {
+        tile.map_or(Self::Deferred, |t| Self::Ready(t.into()))
+    }
+}
+
+impl<V: SurfacePoint> LogicalTile<V> {
+    pub(crate) fn product(&self) -> Arc<NavTile<V>> {
+        match &self.overlay {
+            None => self.selected().clone(),
+            Some(TileReplacement::FullyBlocked) => Arc::new(self.selected().blocked()),
+            Some(TileReplacement::Surface { tile, .. } | TileReplacement::Inherited(tile)) => {
+                tile.clone()
+            }
+        }
+    }
 }

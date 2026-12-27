@@ -89,8 +89,8 @@ pub(super) fn closest(p: DVec3, tri: [DVec3; 3], n: DVec3, lo: DVec3, hi: DVec3)
     Some(result)
 }
 
-// The same six half-spaces clip a sloped parent to an expanded obstacle box.
-pub(super) fn clip_box(tri: [DVec3; 3], lo: DVec3, hi: DVec3) -> Option<([DVec3; 9], usize)> {
+// Construct coordinates only for closest-point queries, never safety decisions.
+fn clip_box(tri: [DVec3; 3], lo: DVec3, hi: DVec3) -> Option<([DVec3; 9], usize)> {
     let mut poly = [DVec3::ZERO; 9];
     poly[..3].copy_from_slice(&tri);
     let mut len = 3;
@@ -123,6 +123,32 @@ pub(super) fn clip_box(tri: [DVec3; 3], lo: DVec3, hi: DVec3) -> Option<([DVec3;
     Some((poly, len))
 }
 
+// Keep exact containment for identity and island-local queries. Otherwise
+// project to the nearest edge within the transform's rounding envelope.
+pub(super) fn horizontal_foot(p: DVec3, tri: [DVec3; 3], error: f64) -> Option<DVec3> {
+    if inside(p, tri) {
+        return Some(p);
+    }
+    if error == 0. {
+        return None;
+    }
+    let mut best = None;
+    let mut distance = f64::INFINITY;
+    for i in 0..3 {
+        let a = tri[i];
+        let b = tri[(i + 1) % 3];
+        let d = horizontal(b - a);
+        let t = (horizontal(p - a).dot(d) / d.dot(d)).clamp(0., 1.);
+        let q = a * (1. - t) + b * t;
+        let v = horizontal(q - p);
+        if v.x.abs().max(v.y.abs()) <= error && v.dot(v) < distance {
+            best = Some(q);
+            distance = v.dot(v);
+        }
+    }
+    best
+}
+
 impl<V: SurfacePoint> NavSnapshot<V> {
     pub(super) fn nearest(
         &self,
@@ -144,6 +170,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         let mut pose = IslandPose::default();
         let mut p = input;
         let mut extent = e;
+        let mut error = 0.;
         for (slot, (&coord, tile)) in self.tiles.iter().enumerate() {
             if local.is_some_and(|id| id != coord.0)
                 || filter.is_some_and(|f| f.profile != tile.profile())
@@ -154,9 +181,10 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 current = Some(coord.0);
                 pose = self.frame(coord.0);
                 p = pose.world_to_local(point).xyz();
-                extent = pose.local_extents(e);
+                error = pose.roundtrip_error_bound(point);
+                extent = pose.local_extents(e) + DVec3::splat(error);
             }
-            if !p.is_finite() {
+            if !p.is_finite() || !error.is_finite() {
                 continue;
             }
             let (lo, hi) = (p - extent, p + extent);
@@ -167,12 +195,11 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     return;
                 }
                 let tri = tile.points(face).map(V::xyz);
-                let candidate = if vertical {
-                    if !inside(p, tri) {
-                        return;
-                    }
-                    tile.height_at(face, p.x, p.z)
-                        .map(|y| DVec3::new(p.x, y, p.z))
+                let candidate = if vertical || (e == DVec3::ZERO && error > 0.) {
+                    horizontal_foot(p, tri, error).and_then(|q| {
+                        tile.height_at(face, q.x, q.z)
+                            .map(|y| DVec3::new(q.x, y, q.z))
+                    })
                 } else if pose.yaw_rad == 0. {
                     closest(p, tri, tile.normal(face), lo, hi)
                 } else {
@@ -185,9 +212,16 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     } else {
                         rotate(n)
                     };
-                    closest(DVec3::ZERO, tri.map(|x| rotate(x - p)), normal, -e, e)
-                        .filter(|&q| contains(-e, e, q))
-                        .map(|q| p + pose.world_dir_to_local(V::from_xyz(q)).xyz())
+                    let expanded = e + DVec3::splat(error);
+                    closest(
+                        DVec3::ZERO,
+                        tri.map(|x| rotate(x - p)),
+                        normal,
+                        -expanded,
+                        expanded,
+                    )
+                    .filter(|&q| contains(-expanded, expanded, q))
+                    .map(|q| p + pose.world_dir_to_local(V::from_xyz(q)).xyz())
                 };
                 let Some(q) = candidate.filter(|&q| contains(lo, hi, q)) else {
                     return;
@@ -218,6 +252,27 @@ impl<V: SurfacePoint> NavSnapshot<V> {
     }
 }
 impl<V: SurfacePoint> NavQuery<'_, V> {
+    /// Query one island using local coordinates and return a local point.
+    /// No transform tolerance is applied.
+    pub fn nearest_surface_on_island(
+        &self,
+        island: IslandId,
+        point: V,
+        extents: V,
+        filter: impl Borrow<NavQueryFilter>,
+    ) -> Option<SurfaceProjection<V>> {
+        let hit =
+            self.0
+                .root
+                .nearest(point, extents, Some(filter.borrow()), false, Some(island))?;
+        Some(SurfaceProjection {
+            key: hit.key,
+            poly: self.0.bind(hit.slot, hit.face),
+            point: hit.point,
+            distance_squared: hit.distance_squared,
+            area: hit.area,
+        })
+    }
     /// Find the closest point within inclusive world half-extents. Ties use cost then logical key.
     pub fn nearest_surface(
         &self,

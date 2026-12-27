@@ -197,10 +197,16 @@ impl PathCorridor {
                     PortalId::Link(id, _) => {
                         changes.is_none_or(|c| c.links.binary_search(&id).is_ok())
                     }
-                    PortalId::Seam(..) | PortalId::IslandSeam(..) => false,
+                    PortalId::Seam(..) | PortalId::IslandSeam(..) | PortalId::Segment(..) => false,
                 };
+                // The displacement check above owns pose tolerance. A distance-only
+                // price update does not revoke a usable crossing.
                 if (link_changed || touched(edge.from.tile_key()) || touched(edge.to.tile_key()))
-                    && graph.portals().get(&edge.id) != Some(&edge)
+                    && graph.portals().get(&edge.id).is_none_or(|p| {
+                        p.from != edge.from
+                            || p.to != edge.to
+                            || p.dependency_stamp != edge.dependency_stamp
+                    })
                 {
                     return false;
                 }

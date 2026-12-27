@@ -88,6 +88,7 @@ pub struct NavTile<V> {
     triangle_areas: Vec<f64>,
     profile: AgentProfile,
     clearance: WallClearanceConvention,
+    edge_clearance: BTreeMap<(u32, u8), WallClearanceConvention>,
     epoch: TileEpoch,
     bvh: Bvh<3>,
 }
@@ -99,10 +100,14 @@ pub(crate) fn canonical_point<V: SurfacePoint>(p: V) -> V {
 // Compute each minor independently. Subtracting a distant common vertex
 // first can round two distinct edges to the same vector.
 fn face_normal(points: [DVec3; 3]) -> DVec3 {
-    let minor = |project: fn(DVec3) -> DVec2| {
-        let [a, b, c] = points.map(project);
-        orient(a, b, c)
-    };
+    let [a, b, c] = points;
+    let scale = (b - a)
+        .to_array()
+        .into_iter()
+        .chain((c - a).to_array())
+        .map(f64::abs)
+        .fold(0., f64::max);
+    let minor = |project: fn(DVec3) -> DVec2| crate::math::normal_minor(points.map(project), scale);
     let n = DVec3::new(
         minor(|p| DVec2::new(p.y, p.z)),
         minor(|p| DVec2::new(p.z, p.x)),
@@ -287,7 +292,7 @@ impl<V: SurfacePoint> NavTile<V> {
                 if n.y < 0. { -n } else { n }
             };
             normals.push(normal);
-            triangle_areas.push(twice.abs() * 0.5);
+            triangle_areas.push((twice.abs() * 0.5).max(f64::from_bits(1)));
             let mut bounds = Aabb::empty();
             for v in points {
                 let p = v.xyz().to_array();
@@ -309,6 +314,7 @@ impl<V: SurfacePoint> NavTile<V> {
             triangle_areas,
             profile,
             clearance,
+            edge_clearance: BTreeMap::new(),
             epoch: TileEpoch(0),
             bvh: Bvh::build(&boxes),
         })
@@ -376,6 +382,57 @@ impl<V: SurfacePoint> NavTile<V> {
             .into_iter()
             .fold(0., f64::max);
         self.triangle_areas[face as usize] <= longest * (8. * f64::EPSILON)
+    }
+    /// Override the clearance of a normalized boundary half-edge.
+    pub fn with_edge_clearance(
+        mut self,
+        face: u32,
+        side: u8,
+        convention: WallClearanceConvention,
+    ) -> Result<Self, SurfaceError> {
+        if self
+            .opposite
+            .get(face as usize)
+            .and_then(|s| s.get(side as usize))
+            != Some(&None)
+        {
+            return Err(SurfaceError::InvalidSeam);
+        }
+        self.edge_clearance.insert((face, side), convention);
+        Ok(self)
+    }
+    /// Effective clearance for one half-edge.
+    pub fn edge_clearance(&self, face: u32, side: u8) -> WallClearanceConvention {
+        self.edge_clearance
+            .get(&(face, side))
+            .copied()
+            .unwrap_or(self.clearance)
+    }
+    pub(crate) fn set_clearance(&mut self, key: (u32, u8), c: WallClearanceConvention) {
+        self.edge_clearance.insert(key, c);
+    }
+    /// Explicit edge labels for lossless logical export.
+    pub fn overrides(&self) -> &BTreeMap<(u32, u8), WallClearanceConvention> {
+        &self.edge_clearance
+    }
+    pub(crate) fn blocked(&self) -> Self {
+        Self {
+            vertices: Vec::new(),
+            triangles: Vec::new(),
+            opposite: Vec::new(),
+            sheets: Vec::new(),
+            faces: Vec::new(),
+            indices: BTreeMap::new(),
+            normals: Vec::new(),
+            areas: Vec::new(),
+            costs: self.costs,
+            triangle_areas: Vec::new(),
+            profile: self.profile,
+            clearance: self.clearance,
+            edge_clearance: BTreeMap::new(),
+            epoch: self.epoch,
+            bvh: Bvh::build(&[]),
+        }
     }
     /// Specify the producer's content epoch before mounting.
     pub fn with_epoch(mut self, epoch: TileEpoch) -> Self {

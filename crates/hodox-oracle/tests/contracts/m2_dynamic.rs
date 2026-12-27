@@ -340,14 +340,16 @@ fn streaming_cancel_restores_prior_root_and_keeps_independent_safety_commits() {
     assert_eq!(w.provisional_view().unwrap().tile_owner(A), Some(owner));
     let (gate, provisional_digest) = w.capture_with_digest();
     assert_ne!(digest, provisional_digest);
-    w.cancel_provisional().unwrap();
+    w.cancel_provisional(&w.provisional_token().unwrap())
+        .unwrap();
     assert!(Arc::ptr_eq(&prior, &w.capture()));
     assert!(w.view().link(id).is_some());
     assert_eq!(w.view().seams().len(), 1);
     w.restore(&gate);
     assert_eq!(w.capture_with_digest().1, provisional_digest);
     block(&mut w);
-    w.cancel_provisional().unwrap();
+    w.cancel_provisional(&w.provisional_token().unwrap())
+        .unwrap();
     assert_blocked(&w.view());
     assert!(w.view().link(id).is_some());
     assert_eq!(w.next_dirty_tile().unwrap().first_enqueued_tick, 10);
@@ -360,7 +362,9 @@ fn streaming_cancel_restores_prior_root_and_keeps_independent_safety_commits() {
     w.step_dirty_queue(12, 2, |d| Some(d.base.clone())).unwrap();
     assert!(w.view().link(id).is_some());
     w.restore(&gate);
-    let (_, delta) = w.finalize_provisional().unwrap();
+    let (_, delta) = w
+        .finalize_provisional(&w.provisional_token().unwrap())
+        .unwrap();
     assert_eq!(delta.1.len(), 4);
     assert_eq!(w.view().tile_owner(A), Some(owner));
     assert!(w.view().link(id).is_none());
@@ -528,11 +532,13 @@ fn cropped_border_keeps_parent_permissions_and_gate_keeps_metadata() {
     let id = w.allocate_link_id().unwrap();
     assert!(w.shift_origin(P::X));
     let snapshot = w.capture();
-    w.cancel_provisional().unwrap();
+    w.cancel_provisional(&w.provisional_token().unwrap())
+        .unwrap();
     assert_eq!(w.view().policy(id), Some(OffMeshLinkPolicy::Closed));
     assert_eq!(w.to_local(P::X), P::ZERO);
     w.restore(&snapshot);
-    w.finalize_provisional().unwrap();
+    w.finalize_provisional(&w.provisional_token().unwrap())
+        .unwrap();
     assert_eq!(w.view().policy(id), Some(OffMeshLinkPolicy::Closed));
     assert_eq!(w.to_local(P::X), P::ZERO);
     block(&mut w);
@@ -540,3 +546,4 @@ fn cropped_border_keeps_parent_permissions_and_gate_keeps_metadata() {
     assert!(w.view().seam_intervals(7).unwrap().is_empty());
     assert!(w.view().regional_graph().portals().is_empty());
 }
+mod audit;
