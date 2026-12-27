@@ -1,6 +1,7 @@
 //! Single-owner border connectivity and piecewise-linear step tests.
 
 use crate::identity::{AgentProfile, SurfaceSheetId};
+use crate::math::canonicalize_f64;
 use alloc::vec::Vec;
 
 /// Evidence carried through slicing from the source surface.
@@ -21,13 +22,17 @@ pub enum SeamProvenance {
 pub struct SeamHeightProfile(Vec<(f64, f64)>);
 impl SeamHeightProfile {
     /// Validate finite samples, strict ordering and exact domain coverage.
-    pub fn new(knots: Vec<(f64, f64)>) -> Option<Self> {
+    pub fn new(mut knots: Vec<(f64, f64)>) -> Option<Self> {
         if knots.first()?.0 != 0.0
             || knots.last()?.0 != 1.0
             || !knots.iter().all(|(t, h)| t.is_finite() && h.is_finite())
             || !knots.windows(2).all(|p| p[0].0 < p[1].0)
         {
             return None;
+        }
+        for (t, h) in &mut knots {
+            *t = canonicalize_f64(*t);
+            *h = canonicalize_f64(*h);
         }
         Some(Self(knots))
     }
@@ -92,7 +97,7 @@ pub struct CanonicalSeam {
 }
 
 impl CanonicalSeam {
-    /// Require source connectivity and legal step magnitude across the entire span.
+    /// Whether any positive-width part of the seam admits a crossing.
     pub fn admits(&self, profile: AgentProfile) -> bool {
         self.admits_direction(profile, false)
     }
@@ -131,12 +136,76 @@ impl CanonicalSeam {
             ([a, b], &self.outgoing, &self.incoming)
         }
     }
-    /// Evaluate the entire directed interval, including knots on either side.
+    /// Whether a directed crossing exists. Published queries use cached intervals.
     pub fn admits_direction(&self, profile: AgentProfile, reverse: bool) -> bool {
-        let (span, from, to) = self.directed(reverse);
-        self.provenance != SeamProvenance::None
-            && from
-                .delta_bounds(to, span)
-                .is_some_and(|[lo, hi]| lo >= -profile.max_climb() && hi <= profile.max_climb())
+        self.spans(profile, reverse).next().is_some()
     }
+
+    /// Maximal positive-width spans in increasing owner parameter order, in either direction.
+    pub fn admissible_intervals(&self, profile: AgentProfile, reverse: bool) -> Vec<[f64; 2]> {
+        let mut result: Vec<[f64; 2]> = Vec::new();
+        for [a, b] in self.spans(profile, reverse) {
+            if let Some(last) = result.last_mut()
+                && last[1] == a
+            {
+                last[1] = b;
+            } else {
+                result.push([a, b]);
+            }
+        }
+        result
+    }
+
+    fn spans(&self, profile: AgentProfile, reverse: bool) -> impl Iterator<Item = [f64; 2]> + '_ {
+        let ([a, b], from, to) = self.directed(reverse);
+        let mut start = a.min(b);
+        let end = a.max(b);
+        let mut i = from.0.partition_point(|k| k.0 <= start);
+        let mut j = to.0.partition_point(|k| k.0 <= start);
+        core::iter::from_fn(move || {
+            if self.provenance == SeamProvenance::None || !(0.0..=1.).contains(&start) || end > 1. {
+                return None;
+            }
+            while start < end {
+                let left = start;
+                let x = from.0[i].0;
+                let y = to.0[j].0;
+                start = end.min(x).min(y);
+                i += usize::from(x == start);
+                j += usize::from(y == start);
+                let delta = |t| Some(to.height(t)? - from.height(t)?);
+                let values = [delta(left)?, delta(start)?];
+                if let Some(span) = climb_span([left, start], values, profile.max_climb()) {
+                    return Some(span);
+                }
+            }
+            None
+        })
+    }
+}
+
+// Clip one affine difference to the closed band [-limit, limit]. Use the
+// owner origin for every crossing, even when traversing in reverse.
+pub(crate) fn climb_span([a, b]: [f64; 2], [x, y]: [f64; 2], limit: f64) -> Option<[f64; 2]> {
+    if !x.is_finite() || !y.is_finite() || x.min(y) > limit || x.max(y) < -limit {
+        return None;
+    }
+    let crossing = |value: f64| {
+        let bound = limit.copysign(value);
+        let (l, r) = ((bound - x).abs(), (bound - y).abs());
+        let fraction = if (l + r).is_finite() {
+            l / (l + r)
+        } else {
+            let scale = x.abs().max(y.abs());
+            (bound / scale - x / scale) / (y / scale - x / scale)
+        };
+        if fraction == 1. {
+            b
+        } else {
+            a + (b - a) * fraction
+        }
+    };
+    let lo = if x.abs() > limit { crossing(x) } else { a };
+    let hi = if y.abs() > limit { crossing(y) } else { b };
+    (lo < hi).then_some([lo, hi])
 }

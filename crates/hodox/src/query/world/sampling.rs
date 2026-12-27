@@ -51,7 +51,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         let mut total = 0.;
         for &(key, _) in &queue.items {
             let tile = &self.0.root.tiles[&key.tile];
-            let area = tile.triangle_areas()[key.face.0 as usize];
+            let area = tile.triangle_areas()[tile.index(key) as usize];
             total += area;
             if rng.unit() * total < area {
                 chosen = Some(key);
@@ -61,7 +61,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             return Ok(None);
         };
         let tile = &self.0.root.tiles[&key.tile];
-        let face = key.face.0 as u32;
+        let face = tile.index(key);
         let [a, b, c] = tile.points(face).map(V::xyz);
         let s = sqrt_f64(rng.unit());
         let t = rng.unit();

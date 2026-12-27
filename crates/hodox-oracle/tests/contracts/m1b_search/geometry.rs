@@ -382,3 +382,89 @@ fn deterministic_samples_follow_projected_area_and_filter() {
         );
     }
 }
+
+#[test]
+fn exact_thin_face_winding_and_crease_survive_a_collapsed_edge_difference() {
+    use hodox_oracle::exact::{BigRational, orient2d_exact, segment_intersection_exact};
+    let tiny = BigRational::from_f64(1e-20).unwrap();
+    let a = [1.into(), 1.into()];
+    let b = [0.into(), 0.into()];
+    let c = [tiny.clone(), 0.into()];
+    let area = orient2d_exact(&a, &b, &c);
+    assert_eq!(area, tiny);
+    let w = spatial(
+        vec![
+            Q::new(1., 0., 1.),
+            Q::ZERO,
+            Q::new(1e-20, 0., 0.),
+            Q::new(0., 1., 1.),
+            Q::X,
+        ],
+        vec![[0, 1, 2], [1, 0, 3], [0, 2, 4]],
+    );
+    let view = w.view();
+    let tile = view.tile(A).unwrap();
+    assert_eq!(
+        tile.triangles()[0],
+        if area.sign() > 0 {
+            [0, 1, 2]
+        } else {
+            [0, 2, 1]
+        }
+    );
+    assert_eq!(
+        BigRational::from_f64(tile.triangle_areas()[0] * 2.).unwrap(),
+        area
+    );
+    let q = |n: i128| BigRational::new(n.into(), 4.into()).unwrap();
+    let hit = segment_intersection_exact(&a, &b, &[q(1), q(3)], &[q(3), q(1)]).unwrap();
+    let start = Q::new(0.25, 0.5, 0.75);
+    let end = Q::new(0.75, 0., 0.25);
+    for (from, to) in [(start, end), (end, start)] {
+        let mut path = PathOutput3d::with_capacity(12);
+        assert_eq!(
+            view.query()
+                .find_path(from, to, filter(), WORK, &mut scratch(), &mut path),
+            Complete
+        );
+        let Surface(p) = path.steps[1] else { panic!() };
+        assert_eq!(p.y, 0.);
+        assert_eq!([p.x, p.z].map(|v| BigRational::from_f64(v).unwrap()), hit);
+        assert_eq!(path.steps.len(), 3);
+    }
+}
+
+#[test]
+fn tiny_offset_inside_a_step_survives_both_funnel_directions() {
+    let mut world = NavWorld3d::default();
+    let mut tx = world.begin_transaction();
+    for (coord, height) in [(A, 0.), (B, 0.25)] {
+        let points = square(coord.0.into()).map(|p| Q::new(p.x, height, p.y));
+        let t = NavTile3d::new(points, TRIS, [area(0); 2], profile(), SolidBoundary).unwrap();
+        tx.mount_tile(coord, Arc::new(t));
+    }
+    let mut b = seam(0.25);
+    b.seam.interval = [2e-20, 0.5];
+    tx.register_seam(b);
+    world.commit(tx).unwrap();
+    let view = world.view();
+    let z = 3e-20;
+    let (a, b) = (Q::new(0.5, 0., z), Q::new(1.5, 0.25, z));
+    for (from, to) in [(a, b), (b, a)] {
+        let mut path = PathOutput3d::with_capacity(16);
+        assert_eq!(
+            view.query()
+                .find_path(from, to, filter(), WORK, &mut scratch(), &mut path),
+            Complete
+        );
+        assert_eq!(
+            path.steps,
+            [
+                Surface(from),
+                Surface(Q::new(1., from.y, z)),
+                Surface(Q::new(1., to.y, z)),
+                Surface(to)
+            ]
+        );
+    }
+}

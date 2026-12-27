@@ -80,7 +80,7 @@ pub(super) enum Arrival {
     Portal {
         source: SurfaceKey,
         side: u8,
-        interval: [u64; 2],
+        interval_index: usize,
     },
     Link(OffMeshLinkId, bool),
     Goal,

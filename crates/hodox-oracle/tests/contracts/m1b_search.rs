@@ -199,6 +199,7 @@ fn published_portal_delta_and_corridor_track_only_remaining_dependencies() {
     assert!(path.corridor.validate(&changes, &world.view()));
     let mut tx = world.begin_transaction();
     tx.mount_tile(A, tile(0., 7));
+    tx.register_seam(seam(0.));
     let (changes, delta) = world.commit(tx).unwrap();
     assert_eq!(delta.1.len(), 2);
     assert!(
@@ -212,12 +213,14 @@ fn published_portal_delta_and_corridor_track_only_remaining_dependencies() {
     let mut tx = world.begin_transaction();
     tx.remove_seam(5);
     let (changes, delta) = world.commit(tx).unwrap();
-    assert!(
-        delta
-            .1
-            .iter()
-            .all(|d| matches!(d, PortalChange::Removed(_)))
-    );
+    let removed = delta.1;
+    assert_eq!(removed.len(), 2);
+    for (change, reverse) in removed.iter().zip([false, true]) {
+        let PortalChange::Removed(portal) = change else {
+            panic!("{change:?}")
+        };
+        assert_eq!(portal.id, PortalId::Seam(5, reverse));
+    }
     assert!(suffix.validate(&changes, &world.view()));
     let mut tx = world.begin_transaction();
     tx.mount_tile(B, tile(1., 3));

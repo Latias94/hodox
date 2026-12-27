@@ -34,7 +34,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
     }
     fn face_cost(&self, key: SurfaceKey, f: &NavQueryFilter) -> f64 {
         let t = &self.tiles[&key.tile];
-        f.effective_cost(t.areas()[key.face.0 as usize], t.cooked_costs())
+        f.effective_cost(t.areas()[t.index(key) as usize], t.cooked_costs())
     }
     fn link_cost(&self, coord: TileCoord, id: OffMeshLinkId, f: &NavQueryFilter) -> f64 {
         let d = self.resolved[&id].desc;
@@ -56,44 +56,51 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
         scale
     }
-    fn across(&self, source: SurfaceKey, side: u8, f: &NavQueryFilter) -> Option<Transition> {
-        let (dest, span) = self.portal(source, side, f)?;
-        let face = source.face.0 as u32;
+    fn across(
+        &self,
+        source: SurfaceKey,
+        side: u8,
+        portal: walk::Portal<'_>,
+        interval_index: usize,
+    ) -> Transition {
+        let dest = portal.dest;
         let a = &self.tiles[&source.tile];
         let b = &self.tiles[&dest.tile];
-        let tri = a.points(face).map(V::xyz);
-        let i = side as usize;
-        let (p, q) = (tri[i], tri[(i + 1) % 3]);
-        // CCW source: the high-parameter endpoint is on the traveller's left.
-        let outgoing = [span[1], span[0]].map(|t| p * (1. - t) + q * t);
+        let face = a.index(source);
+        let other = b.index(dest);
+        let [lo, hi] = portal.intervals[interval_index];
+        // Left and right swap in reverse. Both sides interpolate from A's origin.
+        let parameters = if portal.reverse { [lo, hi] } else { [hi, lo] };
+        let ends = |points: [V; 3], side: u8, backwards: bool| {
+            let i = side as usize;
+            let mut edge = [points[i].xyz(), points[(i + 1) % 3].xyz()];
+            if backwards {
+                edge.swap(0, 1);
+            }
+            parameters.map(|t| edge[0] * (1. - t) + edge[1] * t)
+        };
+        let outgoing = ends(a.points(face), side, portal.reverse);
         let mut incoming = outgoing;
-        let mut via = None;
-        if source.tile != dest.tile {
-            let id = self.borders[&(source.tile, (face, side))].id;
+        let via = portal.border.map(|id| {
             let binding = &self.seams[&id];
-            let reverse = source.tile == binding.tile_b;
-            via = Some(self.graph.portals()[&PortalId::Seam(id, reverse)]);
-            let (other, j) = if reverse {
+            let edge = if portal.reverse {
                 binding.edge_a
             } else {
                 binding.edge_b
             };
-            let pts = b.points(other).map(V::xyz);
-            let j = j as usize;
-            for (point, t) in incoming.iter_mut().zip([span[1], span[0]]) {
-                point.y = pts[(j + 1) % 3].y * (1. - t) + pts[j].y * t;
-            }
-        }
-        let normal = |[p, q, r]: [DVec3; 3]| (q - p).cross(r - p);
-        let crease =
-            normal(tri).cross(normal(b.points(dest.face.0 as u32).map(V::xyz))) != DVec3::ZERO;
-        Some(Transition {
+            incoming = ends(b.points(other), edge.1, !portal.reverse);
+            self.graph.portals()[&PortalId::Seam(id, portal.reverse)]
+        });
+        let crease = a.normal(face) != b.normal(other)
+            || a.uncertain_plane(face)
+            || b.uncertain_plane(other);
+        Transition {
             key: StateKey(
                 dest,
                 Arrival::Portal {
                     source,
                     side,
-                    interval: span.map(f64::to_bits),
+                    interval_index,
                 },
             ),
             via,
@@ -102,7 +109,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 incoming,
                 crease,
             },
-        })
+        }
     }
     fn through(&self, id: OffMeshLinkId, reverse: bool) -> Transition {
         let link = self.resolved[&id];
@@ -127,7 +134,10 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         f: &'a NavQueryFilter,
     ) -> impl Iterator<Item = Transition> + 'a {
         (0..3)
-            .filter_map(move |side| self.across(key, side, f))
+            .filter_map(move |side| Some((side, self.portal(key, side, f)?)))
+            .flat_map(move |(side, portal)| {
+                (0..portal.intervals.len()).map(move |i| self.across(key, side, portal, i))
+            })
             .chain(self.graph.links(key).filter_map(move |id| {
                 let PortalId::Link(link, reverse) = id else {
                     return None;
@@ -143,8 +153,14 @@ impl<V: SurfacePoint> NavSnapshot<V> {
     ) -> Result<Visit, SearchOutcome> {
         let t = match key.1 {
             Arrival::Start => None,
-            Arrival::Portal { source, side, .. } => {
-                Some(self.across(source, side, f).ok_or(Invalidated)?)
+            Arrival::Portal {
+                source,
+                side,
+                interval_index,
+            } => {
+                let portal = self.portal(source, side, f).ok_or(Invalidated)?;
+                portal.intervals.get(interval_index).ok_or(Invalidated)?;
+                Some(self.across(source, side, portal, interval_index))
             }
             Arrival::Link(id, reverse) => Some(self.through(id, reverse)),
             Arrival::Goal => return Err(Invalidated),
@@ -197,7 +213,12 @@ impl<V: SurfacePoint> Planner<'_, V> {
         let scale = root.lower_bound(f);
         let heuristic = |p| {
             let bound = distance(p, self.target) * scale;
-            if bound.is_finite() { bound } else { 0. }
+            // Leave room for rounding in the sum of short discounted edges.
+            if bound.is_finite() {
+                (bound * (1. - 1e-12)).max(0.)
+            } else {
+                0.
+            }
         };
         let open = &mut scratch.frontier;
         open.clear();
@@ -233,10 +254,13 @@ impl<V: SurfacePoint> Planner<'_, V> {
                 )?;
             }
             if self.partial {
-                let tri = root.tiles[&key.tile].points(key.face.0 as u32).map(V::xyz);
+                let tile = &root.tiles[&key.tile];
+                let face = tile.index(key);
+                let tri = tile.points(face).map(V::xyz);
                 if let Some(p) = projection::closest(
                     self.target,
                     tri,
+                    tile.normal(face),
                     DVec3::splat(f64::NEG_INFINITY),
                     DVec3::splat(f64::INFINITY),
                 ) {
@@ -334,8 +358,8 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         };
         // Constant-time after projection, even with a zero work allowance.
         if !partial
-            && root.graph.label_at(origin.slot, origin.key.sheet)
-                != root.graph.label_at(destination.slot, destination.key.sheet)
+            && root.graph.label_at(origin.slot, origin.face)
+                != root.graph.label_at(destination.slot, destination.face)
         {
             return root.failure();
         }

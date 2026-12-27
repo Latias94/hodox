@@ -110,11 +110,32 @@ impl PathCorridor {
             _ => None,
         })
     }
-    /// Consume everything before the first occurrence of the reached face.
+    /// Consume everything before the first occurrence, including the current
+    /// face in the lookup. Use explicit visits or link completion for revisits.
     pub fn advance(&mut self, reached_surface: SurfaceKey) -> bool {
         let Some(i) = self.surfaces().position(|key| key == reached_surface) else {
             return false;
         };
+        self.advance_to_visit(i)
+    }
+    /// Consume through the landing of the next link, only if its identity matches.
+    pub fn complete_next_link(&mut self, link_id: OffMeshLinkId) -> bool {
+        let next = self
+            .visits
+            .iter()
+            .enumerate()
+            .find_map(|(i, v)| match v.crossing {
+                Some(Crossing::Link { id, .. }) => Some((i, id)),
+                _ => None,
+            });
+        next.is_some_and(|(i, id)| id == link_id && self.advance_to_visit(i))
+    }
+    /// Make a zero-based visit of the remaining corridor current, consuming its entry.
+    pub fn advance_to_visit(&mut self, visit_index: usize) -> bool {
+        let i = visit_index;
+        if i >= self.visits.len() {
+            return false;
+        }
         self.visits.drain(..i);
         self.products.retain_mut(|p| {
             if p.last < i {

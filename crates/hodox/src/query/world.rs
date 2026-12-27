@@ -28,10 +28,11 @@ pub use walk::*;
 
 type HalfEdge = (TileCoord, (u32, u8));
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct BorderRef {
     id: u64,
-    step_ok: bool,
+    reverse: bool,
+    intervals: Arc<[[f64; 2]]>,
 }
 
 /// The physical index and its unforgeable view binding travel together.
@@ -71,6 +72,10 @@ impl<O> NavView<O> {
     pub fn tile(&self, coord: TileCoord) -> Option<&NavTile<O>> {
         self.root.tiles.get(&coord).map(Arc::as_ref)
     }
+    /// Streaming owner, if the product was mounted with ownership checks.
+    pub fn tile_owner(&self, coord: TileCoord) -> Option<TileOwner> {
+        self.root.owners.get(&coord).copied()
+    }
     /// All products in logical tile order.
     pub fn tiles(&self) -> &BTreeMap<TileCoord, Arc<NavTile<O>>> {
         &self.root.tiles
@@ -79,21 +84,53 @@ impl<O> NavView<O> {
     pub fn seams(&self) -> &BTreeMap<u64, SeamBinding> {
         &self.root.seams
     }
+    /// Published spans in edge A's parameter domain, including mounted height limits.
+    pub fn seam_intervals(&self, border: u64) -> Option<&[[f64; 2]]> {
+        let b = self.root.seams.get(&border)?;
+        Some(&self.root.borders[&(b.tile_a, b.edge_a)].intervals)
+    }
     /// Resolved traversal and its two surface anchors.
     pub fn link(&self, id: OffMeshLinkId) -> Option<&ResolvedLink<O>> {
         self.root.resolved.get(&id)
     }
-    /// Rebind a saved traversal, preferring the smallest ID on ambiguity.
+    /// Rebind an ordered traversal. A bidirectional link also accepts reversed
+    /// endpoints after exact matches. The smallest ID breaks remaining ties.
+    pub fn find_link_by_endpoints(
+        &self,
+        start: SurfaceKey,
+        end: SurfaceKey,
+        bidirectional: bool,
+        tag: u32,
+        area: NavAreaId,
+    ) -> Option<OffMeshLinkId> {
+        self.root
+            .resolved
+            .iter()
+            .filter_map(|(&id, l)| {
+                let d = &l.desc;
+                if (d.bidirectional, d.tag, d.area) != (bidirectional, tag, area) {
+                    return None;
+                }
+                let reverse = l.faces != [start, end];
+                (!reverse || (bidirectional && l.faces == [end, start])).then_some((reverse, id))
+            })
+            .min()
+            .map(|(_, id)| id)
+    }
+    /// Metadata-only lookup for unambiguous endpoint pairs. For saved routes
+    /// use [`Self::find_link_by_endpoints`].
     pub fn find_link(
         &self,
         bidirectional: bool,
         tag: u32,
         area: NavAreaId,
     ) -> Option<OffMeshLinkId> {
-        self.root.resolved.iter().find_map(|(&id, l)| {
+        let mut matches = self.root.resolved.iter().filter(|(_, l)| {
             let d = &l.desc;
-            ((d.bidirectional, d.tag, d.area) == (bidirectional, tag, area)).then_some(id)
-        })
+            (d.bidirectional, d.tag, d.area) == (bidirectional, tag, area)
+        });
+        let (&first, link) = matches.next()?;
+        matches.all(|(_, l)| l.faces == link.faces).then_some(first)
     }
     /// Published regional graph shared with search and portal changes.
     pub fn regional_graph(&self) -> &RegionalGraph {
@@ -122,6 +159,7 @@ pub struct NavQuery<'a, O>(pub &'a NavView<O>);
 pub struct NavSnapshot<O> {
     origin: O,
     tiles: BTreeMap<TileCoord, Arc<NavTile<O>>>,
+    owners: BTreeMap<TileCoord, TileOwner>,
     seams: BTreeMap<u64, SeamBinding>,
     borders: BTreeMap<HalfEdge, BorderRef>,
     resolved: BTreeMap<OffMeshLinkId, ResolvedLink<O>>,
@@ -216,7 +254,7 @@ macro_rules! dimension {
                     return false;
                 };
                 let state = self.edit();
-                state.origin = origin;
+                state.origin = canonical_point(origin);
                 state.pose = PoseRevision(next);
                 true
             }

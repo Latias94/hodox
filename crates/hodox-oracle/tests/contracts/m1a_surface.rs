@@ -185,13 +185,10 @@ fn incident_edge_and_vertex_use_admission_then_cost_then_key() {
 }
 
 #[test]
-fn directed_seams_require_provenance_and_full_height_bounds() {
+fn directed_seams_require_provenance() {
     use SeamProvenance::*;
-    let mut bump = binding(SharedSourceEdge(10));
-    bump.seam.incoming = SeamHeightProfile::new(vec![(0., 0.), (0.25, 0.75), (1., 0.)]).unwrap();
     for (b, allowed) in [
         (binding(None), false),
-        (bump, false),
         (binding(SharedSourceEdge(2)), true),
         (binding(ContinuousSourceFace(4)), true),
     ] {
@@ -481,4 +478,5 @@ fn spatial_steps_respect_both_geometry_and_the_canonical_profile() {
     }
 }
 
+mod audit;
 mod replay;

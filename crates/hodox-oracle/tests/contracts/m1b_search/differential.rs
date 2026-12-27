@@ -328,4 +328,127 @@ fn same_face_goal_competes_with_a_discounted_link_and_requires_settlement() {
     close(out.cost, reference(&g));
     assert_eq!(out.corridor.links().count(), 1);
     assert_eq!(out.corridor.tiles().count(), 1);
+    assert_eq!(out.corridor.surfaces().len(), 2);
+    assert_eq!(
+        out.corridor.surfaces().next(),
+        out.corridor.surfaces().last()
+    );
+    assert!(!out.corridor.complete_next_link(OffMeshLinkId(99)));
+    assert!(!out.corridor.advance_to_visit(2));
+    let mut visits = out.corridor.clone();
+    assert!(visits.advance_to_visit(1));
+    assert!(out.corridor.complete_next_link(id));
+    assert_eq!(visits, out.corridor);
+    assert!(!out.corridor.complete_next_link(id));
+    assert_eq!(out.corridor.links().count(), 0);
+    let mut tx = world.begin_transaction();
+    tx.set_link_policy(id, OffMeshLinkPolicy::Closed);
+    let changes = world.commit(tx).unwrap().0;
+    let view = world.view();
+    assert!(out.corridor.validate(&changes, &view));
+    assert_eq!(
+        view.query()
+            .pull_funnel(&out.corridor, WORK, &mut s, &mut out.steps),
+        Complete
+    );
+    assert_eq!(out.steps, [Surface(end)]);
+}
+
+#[test]
+fn split_portal_arrivals_match_dijkstra_in_both_directions() {
+    let (mut w, _, _) = pair(false);
+    let mut binding = seam(0.);
+    binding.seam.incoming = SeamHeightProfile::new(vec![(0., 0.), (0.5, 1.), (1., 0.)]).unwrap();
+    let mut tx = w.begin_transaction();
+    tx.register_seam(binding);
+    w.commit(tx).unwrap();
+    let view = w.view();
+    let mut out = PathOutput2d::with_capacity(16);
+    for (y, z, winning) in [(0.25, 0.9, 1), (0.1, 0.75, 0)] {
+        let (a, b) = (P::new(0.95, y), P::new(1.05, z));
+        for (start, end, direction) in [(a, b, 0), (b, a, 1)] {
+            let mut g = Graph::new();
+            for (interval, t) in [(0, 0.125), (1, 0.875)] {
+                let state = Portal {
+                    surface: 1,
+                    direction,
+                    interval,
+                };
+                let midpoint = P::new(1., t);
+                add(&mut g, Start, state, (start - midpoint).length());
+                add(&mut g, state, Goal, (end - midpoint).length());
+            }
+            let expected = solve_dijkstra(&g, Start).unwrap();
+            assert!(matches!(expected.states[1],Portal{interval,..} if interval == winning));
+            assert_eq!(
+                view.query()
+                    .find_path(start, end, filter(), WORK, &mut scratch(), &mut out),
+                Complete
+            );
+            assert_eq!(out.cost.to_bits(), expected.cost.to_bits());
+            let bend = if winning == 1 { 0.75 } else { 0.25 };
+            assert_eq!(
+                out.steps,
+                [Surface(start), Surface(P::new(1., bend)), Surface(end)]
+            );
+        }
+    }
+}
+
+#[test]
+fn one_ulp_discounted_chain_beats_direct_link_exactly() {
+    let prefix = 3.142857142857143;
+    let direct = 3.1828571428571424;
+    let mut w = NavWorld2d::default();
+    let ids: Vec<_> = (0..6).map(|_| w.allocate_link_id().unwrap()).collect();
+    let mut tx = w.begin_transaction();
+    let xs = [-1., 0., 0.1, 0.2, 0.3, 0.4];
+    for (i, x) in xs.into_iter().enumerate() {
+        let p = P::new(x, 0.);
+        let tile = NavTile2d::new(
+            [p, p + P::X * 0.01, p + P::Y * 0.01],
+            [[0, 1, 2]],
+            [area(0)],
+            profile(),
+            SolidBoundary,
+        )
+        .unwrap();
+        tx.mount_tile(TileCoord(i as i32, 0), Arc::new(tile));
+    }
+    let start = -P::X;
+    let goal = P::new(0.4, 0.);
+    tx.upsert_link(
+        ids[0],
+        link(start, goal, direct / 1.4),
+        OffMeshLinkPolicy::Open,
+    );
+    let mut g = Graph::new();
+    add(&mut g, Start, exit(0), direct);
+    add(&mut g, exit(0), Goal, 0.);
+    let mut prev = Start;
+    for (pair, id) in xs.windows(2).zip(&ids[1..]) {
+        let rate = if prev == Start { prefix } else { 0.1 };
+        tx.upsert_link(
+            *id,
+            link(P::new(pair[0], 0.), P::new(pair[1], 0.), rate),
+            OffMeshLinkPolicy::Open,
+        );
+        add(&mut g, prev, exit(id.0), (pair[1] - pair[0]) * rate);
+        prev = exit(id.0);
+    }
+    add(&mut g, prev, Goal, 0.);
+    let expected = solve_dijkstra(&g, Start).unwrap();
+    assert_eq!(expected.cost.to_bits() + 1, direct.to_bits());
+    assert!(prefix + 0.4 * 0.1 > direct);
+    w.commit(tx).unwrap();
+    let mut out = PathOutput2d::with_capacity(32);
+    assert_eq!(
+        w.view()
+            .query()
+            .find_path(start, goal, filter(), WORK, &mut scratch(), &mut out),
+        Complete
+    );
+    assert_eq!(out.cost.to_bits(), expected.cost.to_bits());
+    let actual: Vec<_> = out.corridor.links().map(|(id, _)| exit(id.0)).collect();
+    assert_eq!(actual, expected.states[1..expected.states.len() - 1]);
 }

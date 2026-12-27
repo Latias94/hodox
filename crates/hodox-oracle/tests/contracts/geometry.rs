@@ -171,10 +171,11 @@ fn p0_3_check_interior_knots_on_both_sides_and_reversed_spans() {
         seam.outgoing.delta_bounds(&seam.incoming, [0., 1.]),
         Some([0., 2.])
     );
-    assert!(!seam.admits(profile()));
+    let spans = [[0., 0.125], [0.875, 1.]];
+    assert_eq!(seam.admissible_intervals(profile(), false), spans);
     core::mem::swap(&mut seam.incoming, &mut seam.outgoing);
     seam.interval = [1., 0.];
-    assert!(!seam.admits(profile()));
+    assert_eq!(seam.admissible_intervals(profile(), true), spans);
     seam.interval = [0.125, 0.];
     assert!(seam.admits(profile()));
     seam.interval = [1., 1.];
@@ -217,4 +218,50 @@ fn offline_adapters_expose_both_source_formats() {
     assert!(RawSurface2d::default().holes.is_empty());
     assert!(RawSurface3d::default().triangles.is_empty());
     assert!(Bake3dSettings::default().builder.agent_radius > 0.0);
+}
+
+#[test]
+fn exact_band_intersections_match_all_canonical_spans() {
+    // Independent knots produce deltas 0, 1, 0, -1, 0. The central
+    // interval straddles a knot and must remain a single arrival.
+    let mut seam = border();
+    seam.provenance = SeamProvenance::SharedSourceEdge(1);
+    seam.incoming =
+        SeamHeightProfile::new(vec![(0., 0.), (0.25, 1.), (0.5, 0.), (1., 0.)]).unwrap();
+    seam.outgoing =
+        SeamHeightProfile::new(vec![(0., 0.), (0.5, 0.), (0.75, 1.), (1., 0.)]).unwrap();
+    let points = [
+        [0.into(), 0.into()],
+        [q(1, 4), 1.into()],
+        [q(1, 2), 0.into()],
+        [q(3, 4), (-1).into()],
+        [1.into(), 0.into()],
+    ];
+    let mut expected = vec![BigRational::from(0)];
+    for edge in points.windows(2) {
+        for limit in [q(-1, 2), q(1, 2)] {
+            if let Some([t, _]) = segment_intersection_exact(
+                &edge[0],
+                &edge[1],
+                &[0.into(), limit.clone()],
+                &[1.into(), limit],
+            ) {
+                expected.push(t);
+            }
+        }
+    }
+    expected.push(1.into());
+    assert_eq!(expected.len(), 6);
+    for reverse in [false, true] {
+        let actual: Vec<_> = seam
+            .admissible_intervals(profile(), reverse)
+            .into_iter()
+            .flatten()
+            .map(|v| BigRational::from_f64(v).unwrap())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+    seam.outgoing = flat();
+    seam.incoming = SeamHeightProfile::new(vec![(0., -1.), (1., 1.)]).unwrap();
+    assert_eq!(seam.admissible_intervals(profile(), false), [[0.25, 0.75]]);
 }

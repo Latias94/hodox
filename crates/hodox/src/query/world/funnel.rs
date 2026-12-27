@@ -103,25 +103,31 @@ impl Hulls {
     }
 }
 
-// Solve for the parameter on the portal itself. A collinear run takes the
-// first shared point in travel order, including a coincident corner.
-fn intersect(from: DVec2, to: DVec2, [a, b]: [DVec2; 2]) -> Result<f64, SearchOutcome> {
+// Measure each endpoint weight independently. Subtracting a rounded weight
+// from one can move a crossing all the way to a narrow portal's endpoint.
+fn intersect(from: DVec2, to: DVec2, [a, b]: [DVec2; 2]) -> Result<[f64; 2], SearchOutcome> {
     let x = orient(from, to, a);
     let y = orient(from, to, b);
     if x == 0. && y == 0. {
+        // Collinear run. Take the first shared point in travel order.
         let edge = b - a;
         if edge == DVec2::ZERO {
-            return Ok(0.);
+            return Ok([1., 0.]);
         }
-        return Ok(((from - a).dot(edge) / edge.dot(edge)).clamp(0., 1.));
+        let axis = if edge.x.abs() > edge.y.abs() {
+            |v: DVec2| v.x
+        } else {
+            |v: DVec2| v.y
+        };
+        return Ok([b - from, from - a].map(|v| (axis(v) / axis(edge)).clamp(0., 1.)));
     }
     if x.signum() == y.signum() && x != 0. && y != 0. {
         return Err(Invalidated);
     }
-    Ok((x / (x - y)).clamp(0., 1.))
+    Ok([-y / (x - y), x / (x - y)])
 }
-fn at([a, b]: [DVec3; 2], t: f64) -> DVec3 {
-    a * (1. - t) + b * t
+fn at([a, b]: [DVec3; 2], [u, v]: [f64; 2]) -> DVec3 {
+    a * u + b * v
 }
 fn run<V: SurfacePoint>(
     start: DVec3,
@@ -151,18 +157,18 @@ fn run<V: SurfacePoint>(
             };
             // A bend may run exactly along the diagonal that owns the
             // corner. Use the forced endpoint for its lift.
-            let u = if i == corner.index {
+            let weights = if i == corner.index {
                 if plane(outgoing[0]) == corner.point {
-                    0.
+                    [1., 0.]
                 } else {
-                    1.
+                    [0., 1.]
                 }
             } else {
                 intersect(from, corner.point, outgoing.map(plane))?
             };
             if crease || outgoing != incoming || i == corner.index {
-                surface(out, at(outgoing, u))?;
-                surface(out, at(incoming, u))?;
+                surface(out, at(outgoing, weights))?;
+                surface(out, at(incoming, weights))?;
             }
         }
         first = last;

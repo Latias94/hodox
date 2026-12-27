@@ -49,7 +49,7 @@ pub struct NavWallSegment<V> {
     pub height_span: [f64; 2],
     /// Whether the producer already applied the radius.
     pub clearance: WallClearanceConvention,
-    fragment: u8,
+    fragment: usize,
 }
 impl<V: Default> Default for NavWallSegment<V> {
     fn default() -> Self {
@@ -97,11 +97,26 @@ fn intersects(a: DVec3, b: DVec3, min: DVec3, max: DVec3) -> bool {
     }
     lo <= hi
 }
-fn wall_id(key: SurfaceKey, edge: u8, fragment: u8) -> u64 {
+fn wall_id(key: SurfaceKey, edge: u8, fragment: usize) -> u64 {
     let mut h = CanonicalHasher::new("hodox.wall.v1");
     h.key(key);
-    h.field(&[edge, fragment]);
+    h.field(&[edge]);
+    h.field(&(fragment as u64).to_le_bytes());
     u64::from_le_bytes(*h.finish().first_chunk().unwrap())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Portal<'a> {
+    pub dest: SurfaceKey,
+    pub intervals: &'a [[f64; 2]],
+    pub reverse: bool,
+    pub border: Option<u64>,
+}
+impl Portal<'_> {
+    fn contains(&self, t: f64) -> bool {
+        let i = self.intervals.partition_point(|span| span[1] < t);
+        self.intervals.get(i).is_some_and(|span| span[0] <= t)
+    }
 }
 
 impl<V: SurfacePoint> NavSnapshot<V> {
@@ -121,7 +136,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             let mut key = start;
             for _ in 0..self.face_count {
                 let tile = &self.tiles[&key.tile];
-                let points = tile.points(key.face.0 as u32).map(V::plane);
+                let points = tile.points(tile.index(key)).map(V::plane);
                 let i = points
                     .iter()
                     .position(|&p| p == vertex)
@@ -132,21 +147,19 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     best = Some(best.map_or(key, |old: SurfaceKey| old.min(key)));
                     break;
                 }
-                let (side, u) = if clockwise {
-                    (i, 0.)
-                } else {
-                    ((i + 2) % 3, 1.)
-                };
+                let side = if clockwise { i } else { (i + 2) % 3 };
                 let portal = self
                     .portal(key, side as u8, f)
-                    .filter(|(_, [lo, hi])| *lo <= u && u <= *hi);
-                let Some((next, _)) = portal else {
+                    .filter(|p| p.contains(if clockwise == p.reverse { 1. } else { 0. }));
+                let Some(portal) = portal else {
                     let candidate = (key, side);
-                    if wall.is_none_or(|prior| candidate < prior) {
+                    let leaving = if clockwise { left } else { right } < 0.;
+                    if leaving && wall.is_none_or(|prior| candidate < prior) {
                         wall = Some(candidate);
                     }
                     break;
                 };
+                let next = portal.dest;
                 if next == start {
                     break;
                 }
@@ -156,42 +169,41 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         best.ok_or_else(|| wall.expect("a closed fan covers every direction"))
     }
 
-    // The same directed interval determines ray exits and residual wall fragments.
+    // Read one canonical span list for the regional graph, search, rays and walls.
     pub(super) fn portal(
         &self,
         key: SurfaceKey,
         side: u8,
         f: &NavQueryFilter,
-    ) -> Option<(SurfaceKey, [f64; 2])> {
-        let face = key.face.0 as u32;
-        let edge = (key.tile, (face, side));
-        let t = &self.tiles[&key.tile];
-        let (coord, other, span) = if let Some(p) = t.opposite()[face as usize][side as usize] {
-            (key.tile, p / 3, [0., 1.])
+    ) -> Option<Portal<'_>> {
+        let tile = &self.tiles[&key.tile];
+        let face = tile.index(key);
+        let portal = if let Some(p) = tile.opposite()[face as usize][side as usize] {
+            Portal {
+                dest: tile.key(key.tile, p / 3),
+                intervals: &[[0., 1.]],
+                reverse: false,
+                border: None,
+            }
         } else {
-            let border = self.borders.get(&edge)?;
-            if !border.step_ok {
+            let border = self.borders.get(&(key.tile, (face, side)))?;
+            if border.intervals.is_empty() {
                 return None;
             }
-            let binding = &self.seams[&border.id];
-            let reverse = key.tile == binding.tile_b;
-            let s = &binding.seam;
-            if !s.admits_direction(f.profile, reverse) {
-                return None;
-            }
-            let [a, b] = s.interval;
-            if reverse {
-                (binding.tile_a, binding.edge_a.0, [1. - b, 1. - a])
+            let b = &self.seams[&border.id];
+            let (coord, other) = if border.reverse {
+                (b.tile_a, b.edge_a.0)
             } else {
-                (binding.tile_b, binding.edge_b.0, [a, b])
+                (b.tile_b, b.edge_b.0)
+            };
+            Portal {
+                dest: self.tiles[&coord].key(coord, other),
+                intervals: &border.intervals,
+                reverse: border.reverse,
+                border: Some(border.id),
             }
         };
-        let dest = &self.tiles[&coord];
-        if dest.profile() != f.profile || !f.areas.contains(dest.areas()[other as usize]) {
-            return None;
-        }
-        let [a, b] = span;
-        Some((dest.key(coord, other), [a.min(b), a.max(b)]))
+        self.allowed(portal.dest, f).then_some(portal)
     }
 }
 impl<V: SurfacePoint> NavQuery<'_, V> {
@@ -230,21 +242,31 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                 for edge in 0..3u8 {
                     let a = points[edge as usize];
                     let b = points[(edge as usize + 1) % 3];
-                    let [l, h] = root.portal(key, edge, f).map_or([1., 1.], |(_, span)| span);
-                    let at = |t| {
-                        if t == 0. {
-                            a.xyz()
-                        } else if t == 1. {
-                            b.xyz()
-                        } else {
-                            a.xyz() + (b.xyz() - a.xyz()) * t
-                        }
+                    let portal = root.portal(key, edge, f);
+                    let reverse = portal.is_some_and(|p| p.reverse);
+                    let spans = portal.map_or(&[][..], |p| p.intervals);
+                    let [u, v] = if reverse {
+                        [b.xyz(), a.xyz()]
+                    } else {
+                        [a.xyz(), b.xyz()]
                     };
-                    for (fragment, start, end) in [(0, 0., l), (1, h, 1.)] {
+                    let at = |t| u * (1. - t) + v * t;
+                    for fragment in 0..=spans.len() {
+                        let i = if reverse {
+                            spans.len() - fragment
+                        } else {
+                            fragment
+                        };
+                        let start = if i == 0 { 0. } else { spans[i - 1][1] };
+                        let end = spans.get(i).map_or(1., |s| s[0]);
                         if start >= end {
                             continue;
                         }
-                        let (p, q) = (at(start), at(end));
+                        let (p, q) = if reverse {
+                            (at(end), at(start))
+                        } else {
+                            (at(start), at(end))
+                        };
                         if !intersects(p, q, min, max) {
                             continue;
                         }
@@ -306,7 +328,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         // portals at the same t, but a non-overlapping walk cannot revisit a face.
         for _ in 0..root.face_count {
             let tile = &root.tiles[&key.tile];
-            let face = key.face.0 as u32;
+            let face = tile.index(key);
             let points = tile.points(face);
             result.last = Some(key);
             let mut exit = None;
@@ -324,13 +346,13 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                 }
                 let initial = orient(a.plane(), b.plane(), from);
                 let t = (initial / (initial - finish)).clamp(result.t, 1.);
-                let u = -left / (right - left);
                 let next = if left == 0. || right == 0. {
                     let vertex = if left == 0. { a } else { b };
                     match root.vertex_exit(key, vertex.plane(), to, f) {
                         Ok(destination) => Some(destination),
                         Err((last, index)) => {
-                            let incident = root.tiles[&last.tile].points(last.face.0 as u32);
+                            let owner = &root.tiles[&last.tile];
+                            let incident = owner.points(owner.index(last));
                             result.outcome = Hit;
                             result.last = Some(last);
                             result.position = incident
@@ -343,8 +365,11 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                         }
                     }
                 } else {
-                    root.portal(key, side, f)
-                        .and_then(|(dest, [lo, hi])| (lo <= u && u <= hi).then_some(dest))
+                    root.portal(key, side, f).and_then(|portal| {
+                        // Measure directly from A, even when B's local parameter rounds to 1.
+                        let t_canon = if portal.reverse { right } else { -left } / (right - left);
+                        portal.contains(t_canon).then_some(portal.dest)
+                    })
                 };
                 exit = Some((t, normal(a, b), next));
                 break;

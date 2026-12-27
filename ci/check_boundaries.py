@@ -86,7 +86,8 @@ def check_workspace():
                 continue
             package, features = row.removesuffix(' (*)').rsplit('|', 1)
             dep = package.split()[0]
-            if dep in BANNED or (dep in expected and features != expected[dep]):
+            if ('std' in features.split(',') or dep in BANNED
+                    or (dep in expected and features != expected[dep])):
                 yield f'{name} {dimension}: unexpected dependency or features {dep} [{features}]'
 
 

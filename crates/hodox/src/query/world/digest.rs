@@ -38,7 +38,9 @@ impl CanonicalHasher {
             self.point(v);
         }
         self.number(t.triangles().len() as u64);
-        for (tri, area) in t.triangles().iter().zip(t.areas()) {
+        for (i, (tri, area)) in t.triangles().iter().zip(t.areas()).enumerate() {
+            self.number(t.sheets()[i].0.into());
+            self.number(t.logical_faces()[i].0);
             for v in tri {
                 self.field(&v.to_le_bytes());
             }
@@ -111,6 +113,14 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         for (&coord, t) in &self.tiles {
             h.coord(coord);
             h.tile(t);
+            if let Some(owner) = self.owners.get(&coord) {
+                h.field(&[1]);
+                h.number(owner.region);
+                h.number(owner.instance);
+                h.number(owner.generation);
+            } else {
+                h.field(&[0]);
+            }
         }
         h.number(self.seams.len() as u64);
         for b in self.seams.values() {

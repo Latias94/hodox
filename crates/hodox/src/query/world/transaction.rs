@@ -1,5 +1,5 @@
 use super::*;
-use crate::filter::NavTraversalKind;
+use crate::{filter::NavTraversalKind, math::canonicalize_f64, seam::climb_span};
 use alloc::collections::BTreeSet;
 
 /// A rejected transaction leaves the entire published root intact.
@@ -37,11 +37,28 @@ pub struct PortalDelta(
     pub Vec<PortalChange>,
 );
 
+/// Streaming identity of a mounted product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileOwner {
+    /// Streaming region.
+    pub region: u64,
+    /// Region instance.
+    pub instance: u64,
+    /// Installation generation.
+    pub generation: u64,
+}
+
+#[derive(Debug)]
+enum TileEdit<V> {
+    Mount(Arc<NavTile<V>>, Option<TileOwner>),
+    Retire(Option<TileOwner>),
+}
+
 /// Candidate edits bound to the root that authorized them.
 #[derive(Debug)]
 pub struct NavTransaction<V> {
     token: PublicationToken,
-    tiles: BTreeMap<TileCoord, Option<Arc<NavTile<V>>>>,
+    tiles: BTreeMap<TileCoord, TileEdit<V>>,
     seams: BTreeMap<u64, SeamBinding>,
     removed_seams: BTreeSet<u64>,
     duplicate: bool,
@@ -55,16 +72,33 @@ impl<V> NavTransaction<V> {
     pub fn set_connectivity_complete(&mut self, complete: bool) {
         self.incomplete = Some(!complete);
     }
-    /// Stage an immutable product at a logical coordinate.
+    /// Mount an unowned product. Replacing a product revokes incident seams
+    /// unless this transaction supplies new source evidence.
     pub fn mount_tile(&mut self, coord: TileCoord, tile: Arc<NavTile<V>>) {
-        self.tiles.insert(coord, Some(tile));
+        self.tiles.insert(coord, TileEdit::Mount(tile, None));
+    }
+    /// Install a product with a streaming identity.
+    pub fn mount_tile_owned(&mut self, coord: TileCoord, tile: Arc<NavTile<V>>, owner: TileOwner) {
+        self.tiles.insert(coord, TileEdit::Mount(tile, Some(owner)));
+    }
+    /// Retire only the named occupant. Late retirements have no effect.
+    pub fn retire_tile(&mut self, coord: TileCoord, expected_owner: TileOwner) {
+        if let Some(edit) = self.tiles.get(&coord) {
+            if matches!(edit, TileEdit::Mount(_, Some(owner)) if *owner == expected_owner) {
+                self.unmount_tile(coord);
+            }
+            return;
+        }
+        self.tiles
+            .insert(coord, TileEdit::Retire(Some(expected_owner)));
     }
     /// Retire a product and its incident seams and resolved links.
     pub fn unmount_tile(&mut self, coord: TileCoord) {
-        self.tiles.insert(coord, None);
+        self.tiles.insert(coord, TileEdit::Retire(None));
     }
-    /// Bind a unique border. Remove an existing border before replacing it.
-    pub fn register_seam(&mut self, binding: SeamBinding) {
+    /// Bind a border after tile replacements and explicit removals.
+    pub fn register_seam(&mut self, mut binding: SeamBinding) {
+        binding.seam.interval = binding.seam.interval.map(canonicalize_f64);
         self.duplicate |= self.seams.insert(binding.seam.border, binding).is_some();
     }
     /// Retire both references to a border.
@@ -122,7 +156,7 @@ impl<V: SurfacePoint> NavWorld<V> {
     /// Validate the final candidate before publishing any edit.
     pub fn commit(
         &mut self,
-        tx: NavTransaction<V>,
+        mut tx: NavTransaction<V>,
     ) -> Result<(NavChangeSet, PortalDelta), TransactionError> {
         if !self.validate_publication_token(&tx.token) {
             return Err(TransactionError::Stale);
@@ -131,22 +165,61 @@ impl<V: SurfacePoint> NavWorld<V> {
             return Err(TransactionError::Surface(SurfaceError::DuplicateSeam));
         }
         let old = &*self.root;
+        tx.tiles.retain(|coord, edit| match edit {
+            TileEdit::Retire(Some(owner)) => old.owners.get(coord) == Some(owner),
+            TileEdit::Retire(None) => old.tiles.contains_key(coord),
+            // Geometry alone cannot prove that a new product owns the old source edges.
+            TileEdit::Mount(tile, owner) => {
+                old.owners.get(coord) != owner.as_ref()
+                    || old.tiles.get(coord) != Some(tile)
+                    || old
+                        .seams
+                        .values()
+                        .any(|b| b.tile_a == *coord || b.tile_b == *coord)
+            }
+        });
+        if tx.tiles.is_empty()
+            && tx.seams.keys().all(|id| tx.removed_seams.contains(id))
+            && tx
+                .removed_seams
+                .iter()
+                .all(|id| old.seams.get(id) == tx.seams.get(id))
+            && tx.incomplete.is_none_or(|v| v == old.incomplete)
+            && tx.links.iter().all(|(id, edit)| {
+                edit.as_ref()
+                    .is_some_and(|d| old.resolved.get(id).is_some_and(|l| l.desc == *d))
+            })
+            && tx
+                .policies
+                .iter()
+                .all(|(id, p)| old.links.get(id) == Some(p))
+        {
+            return Ok((
+                NavChangeSet {
+                    admission: old.admission,
+                    topology: old.topology,
+                    tiles: Vec::new(),
+                    links: Vec::new(),
+                },
+                PortalDelta(Vec::new(), Vec::new()),
+            ));
+        }
         let mut next = old.clone();
         let mut tiles = BTreeSet::new();
-        for (coord, tile) in tx.tiles {
-            if old.tiles.get(&coord) == tile.as_ref() {
-                continue;
-            }
+        for (coord, edit) in tx.tiles {
             tiles.insert(coord);
-            if let Some(tile) = tile {
+            next.owners.remove(&coord);
+            if let TileEdit::Mount(tile, owner) = edit {
                 next.tiles.insert(coord, tile);
+                if let Some(owner) = owner {
+                    next.owners.insert(coord, owner);
+                }
             } else {
                 next.tiles.remove(&coord);
             }
         }
-        next.seams.retain(|_, b| {
-            next.tiles.contains_key(&b.tile_a) && next.tiles.contains_key(&b.tile_b)
-        });
+        next.seams
+            .retain(|_, b| !tiles.contains(&b.tile_a) && !tiles.contains(&b.tile_b));
         for id in tx.removed_seams {
             next.seams.remove(&id);
         }
@@ -283,13 +356,30 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             // profile must never authorize a jump between distant mounted floors.
             let start = r.xyz().y - p.xyz().y;
             let end = s.xyz().y - q.xyz().y;
-            let step_ok = [lo, hi]
-                .into_iter()
-                .all(|t| (start * (1. - t) + end * t).abs() <= a.max_climb());
+            // Absolute climb is symmetric. Both references share one sorted
+            // array in A's domain, clipped against the actual mounted floors.
+            let mut spans = b.seam.admissible_intervals(a, false);
+            if let Some([low, high]) = climb_span([0., 1.], [start, end], a.max_climb()) {
+                spans.retain_mut(|[l, h]| {
+                    *l = l.max(low);
+                    *h = h.min(high);
+                    *l < *h
+                });
+            } else {
+                spans.clear();
+            }
+            let intervals: Arc<[[f64; 2]]> = spans.into();
             for key in [(b.tile_a, b.edge_a), (b.tile_b, b.edge_b)] {
                 if self
                     .borders
-                    .insert(key, BorderRef { id, step_ok })
+                    .insert(
+                        key,
+                        BorderRef {
+                            id,
+                            reverse: key.0 == b.tile_b,
+                            intervals: intervals.clone(),
+                        },
+                    )
                     .is_some()
                 {
                     return Err(SurfaceError::DuplicateSeam);
@@ -298,7 +388,10 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
         Ok(())
     }
-    fn snap_link(&self, desc: OffMeshLinkDesc<V>) -> Option<ResolvedLink<V>> {
+    fn snap_link(&self, mut desc: OffMeshLinkDesc<V>) -> Option<ResolvedLink<V>> {
+        desc.start = canonical_point(desc.start);
+        desc.end = canonical_point(desc.end);
+        desc.max_snap_distance = canonicalize_f64(desc.max_snap_distance);
         let radius = desc.max_snap_distance;
         if !radius.is_finite()
             || radius < 0.
@@ -320,7 +413,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         Some(ResolvedLink {
             desc,
             faces: [a.key, b.key],
-            points: [a.point, b.point],
+            points: [a.point, b.point].map(canonical_point),
         })
     }
 }

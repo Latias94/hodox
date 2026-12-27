@@ -52,7 +52,7 @@ struct Region {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RegionalGraph {
     nodes: BTreeMap<RegionKey, Region>,
-    // Tile slots and dense local sheet IDs are used only for direct label lookup.
+    // Tile slots and physical face indices are used only for direct label lookup.
     labels: Vec<Vec<usize>>,
     portals: BTreeMap<PortalId, RegionalPortal>,
     links: BTreeMap<SurfaceKey, Vec<PortalId>>,
@@ -67,8 +67,8 @@ impl RegionalGraph {
     pub fn component(&self, key: RegionKey) -> Option<usize> {
         self.nodes.get(&key).map(|n| n.component)
     }
-    pub(super) fn label_at(&self, slot: u32, sheet: SurfaceSheetId) -> usize {
-        self.labels[slot as usize][sheet.0 as usize]
+    pub(super) fn label_at(&self, slot: u32, face: u32) -> usize {
+        self.labels[slot as usize][face as usize]
     }
     /// All mounted regions in logical order.
     pub fn regions(&self) -> impl Iterator<Item = RegionKey> + '_ {
@@ -104,7 +104,10 @@ impl RegionalGraph {
                 let tile = &root.tiles[&coord];
                 let from = tile.key(coord, face);
                 let f = NavQueryFilter::new(tile.profile(), NavAreaMask::ALL);
-                if let Some((to, _)) = root.portal(from, side, &f) {
+                if let Some(portal) = root.portal(from, side, &f) {
+                    // One regional edge represents the union. Refinement enumerates
+                    // every interval independently, using the same border record.
+                    let to = portal.dest;
                     let mut h = CanonicalHasher::new("hodox.border.v1");
                     h.binding(b);
                     graph.add(PortalId::Seam(id, reverse), from, to, h);
@@ -134,9 +137,7 @@ impl RegionalGraph {
         for (&coord, tile) in &root.tiles {
             let mut labels = Vec::new();
             for &sheet in tile.sheets() {
-                if sheet.0 as usize == labels.len() {
-                    labels.push(graph.nodes[&(IslandId(0), coord, sheet)].component);
-                }
+                labels.push(graph.nodes[&(IslandId(0), coord, sheet)].component);
             }
             graph.labels.push(labels);
         }
@@ -211,7 +212,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
     }
     pub(super) fn allowed(&self, key: SurfaceKey, f: &NavQueryFilter) -> bool {
         let tile = &self.tiles[&key.tile];
-        tile.profile() == f.profile && f.areas.contains(tile.areas()[key.face.0 as usize])
+        tile.profile() == f.profile && f.areas.contains(tile.areas()[tile.index(key) as usize])
     }
     pub(super) fn admits(&self, id: PortalId, f: &NavQueryFilter) -> bool {
         let e = self.graph.portals[&id];

@@ -2,7 +2,7 @@
 use crate::{
     filter::{AREA_COUNT, NavAreaId},
     identity::*,
-    math::orient,
+    math::{canonicalize_f64, orient, sqrt_f64},
     spatial::{Aabb, Bvh},
 };
 use alloc::{collections::BTreeMap, vec, vec::Vec};
@@ -17,6 +17,10 @@ pub enum SurfaceError {
     InvalidVertex(usize),
     /// Missing vertex or degenerate projection.
     InvalidTriangle(usize),
+    /// Face exceeds the agent's maximum inclination.
+    ExceedsMaxSlope(usize),
+    /// Missing or duplicate logical keys, or inconsistent sheets across an internal edge.
+    InvalidSurfaceIds,
     /// More than two incident faces or inconsistent edge orientation.
     NonManifoldEdge([u32; 2]),
     /// One area per triangle is required.
@@ -76,6 +80,9 @@ pub struct NavTile<V> {
     triangles: Vec<[u32; 3]>,
     opposite: Vec<[Option<u32>; 3]>,
     sheets: Vec<SurfaceSheetId>,
+    faces: Vec<LogicalFaceId>,
+    indices: BTreeMap<(SurfaceSheetId, LogicalFaceId), u32>,
+    normals: Vec<DVec3>,
     areas: Vec<NavAreaId>,
     costs: [f64; AREA_COUNT],
     triangle_areas: Vec<f64>,
@@ -83,6 +90,72 @@ pub struct NavTile<V> {
     clearance: WallClearanceConvention,
     epoch: TileEpoch,
     bvh: Bvh<3>,
+}
+
+pub(crate) fn canonical_point<V: SurfacePoint>(p: V) -> V {
+    V::from_xyz(DVec3::from_array(p.xyz().to_array().map(canonicalize_f64)))
+}
+
+// Compute each minor independently. Subtracting a distant common vertex
+// first can round two distinct edges to the same vector.
+fn face_normal(points: [DVec3; 3]) -> DVec3 {
+    let minor = |project: fn(DVec3) -> DVec2| {
+        let [a, b, c] = points.map(project);
+        orient(a, b, c)
+    };
+    let n = DVec3::new(
+        minor(|p| DVec2::new(p.y, p.z)),
+        minor(|p| DVec2::new(p.z, p.x)),
+        minor(|p| DVec2::new(p.x, p.y)),
+    );
+    n / n.x.abs().max(n.y.abs()).max(n.z.abs())
+}
+
+// verim's trigonometry is binary32. Resolve close comparisons in binary64
+// using the smaller angle, so near-horizontal slopes retain their sine.
+fn exceeds_slope(n: DVec3, limit: f64, min_cos: f64) -> bool {
+    use core::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+    if limit >= FRAC_PI_2 {
+        return false;
+    }
+    let length = sqrt_f64(n.dot(n));
+    let cos = n.y.abs() / length;
+    if (cos - min_cos).abs() > 8. * f64::from(f32::EPSILON) {
+        return cos < min_cos;
+    }
+    // On [0, pi/4] the omitted degree-21 term is below 2e-22.
+    let sine = |x: f64| {
+        let mut sum = 1.;
+        for i in (1..=9).rev() {
+            sum = 1. - x * x * sum / f64::from(2 * i * (2 * i + 1));
+        }
+        x * sum
+    };
+    if limit <= FRAC_PI_4 {
+        let scale = n.x.abs().max(n.z.abs());
+        if scale == 0. {
+            return false;
+        }
+        let (x, z) = (n.x / scale, n.z / scale);
+        scale * sqrt_f64(x * x + z * z) / length > sine(limit)
+    } else {
+        // Low part of pi/2 after subtracting the binary64 constant.
+        cos < sine((FRAC_PI_2 - limit) + 6.123233995736766e-17)
+    }
+}
+
+pub(crate) fn elevation([a, b, c]: [DVec3; 3], p: DVec2) -> f64 {
+    if a.y == b.y && a.y == c.y {
+        return a.y;
+    }
+    let [u, v, w] = [a, b, c].map(|q| DVec2::new(q.x, q.z));
+    let area = orient(u, v, w);
+    // Independent weights avoid losing a thin triangle's third coordinate.
+    canonicalize_f64(
+        a.y * (orient(p, v, w) / area)
+            + b.y * (orient(u, p, w) / area)
+            + c.y * (orient(u, v, p) / area),
+    )
 }
 
 fn adjacency(triangles: &[[u32; 3]]) -> Result<Vec<[Option<u32>; 3]>, SurfaceError> {
@@ -159,7 +232,11 @@ impl<V: SurfacePoint> NavTile<V> {
         profile: AgentProfile,
         clearance: WallClearanceConvention,
     ) -> Result<Self, SurfaceError> {
-        let vertices = vertices.into();
+        let mut vertices = vertices.into();
+        for v in &mut vertices {
+            *v = canonical_point(*v);
+        }
+        let costs = costs.map(canonicalize_f64);
         let mut triangles = triangles.into();
         let areas = areas.into();
         if triangles.is_empty()
@@ -181,6 +258,9 @@ impl<V: SurfacePoint> NavTile<V> {
         if let Some(i) = vertices.iter().position(|v| !v.xyz().is_finite()) {
             return Err(SurfaceError::InvalidVertex(i));
         }
+        let mut normals = Vec::with_capacity(triangles.len());
+        let max_slope = profile.max_slope_rad().min(core::f64::consts::FRAC_PI_2);
+        let min_cos = f64::from(verim::sin_cos(max_slope as f32).1);
         let mut boxes = Vec::with_capacity(triangles.len());
         let mut triangle_areas = Vec::with_capacity(triangles.len());
         for (i, t) in triangles.iter_mut().enumerate() {
@@ -196,6 +276,17 @@ impl<V: SurfacePoint> NavTile<V> {
             if twice < 0. {
                 t.swap(1, 2);
             }
+            let [p, q, r] = points.map(V::xyz);
+            let normal = if p.y == q.y && p.y == r.y {
+                DVec3::Y
+            } else {
+                let n = face_normal([p, q, r]);
+                if !n.is_finite() || exceeds_slope(n, max_slope, min_cos) {
+                    return Err(SurfaceError::ExceedsMaxSlope(i));
+                }
+                if n.y < 0. { -n } else { n }
+            };
+            normals.push(normal);
             triangle_areas.push(twice.abs() * 0.5);
             let mut bounds = Aabb::empty();
             for v in points {
@@ -207,6 +298,9 @@ impl<V: SurfacePoint> NavTile<V> {
         let opposite = adjacency(&triangles)?;
         Ok(Self {
             vertices,
+            faces: (0..triangles.len() as u64).map(LogicalFaceId).collect(),
+            indices: BTreeMap::new(),
+            normals,
             triangles,
             sheets: components(&opposite),
             opposite,
@@ -218,6 +312,70 @@ impl<V: SurfacePoint> NavTile<V> {
             epoch: TileEpoch(0),
             bvh: Bvh::build(&boxes),
         })
+    }
+    /// Supply source identities in physical triangle order. Omitted arrays retain
+    /// the computed component numbers or face indices. Keys are unique per sheet.
+    pub fn with_surface_ids(
+        mut self,
+        sheets: Option<Vec<SurfaceSheetId>>,
+        faces: Option<Vec<LogicalFaceId>>,
+    ) -> Result<Self, SurfaceError> {
+        if let Some(ids) = sheets {
+            self.sheets = ids;
+        }
+        if let Some(ids) = faces {
+            self.faces = ids;
+        }
+        if self.sheets.len() != self.triangles.len() || self.faces.len() != self.triangles.len() {
+            return Err(SurfaceError::InvalidSurfaceIds);
+        }
+        self.indices.clear();
+        let custom = self
+            .faces
+            .iter()
+            .enumerate()
+            .any(|(i, id)| id.0 != i as u64);
+        for (i, &sheet) in self.sheets.iter().enumerate() {
+            if self.opposite[i]
+                .iter()
+                .flatten()
+                .any(|e| self.sheets[(e / 3) as usize] != sheet)
+                || custom
+                    && self
+                        .indices
+                        .insert((sheet, self.faces[i]), i as u32)
+                        .is_some()
+            {
+                return Err(SurfaceError::InvalidSurfaceIds);
+            }
+        }
+        Ok(self)
+    }
+    /// Logical face identifiers in physical triangle order.
+    pub fn logical_faces(&self) -> &[LogicalFaceId] {
+        &self.faces
+    }
+    pub(crate) fn index(&self, key: SurfaceKey) -> u32 {
+        if self.indices.is_empty() {
+            key.face.0 as u32
+        } else {
+            self.indices[&(key.sheet, key.face)]
+        }
+    }
+    pub(crate) fn normal(&self, face: u32) -> DVec3 {
+        self.normals[face as usize]
+    }
+    // A rounded normal cannot prove coplanarity on a nearly degenerate face.
+    pub(crate) fn uncertain_plane(&self, face: u32) -> bool {
+        let [a, b, c] = self.points(face).map(V::xyz);
+        if a.y == b.y && a.y == c.y {
+            return false;
+        }
+        let longest = [b - a, c - a, c - b]
+            .map(|d| d.dot(d))
+            .into_iter()
+            .fold(0., f64::max);
+        self.triangle_areas[face as usize] <= longest * (8. * f64::EPSILON)
     }
     /// Specify the producer's content epoch before mounting.
     pub fn with_epoch(mut self, epoch: TileEpoch) -> Self {
@@ -252,7 +410,7 @@ impl<V: SurfacePoint> NavTile<V> {
     pub fn cooked_costs(&self) -> &[f64; AREA_COUNT] {
         &self.costs
     }
-    /// Connected components numbered from zero by first face.
+    /// Source sheets, defaulting to components numbered by first face.
     pub fn sheets(&self) -> &[SurfaceSheetId] {
         &self.sheets
     }
@@ -278,7 +436,7 @@ impl<V: SurfacePoint> NavTile<V> {
             incarnation: IslandIncarnation(0),
             tile,
             sheet: self.sheets[face as usize],
-            face: LogicalFaceId(face.into()),
+            face: self.faces[face as usize],
         }
     }
     /// Interpolate elevation on the plane of a valid face.
@@ -291,15 +449,7 @@ impl<V: SurfacePoint> NavTile<V> {
         if !p.is_finite() {
             return None;
         }
-        let [u, v, w] = [a, b, c].map(V::plane);
-        let h = a.xyz().y;
-        let y = if h == b.xyz().y && h == c.xyz().y {
-            h
-        } else {
-            let area = orient(u, v, w);
-            h + (b.xyz().y - h) * (orient(u, p, w) / area)
-                + (c.xyz().y - h) * (orient(u, v, p) / area)
-        };
+        let y = elevation([a, b, c].map(V::xyz), p);
         y.is_finite().then_some(y)
     }
 }

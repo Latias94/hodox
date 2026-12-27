@@ -21,6 +21,31 @@ impl BigRational {
         })
     }
 
+    /// Exact rational value of a finite binary64 input, including subnormals.
+    pub fn from_f64(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        if value == 0. {
+            return Some(0.into());
+        }
+        let bits = value.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        let significand = (bits & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
+        let mut numerator = BigInt::from(i128::from(significand) * if value < 0. { -1 } else { 1 });
+        let mut denominator = BigInt::from(1);
+        let power = exponent.max(1) - 1075;
+        let scale = if power < 0 {
+            &mut denominator
+        } else {
+            &mut numerator
+        };
+        for _ in 0..power.unsigned_abs() {
+            *scale = &*scale + &*scale;
+        }
+        Self::new(numerator, denominator)
+    }
+
     /// Signed numerator in lowest terms.
     pub fn numerator(&self) -> &BigInt {
         &self.numerator

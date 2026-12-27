@@ -28,6 +28,7 @@ pub(super) struct Anchor<V> {
     pub point: V,
     pub distance_squared: f64,
     pub slot: u32,
+    pub face: u32,
     area: NavAreaId,
     cost: f64,
 }
@@ -48,15 +49,17 @@ fn contains(lo: DVec3, hi: DVec3, p: DVec3) -> bool {
 
 // Clip only when the perpendicular foot misses. Each clipping plane adds at
 // most one vertex to the convex polygon, so six planes need at most nine.
-pub(super) fn closest(p: DVec3, tri: [DVec3; 3], lo: DVec3, hi: DVec3) -> Option<DVec3> {
+pub(super) fn closest(p: DVec3, tri: [DVec3; 3], n: DVec3, lo: DVec3, hi: DVec3) -> Option<DVec3> {
     let [a, b, c] = tri;
     if a.y == b.y && b.y == c.y && inside(p, tri) {
         return Some(DVec3::new(p.x, a.y, p.z));
     }
-    let n = (b - a).cross(c - a);
-    let foot = p - n * ((p - a).dot(n) / n.dot(n));
-    if contains(lo, hi, foot) && inside(foot, tri) {
-        return Some(foot);
+    let mut foot = p - n * ((p - a).dot(n) / n.dot(n));
+    if foot.is_finite() && inside(foot, tri) {
+        foot.y = elevation(tri, horizontal(foot));
+        if contains(lo, hi, foot) {
+            return Some(foot);
+        }
     }
     let mut poly = [DVec3::ZERO; 9];
     poly[..3].copy_from_slice(&tri);
@@ -146,7 +149,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     tile.height_at(face, p.x, p.z)
                         .map(|y| DVec3::new(p.x, y, p.z))
                 } else {
-                    closest(p, tri, lo, hi)
+                    closest(p, tri, tile.normal(face), lo, hi)
                 };
                 let Some(q) = candidate.filter(|&q| contains(lo, hi, q)) else {
                     return;
@@ -166,6 +169,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                         point: V::from_xyz(q),
                         distance_squared: d,
                         slot: slot as u32,
+                        face,
                         area,
                         cost,
                     });
@@ -189,7 +193,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             .nearest(point, extents, Some(filter.borrow()), false)?;
         Some(SurfaceProjection {
             key: hit.key,
-            poly: self.0.bind(hit.slot, hit.key.face.0 as u32),
+            poly: self.0.bind(hit.slot, hit.face),
             point: hit.point,
             distance_squared: hit.distance_squared,
             area: hit.area,
