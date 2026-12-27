@@ -55,6 +55,52 @@ pub struct NavWorldLogicalState<V> {
     /// Optional validated successor pending a host decision.
     pub provisional: Option<Box<Self>>,
 }
+impl<V: SurfacePoint> NavWorldLogicalState<V> {
+    fn valid_successor(&self, after: &Self) -> bool {
+        if after.topology < self.topology
+            || after.pose < self.pose
+            || after.admission < self.admission
+        {
+            return false;
+        }
+        // Mount and retirement change topology. Motion concerns only an
+        // occupant that survives on both sides of the provisional gate.
+        let mut structural = self.islands.len() != after.islands.len();
+        for (id, prior) in &self.islands {
+            match after.islands.get(id) {
+                Some(next) if prior.incarnation == next.incarnation => {
+                    if prior != next && after.pose == self.pose {
+                        return false;
+                    }
+                }
+                _ => structural = true,
+            }
+        }
+        for id in self.links.keys().chain(after.links.keys()) {
+            let a = self.links.get(id);
+            let b = after.links.get(id);
+            let policy =
+                |l: Option<&LogicalLink<V>>| l.map_or(OffMeshLinkPolicy::Closed, |l| l.policy);
+            if policy(a) != policy(b) && after.admission == self.admission {
+                return false;
+            }
+            // A pose change alone can re-snap or suspend an existing link.
+            let authored = |l: &LogicalLink<V>| l.binding.map(|b| (b.desc, b.anchors));
+            structural |= a.map(authored) != b.map(authored);
+        }
+        after.topology > self.topology
+            || (!structural
+                && self.retired_islands == after.retired_islands
+                && self.connectivity_complete == after.connectivity_complete
+                && self.tiles == after.tiles
+                && self.seams == after.seams
+                && self.face_masks == after.face_masks
+                && self.seam_masks == after.seam_masks
+                && self.dirty_queue == after.dirty_queue
+                && self.next_group == after.next_group)
+    }
+}
+
 fn export<K: Ord + Copy, T: Clone>(map: &PagedCowMap<K, T>) -> BTreeMap<K, T> {
     map.iter().map(|(&k, v)| (k, v.clone())).collect()
 }
@@ -131,7 +177,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             let mut faces = BTreeSet::new();
             let mut sheets = BTreeSet::new();
             for &o in &p.footprints {
-                if !o.active || !o.valid() {
+                if !o.active || !self.valid_bounds(o) {
                     return Err(InvalidLogicalState);
                 }
                 rebuild::overlaps(base, o, |i| {
@@ -158,7 +204,9 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 waiting.insert(p.group);
             }
         }
-        if self.dirty.values().any(|p| !waiting.contains(&p.group)) {
+        if self.dirty.values().any(|p| !waiting.contains(&p.group))
+            || !self.split_groups().is_empty()
+        {
             return Err(InvalidLogicalState);
         }
         for (&key, tile) in self.tiles.iter().filter(|(k, _)| k.0 == IslandId(0)) {
@@ -186,7 +234,10 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 .islands
                 .values()
                 .any(|i| IslandPose::new(i.pose.translation, i.pose.yaw_rad) != Some(i.pose))
-            || state.obstacles.values().any(|o| !o.valid())
+            || state
+                .provisional
+                .as_deref()
+                .is_some_and(|after| !state.valid_successor(after))
         {
             return Err(InvalidLogicalState);
         }
@@ -215,11 +266,16 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 return Err(InvalidLogicalState);
             }
         }
+        if root.obstacles.values().any(|&o| !root.valid_bounds(o)) {
+            return Err(InvalidLogicalState);
+        }
         // Cross-tile checks below may resolve any participant's selection.
         for (&key, m) in root.mounted.iter() {
             let mut product = m.product();
             if m.overlay.is_some() {
                 if key.0 != IslandId(0)
+                    || (!root.dirty.contains_key(&key) && !root.active_on(key))
+                    || !crate::carve::contained(m.selected(), &product)
                     || (product.triangles().is_empty()
                         != matches!(m.overlay, Some(TileReplacement::FullyBlocked)))
                     || product.profile() != m.selected().profile()
@@ -232,7 +288,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                         .map_err(TransactionError::Surface)?;
                 }
                 let prior = product.clone();
-                validation::check_clearance(m.selected(), &mut product)?;
+                validation::check_clearance(m.selected(), &mut product, &root.seam_edges(key))?;
                 if product != prior {
                     return Err(InvalidLogicalState);
                 }

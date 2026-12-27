@@ -14,6 +14,7 @@ use core::borrow::Borrow;
 use verim::DVec3;
 
 mod anchors;
+mod dependencies;
 mod digest;
 mod funnel;
 mod hierarchy;
@@ -473,7 +474,7 @@ dimension!(
     NavView2d,
     NavQuery2d,
     verim::DVec2,
-    "hodox.world.2d.v4"
+    "hodox.world.2d.v1"
 );
 #[cfg(feature = "3d")]
 dimension!(
@@ -481,5 +482,5 @@ dimension!(
     NavView3d,
     NavQuery3d,
     verim::DVec3,
-    "hodox.world.3d.v4"
+    "hodox.world.3d.v1"
 );

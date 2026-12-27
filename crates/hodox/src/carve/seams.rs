@@ -174,9 +174,6 @@ pub(super) fn plan<V: SurfacePoint>(
         blocked(scene, base, own.0, &source, &mut spans, limit)?;
         blocked(scene, peer, other.0, &source, &mut spans, limit)?;
         let whole = spans.as_slice() == [full];
-        if !whole && !scene.active_on(peer) {
-            spans.clear();
-        }
         if spans.len() > max_runs {
             return Err(CarveError::BudgetExceeded);
         }

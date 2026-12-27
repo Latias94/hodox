@@ -45,6 +45,16 @@ fn parameter([a, b]: [DVec2; 2], p: DVec2) -> Option<f64> {
 pub(super) fn check_clearance<V: SurfacePoint>(
     base: &NavTile<V>,
     tile: &mut Arc<NavTile<V>>,
+    seams: &BTreeSet<Edge>,
+) -> Result<(), TransactionError> {
+    classify_clearance(base, tile, seams, true)
+}
+
+fn classify_clearance<V: SurfacePoint>(
+    base: &NavTile<V>,
+    tile: &mut Arc<NavTile<V>>,
+    seams: &BTreeSet<Edge>,
+    validate_overrides: bool,
 ) -> Result<(), TransactionError> {
     for face in 0..tile.triangles().len() as u32 {
         let sheet = tile.sheets()[face as usize];
@@ -58,7 +68,8 @@ pub(super) fn check_clearance<V: SurfacePoint>(
                 V::from_xyz(pair[0].xyz().max(pair[1].xyz())),
                 |i| {
                     for j in 0..3 {
-                        if let Ok(parent) = endpoints(base, (i, j), sheet)
+                        if !seams.contains(&(i, j))
+                            && let Ok(parent) = endpoints(base, (i, j), sheet)
                             && pair
                                 .iter()
                                 .all(|p| parameter(parent.map(V::plane), p.plane()).is_some())
@@ -69,7 +80,7 @@ pub(super) fn check_clearance<V: SurfacePoint>(
                 },
             );
             if tile.edge_clearance(face, side) != expected {
-                if tile.overrides().contains_key(&(face, side)) {
+                if validate_overrides && tile.overrides().contains_key(&(face, side)) {
                     return Err(TransactionError::InvalidOverlay);
                 }
                 Arc::make_mut(tile).set_clearance((face, side), expected);
@@ -253,31 +264,56 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
         Ok(refs)
     }
-    // A changed source binding revokes any explicit staged references to
-    // its old endpoints. Leave independent groups and their ages intact.
-    pub(super) fn revoke_stale_fragments(&mut self, old: &Self) {
-        for (&id, b) in old.seams.iter() {
-            if self.seams.get(&id) == Some(b) {
-                continue;
-            }
-            for key in [(id.0, b.tile_a), (id.0, b.tile_b)] {
-                if let Some(TileReplacement::Surface { seams, .. }) =
-                    self.dirty.get(&key).and_then(|p| p.staged.as_ref())
-                    && seams.iter().any(|s| s.border == id.1)
-                {
-                    self.dirty.get_mut(&key).unwrap().staged = None;
-                }
-                if self
-                    .seams
-                    .get(&id)
-                    .is_none_or(|next| next.tile_a != key.1 && next.tile_b != key.1)
-                    && let Some(m) = self.mounted.get_mut(&key)
-                    && let Some(TileReplacement::Surface { seams, .. }) = &mut m.overlay
-                {
-                    seams.retain(|s| s.border != id.1);
-                }
+    // A source edit can turn a split-only product back into a physical wall,
+    // or add a dependency on an obstacle already published by its peer.
+    pub(super) fn refresh_seam_products(
+        &mut self,
+        old: &Self,
+        products: &mut BTreeSet<TileKey>,
+    ) -> Result<(), TransactionError> {
+        let mut touched = BTreeSet::new();
+        for (id, b) in old.seams.iter().chain(self.seams.iter()) {
+            if id.0 == IslandId(0) && self.seams.get(id) != old.seams.get(id) {
+                touched.extend([static_key(b.tile_a), static_key(b.tile_b)]);
             }
         }
+        for key in touched {
+            let Some(mounted) = self.mounted.get(&key) else {
+                continue;
+            };
+            if mounted.overlay.is_none() && !self.dirty.contains_key(&key) {
+                continue;
+            }
+            // Reproject retained masks and revoke staged results through the
+            // same path used for a changed immutable selection.
+            products.insert(key);
+            if mounted.overlay.is_none() {
+                continue;
+            }
+            let base = mounted.selected().clone();
+            let active = self.active_on(key);
+            let edges = self.seam_edges(key);
+            let m = self.mounted.get_mut(&key).unwrap();
+            if !active {
+                m.overlay = None;
+            } else {
+                if let Some(TileReplacement::Surface { seams, .. }) = &mut m.overlay {
+                    seams.retain(|s| {
+                        self.seams
+                            .get(&(key.0, s.border))
+                            .is_some_and(|b| b.tile_a == key.1 || b.tile_b == key.1)
+                    });
+                }
+                if let Some(
+                    TileReplacement::Surface { tile, .. } | TileReplacement::Inherited(tile),
+                ) = &mut m.overlay
+                {
+                    classify_clearance(&base, tile, &edges, false)?;
+                }
+            }
+            self.tiles.insert(key, m.product());
+        }
+        Ok(())
     }
     pub(super) fn validate_borders(
         &mut self,
@@ -368,7 +404,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
         for (&id, b) in self.seams.iter() {
             let mut values = spans.remove(&id).unwrap_or_default();
-            values.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            values.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
             if self.openings.get(&id).map(Arc::as_ref) != Some(values.as_slice()) {
                 self.openings.insert(id, values.into());
                 changed.extend([(id.0, b.tile_a), (id.0, b.tile_b)]);

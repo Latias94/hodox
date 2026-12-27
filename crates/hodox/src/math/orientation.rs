@@ -1,6 +1,6 @@
 //! Filtered orientation for finite binary64 coordinates. The sign determines
 //! incidence. The magnitude supplies the interpolation weight.
-use verim::DVec2;
+use verim::{DVec2, DVec3};
 
 pub(crate) fn orient(a: DVec2, b: DVec2, c: DVec2) -> f64 {
     let u = b - a;
@@ -16,7 +16,14 @@ pub(crate) fn orient(a: DVec2, b: DVec2, c: DVec2) -> f64 {
     if a == c || b == c || a == b {
         return 0.;
     }
-    exact(a, b, c, 0)
+    let (leading, exponent) = exact([a, b, c]);
+    if leading == 0. {
+        return 0.;
+    }
+    // Preserve incidence even below the smallest binary64 magnitude.
+    scaled(leading.abs(), exponent)
+        .max(f64::from_bits(1))
+        .copysign(leading)
 }
 
 // Every finite coordinate is a signed integer times 2^(shift - 1074).
@@ -30,7 +37,7 @@ fn parts(v: f64) -> (u128, usize) {
 // Six 106-bit products span at most 4199 bits including carries. Signed
 // accumulators let us align the terms first and propagate carries once.
 #[cold]
-fn exact(a: DVec2, b: DVec2, c: DVec2, shift: i32) -> f64 {
+fn exact([a, b, c]: [DVec2; 3]) -> (f64, i32) {
     let mut words = [0i128; 66];
     for (x, y) in [
         (a.x, b.y),
@@ -77,39 +84,67 @@ fn exact(a: DVec2, b: DVec2, c: DVec2, shift: i32) -> f64 {
         }
     }
     let Some(i) = words.iter().rposition(|&w| w != 0) else {
-        return 0.;
+        return (0., 0);
     };
-    // Scale in two steps to keep the power of two representable. Preserve
-    // the exact sign even if the nonzero determinant underflows binary64.
     let leading = words[i] as f64
         + if i > 0 {
             words[i - 1] as f64 / 18446744073709551616.
         } else {
             0.
         };
-    let exp = 64 * i as i32 - 2148 + shift;
-    let scale = |e: i32| f64::from_bits(((e + 1023) as u64) << 52);
-    let magnitude = if exp > 1023 {
+    (
+        if negative { -leading } else { leading },
+        64 * i as i32 - 2148,
+    )
+}
+
+fn power(e: i32) -> f64 {
+    f64::from_bits(((e + 1023) as u64) << 52)
+}
+
+fn scaled(value: f64, exp: i32) -> f64 {
+    if exp > 1023 {
         f64::INFINITY
     } else if exp < -1152 {
         0.
     } else {
-        leading * scale(exp / 2) * scale(exp - exp / 2)
-    };
-    let value = magnitude.max(f64::from_bits(1));
-    if negative { -value } else { value }
+        value * power(exp / 2) * power(exp - exp / 2)
+    }
 }
 
-// A common power of two applied to both edges contributes twice its exponent
-// to every minor. Apply it to the exact integer determinant before conversion:
-// even huge offsets and subnormal edge differences retain their low bits.
-pub(crate) fn normal_minor([a, b, c]: [DVec2; 3], edge_scale: f64) -> f64 {
-    let exponent = ((edge_scale.to_bits() >> 52) as i32).max(1) - 1023;
-    if (-450..=450).contains(&exponent) {
-        orient(a, b, c)
-    } else {
-        exact(a, b, c, -2 * exponent)
+// Apply the same power of two to both differences, scaling before
+// subtraction so that orient can still recover low bits at large offsets.
+pub(crate) fn normal_cofactors(points: [DVec3; 3]) -> DVec3 {
+    let [a, b, c] = points;
+    let d = (b - a).abs().max((c - a).abs());
+    let span = d.x.max(d.y).max(d.z);
+    let exponent = ((span.to_bits() >> 52) as i32 - 1023).clamp(-1023, 1022);
+    let factor = power(-exponent);
+    let normalized = points.map(|p| p * factor);
+    let minors = |p: [DVec3; 3]| {
+        [(1, 2), (2, 0), (0, 1)]
+            .map(|(i, j)| p.map(|v| DVec2::new(v.to_array()[i], v.to_array()[j])))
+    };
+    if normalized
+        .iter()
+        .zip(points)
+        .all(|(p, q)| p.is_finite() && *p / factor == q)
+    {
+        let n = minors(normalized).map(|[a, b, c]| orient(a, b, c));
+        if n.iter().all(|v| *v == 0. || v.is_normal()) {
+            return DVec3::from_array(n);
+        }
     }
+    // Mixed exponents or cancellation can still leave subnormal minors.
+    // Align their exact leading words before rounding any component.
+    let terms = minors(points).map(exact);
+    let base = terms
+        .iter()
+        .filter(|t| t.0 != 0.)
+        .map(|t| t.1)
+        .max()
+        .unwrap_or(0);
+    DVec3::from_array(terms.map(|(v, e)| if v == 0. { 0. } else { scaled(v, e - base) }))
 }
 
 // Add x*y*z to a signed fixed-point accumulator with unit 2^-3222.

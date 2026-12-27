@@ -2,9 +2,11 @@ use super::*;
 use hodox_avoid as avoid;
 use verim::Vec2;
 
+// The binary64 radius 0.1 expands 0.5 past both nearest decimal endpoints.
+const SPANS: [[f64; 2]; 2] = [[0., 0.4f64.next_down()], [0.6f64.next_up(), 1.]];
 fn split(key: TileCoord) -> TileReplacement<P> {
     let x = f64::from(key.0);
-    let spans = [[0., 0.4], [0.6, 1.]];
+    let spans = SPANS;
     let vertices = spans
         .into_iter()
         .flat_map(|[a, b]| {
@@ -85,7 +87,7 @@ fn two_openings_publish_together_with_exact_reciprocal_edges() {
     assert_eq!(delta.1.len(), 4);
     let rebuilt = restore_logical(&w);
     let v = rebuilt.view();
-    assert_eq!(v.seam_intervals(7).unwrap(), [[0., 0.4], [0.6, 1.]]);
+    assert_eq!(v.seam_intervals(7).unwrap(), SPANS);
     for y in [0.2, 0.8] {
         for (x, z) in [(0.25, 1.75), (1.75, 0.25)] {
             let (a, b) = (P::new(x, y), P::new(z, y));

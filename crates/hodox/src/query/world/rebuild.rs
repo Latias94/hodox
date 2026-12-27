@@ -33,6 +33,12 @@ pub(super) fn intrudes<V: SurfacePoint>(tile: &NavTile<V>, o: DynamicObstacle<V>
 }
 
 impl<V: SurfacePoint> NavTile<V> {
+    pub(crate) fn contacts_bounds(&self, lo: DVec3, hi: DVec3) -> bool {
+        let mut hit = false;
+        self.visit_candidates(V::from_xyz(lo), V::from_xyz(hi), |_| hit = true);
+        hit
+    }
+
     pub(crate) fn overlaps_carve_obstacle(&self, obstacle: DynamicObstacle<V>) -> bool {
         overlaps(self, obstacle, |_| {})
     }
@@ -44,8 +50,9 @@ impl<V: SurfacePoint> NavTile<V> {
     pub(crate) fn validate_carve_clearance(
         &self,
         tile: &mut Arc<Self>,
+        seams: &BTreeSet<(u32, u8)>,
     ) -> Result<(), TransactionError> {
-        validation::check_clearance(self, tile)
+        validation::check_clearance(self, tile, seams)
     }
 }
 
@@ -131,6 +138,15 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         if edits.is_empty() && products.is_empty() {
             return Ok(());
         }
+        if edits.values().flatten().any(|&o| !self.valid_bounds(o))
+            || (!products.is_empty()
+                && self
+                    .obstacles
+                    .iter()
+                    .any(|(id, &o)| !edits.contains_key(id) && !self.valid_bounds(o)))
+        {
+            return Err(TransactionError::InvalidObstacle);
+        }
         // Never reinterpret a mask's physical face indices on a new product.
         // A retired participant can leave an otherwise fully staged group.
         let mut retired_groups = BTreeSet::new();
@@ -165,8 +181,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             for (&id, &o) in self.obstacles.iter() {
                 if o.active
                     && products.iter().any(|c| {
-                        c.0 == IslandId(0)
-                            && self.tiles.get(c).is_some_and(|t| overlaps(t, o, |_| {}))
+                        c.0 == IslandId(0) && self.mounted.contains_key(c) && self.affected(*c, o)
                     })
                 {
                     inputs.entry(id).or_insert(Some(o));
@@ -175,9 +190,6 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
         let tiles = self.tiles.clone();
         for (id, edit) in inputs {
-            if edit.is_some_and(|o| !o.valid()) {
-                return Err(TransactionError::InvalidObstacle);
-            }
             let prior = match edit {
                 Some(o) if self.obstacles.get(&id) == Some(&o) => None,
                 Some(o) => self.obstacles.insert(id, o),
@@ -187,7 +199,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             let mut coverage = Vec::new();
             for o in [prior, edit].into_iter().flatten().filter(|o| o.active) {
                 for &c in tiles.keys().filter(|k| k.0 == IslandId(0)) {
-                    if self.cover(c, o) {
+                    if self.cover(c, o) || self.peer_contact(c, o) {
                         coords.insert(c);
                         coverage.push((c, o));
                     }
@@ -220,7 +232,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 p.sheets.dedup();
             }
         }
-        Ok(())
+        self.merge_dependencies()
     }
 
     pub(super) fn check_overlay(
@@ -229,10 +241,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         replacement: &mut TileReplacement<V>,
     ) -> Result<bool, TransactionError> {
         let base = self.mounted[&coord].selected();
-        let active = self
-            .obstacles
-            .values()
-            .any(|&o| o.active && overlaps(base, o, |_| {}));
+        let active = self.active_on(coord);
         let tile = match replacement {
             TileReplacement::FullyBlocked => {
                 return active
@@ -240,7 +249,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     .ok_or(TransactionError::InvalidOverlay);
             }
             TileReplacement::Surface { tile, seams } => {
-                seams.sort_by(|a, b| {
+                seams.sort_unstable_by(|a, b| {
                     a.border
                         .cmp(&b.border)
                         .then_with(|| a.interval[0].total_cmp(&b.interval[0]))
@@ -254,6 +263,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         if tile.triangles().is_empty()
             || tile.profile() != base.profile()
             || tile.wall_convention() != base.wall_convention()
+            || !crate::carve::contained(base, tile)
             || self
                 .obstacles
                 .values()
@@ -262,7 +272,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             return Err(TransactionError::InvalidOverlay);
         }
         if active {
-            validation::check_clearance(base, tile)?;
+            validation::check_clearance(base, tile, &self.seam_edges(coord))?;
         }
         Ok(active)
     }
@@ -347,6 +357,25 @@ impl<V: SurfacePoint> NavWorld<V> {
             return Err(TransactionError::ProvisionalConflict);
         }
         let mut tile = tile.into();
+        // A custom builder using NavTile::new gets local component zero.
+        // Resolve it to the sole source sheet before validating or persisting
+        // the result. Never infer a sheet on a multi-sheet selection.
+        let base = self.root.mounted[&key].selected();
+        if let TileReplacement::Surface { tile: product, .. } | TileReplacement::Inherited(product) =
+            &mut tile
+            && let Some(&sheet) = base.sheets().first()
+            && sheet != SurfaceSheetId(0)
+            && base.sheets().iter().all(|&s| s == sheet)
+            && product.sheets().iter().all(|&s| s == SurfaceSheetId(0))
+        {
+            let sheets = alloc::vec![sheet; product.triangles().len()];
+            *product = Arc::new(
+                (**product)
+                    .clone()
+                    .with_surface_ids(Some(sheets), None)
+                    .map_err(|_| TransactionError::InvalidOverlay)?,
+            );
+        }
         self.root.check_overlay(key, &mut tile)?;
         if self
             .root
@@ -393,16 +422,15 @@ impl<V: SurfacePoint> NavWorld<V> {
         )
     }
 
-    /// Service Tier 1 work at an explicit host tick. An unsafe or over-budget
-    /// carve defers its group without preventing independent groups from publishing.
+    /// Attempt at most `max_tiles` rebuilds at an explicit host tick. A failed
+    /// attempt defers its group and consumes one unit of the step budget.
     pub fn step_tier1_carving_at(
         &mut self,
         tick: u64,
         max_tiles: usize,
         carve_budget: CarveBudget,
     ) -> Result<StepCarveReport, TransactionError> {
-        let mut failures = BTreeSet::new();
-        let mut report = self.step_queue(tick, max_tiles, true, |root, input| {
+        self.step_queue(tick, max_tiles, true, |root, input| {
             let (island, coord) = input.key;
             let seams = root.seams.iter().filter_map(|(&(owner, _), binding)| {
                 if owner != island {
@@ -420,19 +448,11 @@ impl<V: SurfacePoint> NavWorld<V> {
                     root.mounted.get(&(island, peer))?.selected().as_ref(),
                 ))
             });
-            let group = input.group;
             match carve_dirty_tile(input, seams, carve_budget) {
                 Ok(replacement) => BuildStepResult::Ready(replacement),
-                Err(_) => {
-                    failures.insert(group);
-                    BuildStepResult::Deferred
-                }
+                Err(_) => BuildStepResult::Deferred,
             }
-        })?;
-        report.deferred.extend(failures);
-        report.deferred.sort_unstable();
-        report.deferred.dedup();
-        Ok(report)
+        })
     }
 
     fn step_queue(
@@ -456,6 +476,10 @@ impl<V: SurfacePoint> NavWorld<V> {
                 break;
             };
             let (group, coord) = (input.group, input.key.1);
+            // Tier 1 charges attempts. Custom builders retain completion-based budgets.
+            if defer_invalid_geometry {
+                remaining -= 1;
+            }
             let tile = match build(&batch.root, input) {
                 BuildStepResult::Ready(t) => t,
                 BuildStepResult::Deferred => {
@@ -467,7 +491,9 @@ impl<V: SurfacePoint> NavWorld<V> {
             match batch.stage_tile_replacement(&batch.issue_publication_token(), group, coord, tile)
             {
                 Ok(publication) => {
-                    remaining -= 1;
+                    if !defer_invalid_geometry {
+                        remaining -= 1;
+                    }
                     if let Some((changes, delta)) = publication {
                         published.push(DirtyPublication {
                             tick,

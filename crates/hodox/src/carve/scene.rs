@@ -3,7 +3,7 @@ use super::{
     planar::{self, Line, Point},
     rational::ExactRat,
 };
-use crate::{DynamicObstacle, NavTile, SurfacePoint, identity::AgentProfile};
+use crate::{DynamicObstacle, NavTile, SurfacePoint};
 use alloc::vec::Vec;
 use verim::{DVec2, DVec3};
 
@@ -107,7 +107,6 @@ impl<V> BoxBounds<V> {
                     exact(self.hi.y)?.sub(constant, limit)?
                 ]),
             ],
-            horizontal: 4,
         })
     }
 }
@@ -115,7 +114,6 @@ impl<V> BoxBounds<V> {
 #[derive(Clone)]
 pub(super) struct Blocker {
     pub lines: Vec<Line>,
-    horizontal: usize,
 }
 
 impl Blocker {
@@ -126,13 +124,13 @@ impl Blocker {
         output: &mut Vec<&'a Line>,
     ) -> CarveResult<()> {
         let before = output.len();
-        for (index, line) in self.lines.iter().enumerate() {
+        for line in &self.lines {
             match line.at(point, limit)?.sign() {
                 -1 => {
                     output.truncate(before);
                     break;
                 }
-                0 if index < self.horizontal => output.push(line),
+                0 => output.push(line),
                 _ => {}
             }
         }
@@ -153,7 +151,8 @@ pub(super) struct Scene<'a, V> {
 
 impl<'a, V: SurfacePoint> Scene<'a, V> {
     pub(super) fn new(
-        profile: AgentProfile,
+        base: &NavTile<V>,
+        sources: Option<super::seams::Sources<'_, V>>,
         obstacles: impl IntoIterator<Item = DynamicObstacle<V>>,
         polygons: &'a [CarvePolygon2d],
         limit: usize,
@@ -163,7 +162,14 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
             if !obstacle.valid() {
                 return Err(CarveError::InvalidObstacle);
             }
-            let (lo, hi) = obstacle.bounds(profile);
+            let (lo, hi) = obstacle.bounds(base.profile());
+            if !base.contacts_bounds(lo, hi)
+                && !sources.is_some_and(|(_, peers)| {
+                    peers.iter().any(|(_, peer)| peer.contacts_bounds(lo, hi))
+                })
+            {
+                continue;
+            }
             if !lo.is_finite() || !hi.is_finite() {
                 return Err(CarveError::PrecisionLoss);
             }
@@ -184,10 +190,7 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
             footprints.push(Footprint {
                 bounds: planar::bounds(vertices),
                 polygon,
-                blocker: Blocker {
-                    horizontal: lines.len(),
-                    lines,
-                },
+                blocker: Blocker { lines },
             });
         }
         Ok(Self { boxes, footprints })
