@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hodox",
+    "crates/hodox-avoid",
+    "crates/hodox-cook",
+    "crates/hodox-bake",
+    "crates/hodox-oracle",
+]
+exclude = ["bench", "shootout", "fuzz", "sandbox"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+authors = ["Latias94"]
+repository = "https://github.com/Latias94/hodox"
+
+[workspace.dependencies]
+hodox = { version = "0.1.0", path = "crates/hodox", default-features = false }
+hodox-avoid = { version = "0.1.0", path = "crates/hodox-avoid", default-features = false }
+hodox-cook = { version = "0.1.0", path = "crates/hodox-cook", default-features = false }
+hodox-bake = { version = "0.1.0", path = "crates/hodox-bake", default-features = false }
+verim = { version = "0.4", default-features = false }
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+rerecast = { version = "=1.0.0", default-features = false }
+spade = { version = "2.15", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+std_instead_of_core = "warn"
+alloc_instead_of_core = "warn"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+panic = "abort"
+
+[profile.wasm-release.package.verim]
+opt-level = 3
+
+[profile.wasm-release.package.hodox]
+opt-level = 3
+
+[profile.wasm-release.package.hodox-avoid]
+opt-level = 3

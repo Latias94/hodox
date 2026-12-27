@@ -1,0 +1,22 @@
+[package]
+name = "hodox"
+description = "Deterministic navigation on 2D and 3D walkable surfaces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+2d = []
+3d = []
+std = ["verim/std"]
+
+[dependencies]
+verim.workspace = true
+blake3.workspace = true

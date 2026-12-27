@@ -1,0 +1,5 @@
+disallowed-methods = [
+    "f32::sqrt", "f32::recip", "f32::mul_add",
+    "f64::sqrt", "f64::recip", "f64::mul_add",
+]
+disallowed-types = ["std::collections::HashMap", "std::collections::HashSet"]
