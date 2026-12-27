@@ -6,7 +6,7 @@ Its contract is bit-exact results across instruction sets for identical inputs a
 The name comes from Ancient Greek *hodós*, meaning “path” or “way”.
 hodox belongs to the Latias94 simulation family alongside `verim`, `baryx`, `krisix`, `prepose`, `afterpose`, `reelback` and `nara`.
 
-**Status · M0** — The five-crate workspace includes boundary checks, exact geometry regression tests, view and transaction contracts, rollback digests, HODX framing and a zero-allocation velocity feasibility pass. Full pathfinding, baking and ORCA optimization are planned for later milestones.
+**Status · M0 / M1 / M5 Complete** — The five-crate workspace implements deterministic 2D and 3D walkable surfaces, single-owner seams, Tile-Portal hierarchical search, budgeted A\*, linear double-deque funneling, surface raycasting, wall extraction, stateless ORCA velocity avoidance (`hodox-avoid`), boundary checks, and exact-arithmetic/Dijkstra oracle qualification. Dynamic carving (M4), moving islands (M3), and full HODX cooking/baking (M6) follow next.
 
 ## Accepted design for v0.1.0
 

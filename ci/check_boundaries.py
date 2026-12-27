@@ -121,6 +121,8 @@ def check_hygiene():
             yield f'{Path(parent).relative_to(ROOT)}: keep target directories outside the repository'
             dirs.remove('target')
         for filename in files:
+            if filename == '.git':
+                continue
             path = Path(parent) / filename
             if path.is_symlink() or not path.is_file():
                 continue
