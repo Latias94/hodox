@@ -326,7 +326,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 }
             }
         }
-        root.graph = Arc::new(RegionalGraph::build(&root, true));
+        root.graph = Arc::new(RegionalGraph::build(&root));
         if let Some(after) = state.provisional {
             if after.provisional.is_some()
                 || after.next_link_id != root.next_link

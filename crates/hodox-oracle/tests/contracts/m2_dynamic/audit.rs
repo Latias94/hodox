@@ -325,6 +325,18 @@ fn restore_logical(w: &NavWorld2d) -> NavWorld2d {
     assert!(!restored.validate_publication_token(&w.issue_publication_token()));
     restored
 }
+fn anchored(island: IslandId) -> OffMeshLinkDesc<LinkAnchor2d> {
+    OffMeshLinkDesc {
+        start: LinkAnchor::World(START),
+        end: LinkAnchor::IslandLocal { island, point: END },
+        bidirectional: true,
+        cost_multiplier: 2.,
+        area: area(),
+        tag: 11,
+        traversal: NavTraversalKind::OffMesh(1),
+        max_snap_distance: 0.01,
+    }
+}
 #[test]
 fn logical_roundtrip_replays_staged_work_gate_and_dormant_links() {
     let mut w = pair();
@@ -334,23 +346,7 @@ fn logical_roundtrip_replays_staged_work_gate_and_dormant_links() {
     inactive.active = false;
     inactive.padding = 0.5;
     tx.upsert_obstacle(ObstacleId(42), inactive);
-    tx.upsert_anchored_link(
-        link,
-        OffMeshLinkDesc {
-            start: LinkAnchor::World(START),
-            end: LinkAnchor::IslandLocal {
-                island: IslandId(0),
-                point: END,
-            },
-            bidirectional: true,
-            cost_multiplier: 2.,
-            area: area(),
-            tag: 11,
-            traversal: NavTraversalKind::OffMesh(1),
-            max_snap_distance: 0.01,
-        },
-        OffMeshLinkPolicy::Open,
-    );
+    tx.upsert_anchored_link(link, anchored(IslandId(0)), OffMeshLinkPolicy::Open);
     w.commit(tx).unwrap();
     block(&mut w);
     w.step_dirty_queue(10, 1, strip).unwrap();
@@ -446,4 +442,108 @@ fn large_snapshot_update_has_a_bounded_byte_cost() {
     );
     assert_eq!(map.shared_leaf_count(&snapshot), snapshot.leaf_count() - 1);
     assert!(map.range(1023..1026).map(|(_, v)| *v).eq([1023, -1, 1025]));
+}
+
+#[test]
+fn incremental_hierarchy_matches_logical_rebuild() {
+    let mut w = pair();
+    let link = w.allocate_link_id().unwrap();
+    let ship = IslandId(3);
+    let mut tx = w.begin_transaction();
+    // Keep each transition below the bulk threshold, with several seam pages.
+    for x in 4..44 {
+        let c = TileCoord(x, 0);
+        tx.mount_tile(c, tile(c, 1., 0));
+        if x > 4 {
+            let mut b = seam();
+            b.tile_a = TileCoord(x - 1, 0);
+            b.tile_b = c;
+            b.seam.border = x as u64 + 10;
+            tx.register_seam(b);
+        }
+    }
+    w.commit(tx).unwrap();
+    let mut reference = restore_logical(&w);
+    for step in 0..12 {
+        let run = |w: &mut NavWorld2d| {
+            let mut tx = w.begin_transaction();
+            match step {
+                0 => {
+                    tx.mount_island(ship, IslandPose2d::new(-P::X * 2., 0.).unwrap());
+                    tx.mount_tile_on_island(ship, B, tile(B, 1., 0));
+                    tx.mount_tile(C, tile(C, 1., 0));
+                }
+                1 => {
+                    tx.set_tile_variant(A, TileVariantId(1));
+                    tx.register_seam(seam());
+                }
+                2 => tx.remove_seam(7),
+                3 => tx.register_seam(seam()),
+                4 => tx.upsert_obstacle(ID, obstacle(1.)),
+                5 | 9 => {
+                    let mut report = w
+                        .step_tier1_carving_at(10, 2, CarveBudget::default())
+                        .unwrap();
+                    let event = report.publications.pop().unwrap();
+                    return (event.changes, event.delta);
+                }
+                6 => tx.unmount_tile(TileCoord(20, 0)),
+                7 => tx.upsert_anchored_link(link, anchored(ship), OffMeshLinkPolicy::Open),
+                // Mask both triangles of a single sheet, then restore it with a new ID.
+                8 => tx.upsert_obstacle(ObstacleId(2), obstacle(2.5)),
+                10 => tx.set_link_policy(link, OffMeshLinkPolicy::Closed),
+                _ => tx.unmount_island(ship),
+            }
+            w.commit(tx).unwrap()
+        };
+        let prior = reference.view();
+        let (changes, delta) = run(&mut w);
+        let (replayed, portals) = run(&mut reference);
+        assert_eq!(changes, replayed);
+        assert_eq!(delta, portals);
+        reference = restore_logical(&reference);
+        assert_eq!(w.digest(), reference.digest());
+        assert_eq!(w.capture(), reference.capture());
+        let current = reference.view();
+        let a = prior.regional_graph().portals();
+        let b = current.regional_graph().portals();
+        let ids: std::collections::BTreeSet<_> = a.keys().chain(b.keys()).collect();
+        let expected = ids
+            .into_iter()
+            .filter_map(|id| match (a.get(id), b.get(id)) {
+                (Some(&x), Some(&y)) if x != y => Some(PortalChange::Updated(x, y)),
+                (Some(&x), None) => Some(PortalChange::Removed(x)),
+                (None, Some(&y)) => Some(PortalChange::Added(y)),
+                _ => None,
+            });
+        assert!(expected.eq(delta.1), "step {step}");
+    }
+}
+
+#[test]
+fn retained_variant_switch_detaches_bounded_storage() {
+    let mut w = pair();
+    let mut tx = w.begin_transaction();
+    tx.remove_seam(7);
+    for x in 2..2048 {
+        let c = TileCoord(x, 0);
+        tx.mount_tile(c, tile(c, 1., 0));
+    }
+    w.commit(tx).unwrap();
+    let (saved, digest) = w.capture_with_digest();
+    let cost = allocation_counter::measure(|| {
+        let mut tx = w.begin_transaction();
+        tx.set_tile_variant(A, TileVariantId(1));
+        let (changes, delta) = w.commit(tx).unwrap();
+        assert_eq!(changes.tiles, [A]);
+        assert!(delta.0.is_empty() && delta.1.is_empty());
+    });
+    assert!(
+        cost.count_total <= 48 && cost.bytes_total <= 12_288,
+        "{cost:?}"
+    );
+    assert_eq!(w.capture(), restore_logical(&w).capture());
+    assert_ne!(w.digest(), digest);
+    w.restore(&saved);
+    assert_eq!(w.digest(), digest);
 }

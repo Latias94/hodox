@@ -390,7 +390,7 @@ impl<V: SurfacePoint> NavWorld<V> {
             next.tiles.insert(coord, tile.clone());
             tiles.insert(coord);
         }
-        if !tiles.is_empty() {
+        if !tiles.is_empty() && !old.seams.is_empty() {
             for (&id, b) in old.seams.iter() {
                 if tiles.contains(&(id.0, b.tile_a)) || tiles.contains(&(id.0, b.tile_b)) {
                     next.seams.remove(&id);
@@ -418,7 +418,20 @@ impl<V: SurfacePoint> NavWorld<V> {
         if !completing {
             next.update_masks(tx.tick, tx.obstacles, &tiles, &mut masked)?;
         }
-        if !tiles.is_empty() || seams_changed {
+        if !tiles.is_empty() && old.seams.is_empty() && next.seams.is_empty() {
+            // With no borders to validate, only the slot limit and walk bound change.
+            if next.tiles.len() > u32::MAX as usize {
+                return Err(TransactionError::Surface(SurfaceError::InvalidCount));
+            }
+            let faces = |root: &NavSnapshot<V>| -> usize {
+                tiles
+                    .iter()
+                    .filter_map(|k| root.tiles.get(k))
+                    .map(|t| t.triangles().len())
+                    .sum()
+            };
+            next.face_count = old.face_count - faces(old) + faces(&next);
+        } else if !tiles.is_empty() || seams_changed {
             next.validate_borders(old, &tiles)
                 .map_err(TransactionError::Surface)?;
         }
@@ -435,7 +448,9 @@ impl<V: SurfacePoint> NavWorld<V> {
             policies: tx.policies,
             anchors: tx.anchors,
         };
-        let links = next.resolve_links(old, link_edits, structural, &mut tiles)?;
+        // Rebinding reports endpoints even when their surface products are unchanged.
+        let mut link_tiles = BTreeSet::new();
+        let links = next.resolve_links(old, link_edits, structural, &mut link_tiles)?;
         let topology = structural || links.topology || !masked.is_empty();
         let rebuild_surface = structural || !masked.is_empty();
         tiles.extend(masked);
@@ -448,11 +463,16 @@ impl<V: SurfacePoint> NavWorld<V> {
         }
         let mut portals = Vec::new();
         if topology || links.rebind || !delta.is_empty() {
-            next.graph = Arc::new(RegionalGraph::build(&next, rebuild_surface));
+            next.graph = Arc::new(RegionalGraph::update(
+                old,
+                &next,
+                rebuild_surface.then_some(&tiles),
+            ));
             portals = next.graph.diff(&old.graph);
         } else if !moved.is_empty() {
             portals = RegionalGraph::reprice(&mut next, &links.changed);
         }
+        tiles.extend(link_tiles);
         PortalDelta::include_endpoints(&portals, &mut tiles);
         if edited || topology || !moved.is_empty() || !delta.is_empty() {
             self.root = Arc::new(next);

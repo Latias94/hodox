@@ -1,6 +1,6 @@
 //! Exact search on the directed midpoint/anchor graph. Pulling changes geometry,
 //! while the published cost remains the settled discrete route cost.
-use super::scratch::{Arrival, Frontier, StateKey};
+use super::scratch::{Arrival, Frontier, Queue, StateKey};
 use super::*;
 use SearchOutcome::*;
 
@@ -369,10 +369,10 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         let Some(destination) = root.anchor(goal, f) else {
             return Unknown;
         };
-        // Constant-time after projection, even with a zero work allowance.
+        // Reject disconnected anchors before charging any search work.
         if !partial
-            && root.graph.label_at(origin.slot, origin.face)
-                != root.graph.label_at(destination.slot, destination.face)
+            && root.graph.component(region(origin.key))
+                != root.graph.component(region(destination.key))
         {
             return root.failure();
         }
@@ -401,5 +401,102 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             out.clear();
             e
         })
+    }
+}
+
+impl<V: SurfacePoint> NavSnapshot<V> {
+    pub(super) fn failure(&self) -> SearchOutcome {
+        if self.incomplete {
+            Unknown
+        } else {
+            Unreachable
+        }
+    }
+    pub(super) fn allowed(&self, key: SurfaceKey, f: &NavQueryFilter) -> bool {
+        let tile = &self.tiles[&key.tile_key()];
+        let face = tile.index(key);
+        !self.masked(key.tile_key(), face)
+            && tile.profile() == f.profile
+            && f.areas.contains(tile.areas()[face as usize])
+    }
+    pub(super) fn admits(&self, id: PortalId, f: &NavQueryFilter) -> bool {
+        let e = self.graph.portals()[&id];
+        self.allowed(e.from, f)
+            && self.allowed(e.to, f)
+            && match id {
+                PortalId::Seam(..) | PortalId::IslandSeam(..) | PortalId::Segment(..) => true,
+                PortalId::Link(link, _) => f.areas.contains(self.resolved[&link].desc.area),
+            }
+    }
+    // Reverse BFS. Exhausting this queue gives a conservative set of regions
+    // for exact refinement, including alternatives outside the shortest hop path.
+    pub(super) fn regions_to(
+        &self,
+        start: RegionKey,
+        goal: RegionKey,
+        f: &NavQueryFilter,
+        budget: &mut QueryBudget,
+        queue: &mut Queue<RegionKey>,
+        full: bool,
+    ) -> Result<usize, SearchOutcome> {
+        queue.clear();
+        for key in [start, goal] {
+            let areas = self.graph.areas(key).ok_or(Unknown)?;
+            if self.tiles[&(key.0, key.1)].profile() != f.profile || areas & f.areas.0 == 0 {
+                return Err(Unknown);
+            }
+        }
+        if self.graph.component(start) != self.graph.component(goal) {
+            return Err(self.failure());
+        }
+        queue.add(goal, None)?;
+        let mut i = 0;
+        while let Some(&(key, _)) = queue.items.get(i) {
+            budget.charge()?;
+            if !full && key == start {
+                return Ok(i);
+            }
+            for id in self.graph.incoming(key) {
+                if self.admits(id, f) {
+                    queue.add(region(self.graph.portals()[&id].from), Some(i))?;
+                }
+            }
+            i += 1;
+        }
+        queue.index(start).ok_or_else(|| self.failure())
+    }
+}
+impl<V: SurfacePoint> NavQuery<'_, V> {
+    /// Minimum-hop regional candidate. Refine before using it for movement.
+    pub fn find_regional_path(
+        &self,
+        start: RegionKey,
+        goal: RegionKey,
+        filter: impl Borrow<NavQueryFilter>,
+        mut budget: QueryBudget,
+        scratch: &mut QueryScratch,
+        out: &mut Vec<RegionKey>,
+    ) -> SearchOutcome {
+        out.clear();
+        let q = &mut scratch.regions;
+        let result = self
+            .0
+            .root
+            .regions_to(start, goal, filter.borrow(), &mut budget, q, false);
+        let mut i = match result {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        loop {
+            let (key, next) = q.items[i];
+            if push(out, key).is_err() {
+                out.clear();
+                return ScratchTooSmall;
+            }
+            let Some(j) = next else {
+                return Complete;
+            };
+            i = j;
+        }
     }
 }

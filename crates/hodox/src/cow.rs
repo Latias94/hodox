@@ -1,6 +1,6 @@
 //! Persistent B+ tree. A snapshot shares the root and a write detaches one path.
 use alloc::{sync::Arc, vec, vec::Vec};
-use core::ops::{Bound, Index, RangeBounds};
+use core::ops::{Bound, Index, Range, RangeBounds};
 
 const CAPACITY: usize = 32;
 const MIN: usize = CAPACITY / 2;
@@ -194,6 +194,46 @@ impl<K: PartialEq, V: PartialEq> PartialEq for PagedCowMap<K, V> {
             || (self.len == other.len && self.iter().eq(other.iter()))
     }
 }
+impl<K: Eq, V: Eq> Eq for PagedCowMap<K, V> {}
+
+/// Ordered entries with a cached leaf and no heap-allocated traversal stack.
+#[derive(Debug, Clone)]
+pub struct Iter<'a, K, V> {
+    root: &'a Node<K, V>,
+    ranks: Range<usize>,
+    start: usize,
+    page: &'a [(K, V)],
+}
+impl<'a, K, V> Iter<'a, K, V> {
+    fn at(&mut self, rank: usize) -> (&'a K, &'a V) {
+        if rank < self.start || rank - self.start >= self.page.len() {
+            let (leaf, i) = self.root.leaf(rank);
+            self.page = leaf;
+            self.start = rank - i;
+        }
+        let (k, v) = &self.page[rank - self.start];
+        (k, v)
+    }
+}
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+    fn next(&mut self) -> Option<Self::Item> {
+        let rank = self.ranks.next()?;
+        Some(self.at(rank))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.ranks.size_hint()
+    }
+}
+impl<K, V> DoubleEndedIterator for Iter<'_, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let rank = self.ranks.next_back()?;
+        Some(self.at(rank))
+    }
+}
+impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
+impl<K, V> core::iter::FusedIterator for Iter<'_, K, V> {}
+
 impl<K, V> PagedCowMap<K, V> {
     /// Number of entries.
     pub fn len(&self) -> usize {
@@ -212,8 +252,6 @@ impl<K, V> PagedCowMap<K, V> {
         if Arc::ptr_eq(&self.root, &other.root) {
             return self.leaf_count();
         }
-        // Only this diagnostic compares allocation identities. Logical
-        // iteration and ordering never depend on addresses or the tree shape.
         let mut pages = alloc::collections::BTreeSet::new();
         self.root.leaves(&mut |leaf| {
             pages.insert(core::ptr::from_ref(leaf));
@@ -223,22 +261,16 @@ impl<K, V> PagedCowMap<K, V> {
             .root
             .leaves(&mut |leaf| usize::from(pages.contains(&core::ptr::from_ref(leaf))))
     }
-    // Cache the current leaf so sequential iteration needs no heap stack.
-    fn entries(&self, range: core::ops::Range<usize>) -> impl DoubleEndedIterator<Item = (&K, &V)> {
-        let mut start = 0;
-        let mut page = &[][..];
-        range.map(move |rank| {
-            if rank < start || rank - start >= page.len() {
-                let (leaf, i) = self.root.leaf(rank);
-                page = leaf;
-                start = rank - i;
-            }
-            let (k, v) = &page[rank - start];
-            (k, v)
-        })
+    fn entries(&self, ranks: Range<usize>) -> Iter<'_, K, V> {
+        Iter {
+            root: &self.root,
+            ranks,
+            start: 0,
+            page: &[],
+        }
     }
     /// Entries in ascending key order.
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {
+    pub fn iter(&self) -> Iter<'_, K, V> {
         self.entries(0..self.len)
     }
     /// Keys in ascending order.
@@ -314,5 +346,158 @@ impl<K: Ord + Clone, V: Clone> PagedCowMap<K, V> {
         }
         self.len -= 1;
         Some(value)
+    }
+}
+
+/// One changed entry, with old values preceding new ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffItem<K, V> {
+    /// Newly inserted key and value.
+    Added(K, V),
+    /// Existing key with different values.
+    Updated(K, V, V),
+    /// Deleted key and value.
+    Removed(K, V),
+}
+
+pub(crate) fn diff_sorted<'a, K: Ord + 'a, V: PartialEq + 'a>(
+    before: impl Iterator<Item = (&'a K, &'a V)>,
+    after: impl Iterator<Item = (&'a K, &'a V)>,
+    mut visit: impl FnMut(DiffItem<&'a K, &'a V>),
+) {
+    let mut after = after.peekable();
+    for (k, old) in before {
+        while let Some((key, value)) = after.next_if(|(key, _)| *key < k) {
+            visit(DiffItem::Added(key, value));
+        }
+        match after.next_if(|(key, _)| *key == k) {
+            None => visit(DiffItem::Removed(k, old)),
+            Some((_, new)) if old != new => visit(DiffItem::Updated(k, old, new)),
+            _ => {}
+        }
+    }
+    for (k, v) in after {
+        visit(DiffItem::Added(k, v));
+    }
+}
+
+impl<K: Ord, V: PartialEq> PagedCowMap<K, V> {
+    /// Visit changes from this map to `other` in key order, skipping shared pages.
+    pub fn diff<'a>(&'a self, other: &'a Self, mut visit: impl FnMut(DiffItem<&'a K, &'a V>)) {
+        diff_range(&self.root, &other.root, None, None, &mut visit);
+    }
+}
+
+// Split the larger subtree's key range. Page boundaries and even tree heights
+// can diverge after a split or merge. A shared child always fits in its parent
+// on the other side, so it stays intact until both cursors reach it.
+fn diff_range<'a, K: Ord, V: PartialEq>(
+    a: &'a Arc<Node<K, V>>,
+    b: &'a Arc<Node<K, V>>,
+    lo: Option<&'a K>,
+    hi: Option<&'a K>,
+    visit: &mut impl FnMut(DiffItem<&'a K, &'a V>),
+) {
+    if Arc::ptr_eq(a, b) {
+        return;
+    }
+    let (children, left) = match (&**a, &**b) {
+        (Node::Leaf(x), Node::Leaf(y)) => {
+            let entries = |v: &'a [(K, V)]| {
+                let start = lo.map_or(0, |k| v.partition_point(|e| &e.0 < k));
+                let end = hi.map_or(v.len(), |k| v.partition_point(|e| &e.0 < k));
+                v[start..end].iter().map(|(k, v)| (k, v))
+            };
+            return diff_sorted(entries(x), entries(y), visit);
+        }
+        (Node::Branch(_), Node::Branch(y)) if a.size() < b.size() => (y, false),
+        (Node::Branch(x), _) => (x, true),
+        (_, Node::Branch(y)) => (y, false),
+    };
+    let first = lo.map_or(0, |k| Node::index(children, k));
+    let end = hi.map_or(children.len(), |k| {
+        children.partition_point(|c| &c.first < k).max(1)
+    });
+    for i in first..end {
+        let start = if i == first {
+            lo
+        } else {
+            Some(&children[i].first)
+        };
+        let stop = if i + 1 == end {
+            hi
+        } else {
+            Some(&children[i + 1].first)
+        };
+        let child = &children[i].node;
+        let (x, y) = if left { (child, b) } else { (a, child) };
+        diff_range(x, y, start, stop, visit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiffItem::*, *};
+    use alloc::collections::BTreeSet;
+    use core::cell::Cell;
+
+    #[test]
+    fn diff_compares_only_detached_leaves() {
+        #[derive(Clone)]
+        struct Counted<'a>(usize, &'a Cell<usize>);
+        impl PartialEq for Counted<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.1.set(self.1.get() + 1);
+                self.0 == other.0
+            }
+        }
+        let comparisons = Cell::new(0);
+        let mut map = PagedCowMap::default();
+        for key in 0..2048 {
+            map.insert(key, Counted(key, &comparisons));
+        }
+        let old = map.clone();
+        old.diff(&map, |_| panic!("identical root"));
+        assert_eq!(comparisons.get(), 0);
+        map.get_mut(&512).unwrap().0 = 7;
+        let mut changes = 0;
+        old.diff(&map, |item| {
+            assert!(matches!(item, Updated(&512, a, b) if (a.0, b.0) == (512, 7)));
+            changes += 1;
+        });
+        assert_eq!(changes, 1);
+        assert!(comparisons.get() <= CAPACITY);
+    }
+
+    #[test]
+    fn diff_follows_keys_across_splits_merges_and_root_collapse() {
+        let mut map = PagedCowMap::default();
+        let mut prior = map.clone();
+        for i in 0..4096 {
+            let key = i * 793 % 2048;
+            if i < 2048 {
+                map.insert(key, key);
+            } else {
+                map.remove(&key);
+            }
+            if i % 127 == 0 || map.is_empty() {
+                if let Some(value) = map.get_mut(&1024) {
+                    *value += 1;
+                }
+                for (a, b) in [(&prior, &map), (&map, &prior)] {
+                    let keys: BTreeSet<_> = a.keys().chain(b.keys()).collect();
+                    let expected = keys.into_iter().filter_map(|k| match (a.get(k), b.get(k)) {
+                        (None, Some(y)) => Some(Added(k, y)),
+                        (Some(x), None) => Some(Removed(k, x)),
+                        (Some(x), Some(y)) if x != y => Some(Updated(k, x, y)),
+                        _ => None,
+                    });
+                    let mut changes = Vec::new();
+                    a.diff(b, |item| changes.push(item));
+                    assert!(expected.eq(changes));
+                }
+                prior = map.clone();
+            }
+        }
     }
 }
