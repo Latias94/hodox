@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#0d131b" />
+    <title>hodox · Navigation lab</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0c1119;
+        --card: #131c28;
+        --line: #293647;
+        --ink: #edf4fa;
+        --muted: #9cacc1;
+        --mint: #65e6c3;
+        --blue: #81b6ff;
+        --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font:
+          14px/1.5 -apple-system,
+          BlinkMacSystemFont,
+          'Segoe UI',
+          sans-serif;
+      }
+      main {
+        width: min(1380px, 94%);
+        margin: auto;
+        padding-bottom: 32px;
+      }
+      header,
+      .row,
+      nav,
+      button,
+      .legend {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      header {
+        height: 82px;
+        border-bottom: 1px solid var(--line);
+        margin-bottom: 27px;
+      }
+      strong {
+        font-size: 22px;
+        letter-spacing: -0.7px;
+      }
+      header span {
+        color: var(--muted);
+        font-size: 15px;
+        border-left: 1px solid var(--line);
+        margin-left: 6px;
+        padding-left: 16px;
+      }
+      svg {
+        width: 19px;
+        height: 19px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.7;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      header svg {
+        width: 32px;
+        height: 36px;
+        color: var(--mint);
+      }
+      small,
+      .label {
+        font: 600 11px/1.5 var(--mono);
+        letter-spacing: 1.3px;
+        text-transform: uppercase;
+        color: var(--muted);
+      }
+      small {
+        margin-left: auto;
+        color: var(--mint);
+      }
+      small:before,
+      .legend i:before {
+        content: '';
+        display: inline-block;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        margin-right: 7px;
+        background: currentColor;
+      }
+      button {
+        cursor: pointer;
+        justify-content: center;
+        min-height: 38px;
+        border: 1px solid #354356;
+        border-radius: 8px;
+        padding: 8px 14px;
+        background: #1c2939;
+        color: var(--ink);
+        font: inherit;
+        font-weight: 550;
+        transition: background 0.15s;
+      }
+      button:hover {
+        background: #2c3f56;
+      }
+      button:focus-visible,
+      canvas:focus-visible {
+        outline: 2px solid var(--blue);
+        outline-offset: 3px;
+      }
+      nav {
+        gap: 8px;
+        margin: 0 0 23px;
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+      }
+      nav button {
+        border-color: var(--line);
+        background: #121a25;
+        color: #acbcd1;
+        padding: 14px 4px;
+      }
+      button[aria-pressed='true'] {
+        color: var(--mint);
+        border-color: #348678;
+        background: #12332f;
+      }
+      .layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 310px;
+        gap: 18px;
+        align-items: start;
+      }
+      section,
+      aside {
+        border: 1px solid var(--line);
+        border-radius: 15px;
+        background: var(--card);
+        overflow: hidden;
+      }
+      .row {
+        justify-content: space-between;
+      }
+      .heading {
+        padding: 19px 22px;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 21px;
+        letter-spacing: -0.45px;
+      }
+      h2 {
+        font-size: 16px;
+      }
+      p {
+        color: var(--muted);
+        font-size: 13px;
+        line-height: 1.55;
+      }
+      #hint {
+        margin-top: 4px;
+      }
+      #tick,
+      code,
+      output {
+        font: 12px/1.6 var(--mono);
+        color: var(--muted);
+      }
+      #tick {
+        white-space: nowrap;
+      }
+      canvas {
+        width: 100%;
+        height: auto;
+        aspect-ratio: 2/1;
+        display: block;
+        background: #0c1521;
+        border-block: 1px solid var(--line);
+        touch-action: manipulation;
+      }
+      .controls {
+        flex-wrap: wrap;
+        padding: 14px 20px;
+      }
+      .controls button {
+        font-size: 13px;
+      }
+      .legend {
+        gap: 14px;
+        flex-wrap: wrap;
+      }
+      .legend i {
+        font: 12px var(--mono);
+        font-style: normal;
+      }
+      aside > div {
+        padding: 20px;
+      }
+      aside > div + div {
+        border-top: 1px solid var(--line);
+      }
+      #status {
+        background: #193635;
+        color: var(--mint);
+        border-radius: 6px;
+        padding: 4px 8px;
+        font: 12px var(--mono);
+      }
+      #metrics {
+        margin: 12px 0;
+      }
+      #metrics .row {
+        padding: 6px 0;
+        gap: 4px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      #metrics b {
+        color: var(--ink);
+        font: 13px var(--mono);
+      }
+      #action {
+        width: 100%;
+        background: var(--mint);
+        color: #09271f;
+        border-color: transparent;
+      }
+      #action:hover {
+        background: #9bf6da;
+      }
+      #detail {
+        margin-top: 13px;
+        white-space: pre-line;
+        min-height: 40px;
+      }
+      .history .row + .row {
+        margin: 15px 0 10px;
+      }
+      .history button {
+        flex: 1;
+        font-size: 13px;
+      }
+      output {
+        color: var(--blue);
+      }
+      code {
+        display: block;
+        overflow-wrap: anywhere;
+        margin-top: 7px;
+        padding: 9px 11px;
+        border-radius: 6px;
+        background: #0c141f;
+        color: #bccee3;
+        user-select: all;
+      }
+      #hashes {
+        margin-top: 14px;
+      }
+      #match {
+        margin: 7px 0;
+        color: var(--mint);
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 1040px) {
+        .layout {
+          grid-template-columns: 1fr;
+        }
+        aside {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+        }
+        aside > div + div {
+          border-top: 0;
+          border-left: 1px solid var(--line);
+        }
+        .controls {
+          gap: 16px;
+        }
+      }
+      @media (max-width: 660px) {
+        header {
+          height: 65px;
+          margin-bottom: 16px;
+        }
+        header span {
+          font-size: 12px;
+          padding-left: 8px;
+          margin: 0;
+        }
+        small {
+          font-size: 10px;
+          letter-spacing: 0;
+        }
+        nav {
+          grid-template-columns: 1fr 1fr;
+          margin-bottom: 14px;
+        }
+        nav button {
+          font-size: 13px;
+          padding: 10px 0;
+        }
+        aside {
+          display: block;
+        }
+        aside > div + div {
+          border-top: 1px solid var(--line);
+          border-left: 0;
+        }
+        .heading,
+        .controls,
+        aside > div {
+          padding: 15px;
+        }
+        .heading {
+          flex-wrap: wrap;
+          gap: 5px;
+        }
+        h1 {
+          font-size: 18px;
+        }
+        .legend {
+          gap: 9px;
+        }
+        .legend i {
+          font-size: 10px;
+        }
+        .controls button {
+          padding: 6px 12px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <svg viewBox="0 0 32 36" aria-hidden="true">
+          <path
+            d="M16 2 30 10v16l-14 8-14-8V10Z M2 10l14 8 14-8M16 18v16M16 2v8l-7 4v8l7 4 7-4v-8"
+          /></svg
+        ><strong>hodox</strong><span>Navigation lab</span><small id="runtime">Loading</small>
+      </header>
+      <nav aria-label="Scenario">
+        <button>
+          <svg viewBox="0 0 24 24"><path d="M3 13l9-3 9 3-3 6H6ZM7 11V6h10v5M12 6V3M2 21h20" /></svg
+          >Moving ship
+        </button>
+        <button>
+          <svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7Zm-9 5 9 5 9-5M12 12v10" /></svg
+          >Dynamic carving
+        </button>
+        <button>
+          <svg viewBox="0 0 24 24">
+            <path d="M3 20V4h4v4h3V4h4v4h3V4h4v16h-7v-5a2 2 0 0 0-4 0v5Z" /></svg
+          >Siege breach
+        </button>
+        <button>
+          <svg viewBox="0 0 24 24">
+            <circle cx="12" cy="7" r="3" />
+            <path
+              d="M6 20v-2a6 6 0 0 1 12 0v2M3 7a3 3 0 0 1 3-3m12 0a3 3 0 0 1 3 3M2 18v-2q0-4 4-4m12 0q4 0 4 4v2"
+            /></svg
+          >ORCA crowd
+        </button>
+      </nav>
+      <div class="layout">
+        <section>
+          <div class="row heading">
+            <div>
+              <h1 id="title">Starting the simulation…</h1>
+              <p id="hint"></p>
+            </div>
+            <span id="tick"></span>
+          </div>
+          <canvas width="1200" height="600" aria-label="Live overhead navigation view"></canvas>
+          <div class="row controls">
+            <div class="row">
+              <button id="pause">Pause</button><button id="step">Step</button
+              ><button id="reset">Reset</button>
+            </div>
+            <div class="legend"></div>
+          </div>
+        </section>
+        <aside>
+          <div>
+            <div class="row">
+              <h2>Live state</h2>
+              <span id="status"></span>
+            </div>
+            <div id="metrics"></div>
+            <button id="action"></button>
+            <p id="detail"></p>
+          </div>
+          <div class="history">
+            <div class="row">
+              <h2>Snapshot</h2>
+              <output id="saved"></output>
+            </div>
+            <div class="row">
+              <button id="capture">Capture</button><button id="restore">Rollback</button>
+            </div>
+            <p id="event" role="status">Rollback pauses at the saved tick.</p>
+            <div id="hashes">
+              <div class="label">World digest · BLAKE3</div>
+              <code id="digest"></code>
+              <p id="match"></p>
+              <code id="prior" aria-label="Saved digest"></code>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </main>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

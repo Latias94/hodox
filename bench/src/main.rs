@@ -1,0 +1,409 @@
+#![forbid(unsafe_code)]
+
+use hodox::{filter::*, identity::*, *};
+use hodox_avoid as avoid;
+use hodox_cook::{RawMesh2d, TileGridSpec};
+use std::{hint::black_box, sync::Arc, time::Instant};
+use verim::{DVec2 as P, DVec3 as Q, Vec2, fp_guard::DeterministicFpGuard};
+
+const CAPTURES: usize = 128;
+const A: TileCoord = TileCoord(0, 0);
+const B: TileCoord = TileCoord(1, 0);
+const QUAD: [[u32; 3]; 2] = [[0, 1, 2], [0, 2, 3]];
+const BASE: Q = Q::new(16_777_216., 0., 16_777_216.);
+const SHIP: IslandId = IslandId(1);
+
+// One warm-up. Keep preparation and destruction of the returned value off the clock.
+fn measure<I, O>(
+    name: &str,
+    samples: usize,
+    prepare: impl FnMut(usize) -> I,
+    run: impl FnMut(I) -> O,
+) {
+    measure_batch(name, samples, 1, prepare, run);
+}
+
+fn measure_batch<I, O>(
+    name: &str,
+    samples: usize,
+    operations: usize,
+    mut prepare: impl FnMut(usize) -> I,
+    mut run: impl FnMut(I) -> O,
+) {
+    let mut times = Vec::with_capacity(samples);
+    for i in 0..=samples {
+        let _fp = DeterministicFpGuard::enter();
+        let input = black_box(prepare(i));
+        let start = Instant::now();
+        let output = black_box(run(input));
+        let elapsed = start.elapsed();
+        if i != 0 {
+            times.push(elapsed);
+        }
+        drop(output);
+    }
+    times.sort_unstable();
+    let us = |pct: usize| {
+        times[(samples * pct).div_ceil(100) - 1].as_secs_f64() * 1e6 / operations as f64
+    };
+    println!(
+        "| {name} | {samples} | {:.3} | {:.3} | {:.3} | {:.3} |",
+        us(50),
+        us(95),
+        us(99),
+        us(100)
+    );
+}
+
+fn profile() -> AgentProfile {
+    AgentProfile::new(0.125, 0.5, 0.5, 1.).unwrap()
+}
+
+fn area() -> NavAreaId {
+    NavAreaId::new(0).unwrap()
+}
+
+fn tile<V: SurfacePoint>(vertices: Vec<V>, tris: Vec<[u32; 3]>) -> Arc<NavTile<V>> {
+    let areas = vec![area(); tris.len()];
+    Arc::new(
+        NavTile::new(
+            vertices,
+            tris,
+            areas,
+            profile(),
+            WallClearanceConvention::SolidBoundary,
+        )
+        .unwrap(),
+    )
+}
+
+fn strip(width: u32) -> NavWorld2d {
+    let w = f64::from(width);
+    let asset = RawMesh2d {
+        vertices: vec![[0., 0.], [w, 0.], [w, 1.], [0., 1.]],
+        triangles: QUAD.to_vec(),
+        areas: vec![area(); 2],
+        area_costs: [1.; AREA_COUNT],
+        profile: profile(),
+        wall_clearance: WallClearanceConvention::SolidBoundary,
+    }
+    .compile(TileGridSpec {
+        origin: [0.; 2],
+        tile_size: 1.,
+    })
+    .unwrap();
+    let world = hodox_cook::mount_bundle_2d(&asset).unwrap();
+    assert_eq!(world.view().tiles().len(), width as usize);
+    world
+}
+
+fn ramp() -> NavWorld3d {
+    // Stacked landings and a 1:2 ramp, with the barrel centered on the slope.
+    let mut vertices = Vec::new();
+    for (x, y, z) in [(4., 0., 0.), (4., 3., 0.), (6., 3., 4.)] {
+        let start = if z == 0. { y } else { 0. };
+        vertices.extend([
+            Q::new(0., start, z),
+            Q::new(x, y, z),
+            Q::new(x, y, z + 2.),
+            Q::new(0., start, z + 2.),
+        ]);
+    }
+    let tris = (0..3)
+        .flat_map(|n| QUAD.map(|t| t.map(|i| i + 4 * n)))
+        .collect();
+    let mut w = NavWorld3d::new();
+    let mut tx = w.begin_transaction();
+    tx.mount_tile(A, tile(vertices, tris));
+    w.commit(tx).unwrap();
+    w
+}
+
+fn carve<V: SurfacePoint>(
+    name: &str,
+    n: usize,
+    world: NavWorld<V>,
+    obstacle: DynamicObstacle<V>,
+    expected: &[TileCoord],
+) {
+    let base = world.capture();
+    measure(
+        name,
+        n,
+        |_| {
+            let mut w = NavWorld::new();
+            w.restore(&base);
+            w
+        },
+        |mut w| {
+            let mut tx = w.begin_transaction_at(1);
+            tx.upsert_obstacle(ObstacleId(1), obstacle);
+            w.commit(tx).unwrap();
+            let report = w
+                .step_tier1_carving_at(2, 2, CarveBudget::default())
+                .unwrap();
+            assert_eq!(report.publications.len(), 1, "{report:?}");
+            assert_eq!(report.publications[0].changes.tiles, expected);
+            (w, report)
+        },
+    );
+}
+
+fn variants(count: i32) -> NavWorld2d {
+    let mut w = NavWorld2d::new();
+    let mut tx = w.begin_transaction();
+    for x in 0..count {
+        let p = P::X * f64::from(x);
+        let rect = |height| {
+            tile(
+                vec![p, p + P::X, p + P::new(1., height), p + P::Y * height],
+                QUAD.to_vec(),
+            )
+        };
+        let mut pkg = TilePackage::new(rect(1.));
+        if x == 0 {
+            pkg.variants.insert(TileVariantId(1), rect(0.75));
+        }
+        tx.mount_tile_package(TileCoord(x, 0), pkg);
+    }
+    w.commit(tx).unwrap();
+    assert_eq!(w.view().tiles().len(), count as usize);
+    w
+}
+
+fn switch(w: &mut NavWorld2d, id: TileVariantId) -> (NavChangeSet, PortalDelta) {
+    let mut tx = w.begin_transaction();
+    tx.set_tile_variant(A, id);
+    let result = w.commit(tx).unwrap();
+    assert_eq!(result.0.tiles, [A]);
+    result
+}
+
+fn cow(n: usize) {
+    let mut w = variants(1);
+    measure(
+        "tier0_variant_switch",
+        n,
+        |i| TileVariantId(((i + 1) % 2) as u16),
+        |id| switch(&mut w, id),
+    );
+    let world = variants(2048);
+    let saved = world.capture();
+    let branch = || {
+        let mut w = NavWorld2d::new();
+        w.restore(&saved);
+        w
+    };
+    // A single Arc clone can fall below the resolution of Instant. Retain
+    // the whole batch so the timed interval never includes a release.
+    measure_batch(
+        "cow_snapshot_capture",
+        n,
+        CAPTURES,
+        |_| Vec::with_capacity(CAPTURES),
+        |mut roots| {
+            for _ in 0..CAPTURES {
+                roots.push(black_box(world.capture()));
+            }
+            roots
+        },
+    );
+    measure(
+        "cow_first_write_retained",
+        n,
+        |_| branch(),
+        |mut w| {
+            let result = switch(&mut w, TileVariantId(1));
+            (w, result)
+        },
+    );
+    let changed = |_| {
+        let mut w = branch();
+        switch(&mut w, TileVariantId(1));
+        w
+    };
+    measure("cow_snapshot_restore", n, changed, |mut w| {
+        w.restore(&saved);
+        w
+    });
+    // Last reference to a divergent root. Its unchanged pages remain shared.
+    measure("cow_snapshot_drop", n, |i| changed(i).capture(), drop);
+}
+
+fn dock() -> NavWorld3d {
+    let deck = |p| tile(vec![p, p + Q::X, p + Q::X + Q::Z, p + Q::Z], QUAD.to_vec());
+    let mut w = NavWorld3d::new();
+    let id = w.allocate_link_id().unwrap();
+    let mut tx = w.begin_transaction();
+    tx.mount_tile(A, deck(BASE));
+    tx.mount_island(SHIP, IslandPose3d::new(BASE + Q::X * 2., 0.).unwrap());
+    tx.mount_tile_on_island(SHIP, A, deck(Q::ZERO));
+    tx.upsert_anchored_link(
+        id,
+        OffMeshLinkDesc {
+            start: LinkAnchor::IslandLocal {
+                island: IslandId(0),
+                point: BASE + Q::new(0.875, 0., 0.5),
+            },
+            end: LinkAnchor::IslandLocal {
+                island: SHIP,
+                point: Q::new(0.125, 0., 0.5),
+            },
+            bidirectional: true,
+            area: area(),
+            tag: 1,
+            traversal: NavTraversalKind::OffMesh(1),
+            max_snap_distance: 0.05,
+            cost_multiplier: 1.,
+        },
+        OffMeshLinkPolicy::Open,
+    );
+    w.commit(tx).unwrap();
+    w
+}
+
+fn paths<V: SurfacePoint>(name: &str, n: usize, prepare: impl FnMut(usize) -> (NavView<V>, V, V)) {
+    let mut scratch = QueryScratch::with_capacity(512, 256);
+    let mut out = PathOutput::with_capacity(256);
+    let filter = NavQueryFilter::new(profile(), NavAreaMask::ALL);
+    measure(name, n, prepare, |(view, start, end)| {
+        let result = view.query().find_path(
+            start,
+            end,
+            filter,
+            QueryBudget(100_000),
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(result, SearchOutcome::Complete);
+        black_box(&out.steps);
+        view
+    });
+}
+
+fn queries(n: usize) {
+    let w = strip(8);
+    let a = P::new(0.25, 0.25);
+    let b = P::new(7.75, 0.75);
+    paths("find_path_funnel_2d", n, |_| (w.view(), a, b));
+    let mut ship = dock();
+    paths("find_path_funnel_moving_ship", n, |i| {
+        let pose = IslandPose3d::new(BASE + Q::X * 2., 0.2 + i as f64 * 0.002).unwrap();
+        ship.set_island_pose(SHIP, pose).unwrap();
+        (
+            ship.view(),
+            BASE + Q::new(0.125, 0., 0.25),
+            pose.local_to_world(Q::new(0.875, 0., 0.75)),
+        )
+    });
+    let view = w.view();
+    let q = view.query();
+    let filter = NavQueryFilter::new(profile(), NavAreaMask::ALL);
+    let mut walls = [NavWallSegment2d::default(); 128];
+    measure(
+        "nav_raycast_and_walls",
+        n,
+        |_| (a, b),
+        |(a, b)| {
+            let hit = q.nav_raycast(a, b, filter);
+            assert_eq!(hit.outcome, NavRaycastOutcome::Clear);
+            let count = q
+                .collect_wall_segments(P::ZERO, P::new(8., 1.), filter, &mut walls)
+                .unwrap();
+            assert!(count > 0);
+            black_box(&walls[..count]);
+            hit
+        },
+    );
+}
+
+fn orca(n: usize, count: usize) {
+    use avoid::*;
+    let agents: Vec<_> = (0..count)
+        .map(|i| {
+            let side = if i % 2 == 0 { 1. } else { -1. };
+            AvoidAgentInput {
+                id: AvoidAgentId(i as u64),
+                position: Vec2::new(
+                    side * (0.6 + (i / 20) as f32 * 0.55),
+                    ((i / 2) % 10) as f32 * 0.55 - 2.475,
+                ),
+                velocity: Vec2::ZERO,
+                preferred_velocity: Vec2::X * (-side),
+                max_speed: 1.,
+                radius: 0.2,
+                height_span: [0., 1.],
+            }
+        })
+        .collect();
+    let walls = [-1., 1.].map(|s| WallSegment {
+        ends: [Vec2::Y * (0.7 * s), Vec2::Y * (5. * s)],
+        clearance: avoid::WallClearanceConvention::SolidBoundary,
+        height_span: [0., 2.],
+    });
+    let mut scratch = AvoidScratch::with_batch_capacities(count, 0, 2);
+    let mut out = vec![AvoidOutcome::Feasible(Vec2::ZERO); count];
+    measure(
+        &format!("orca_batch_{count}"),
+        n,
+        |_| &agents,
+        |input| {
+            solve_orca_batch(
+                input,
+                &[],
+                &walls,
+                AvoidParams { horizon: 1. },
+                &mut scratch,
+                &mut out,
+            )
+            .unwrap();
+            black_box(&out);
+        },
+    );
+}
+
+fn main() {
+    let (n, heavy) = if std::env::args().any(|s| s == "--quick") {
+        (8, 3)
+    } else {
+        (250, 50)
+    };
+    println!(
+        "**Measured** · {} {} ({} logical CPUs) · verim {:?} · {} · one worker, one warm-up, nearest rank",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::thread::available_parallelism().map_or(1, usize::from),
+        verim::simd::SimdLevel::detect(),
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }
+    );
+    println!("\nCOW 2,048 tiles · 2D queries 8 tiles · ship at 2²⁴ · ORCA two walls");
+    println!(
+        "\nSnapshot capture reports µs per operation over batches of {CAPTURES}. Other samples time one operation.\n"
+    );
+    println!(
+        "| operation | samples | p50_us | p95_us | p99_us | max_us |\n|:--|--:|--:|--:|--:|--:|"
+    );
+    cow(n);
+    carve(
+        "tier1_carve_2d_cross_seam",
+        heavy,
+        strip(2),
+        DynamicObstacle::new(P::new(0.9375, 0.4375), P::new(1.0625, 0.5625)),
+        &[A, B],
+    );
+    carve(
+        "tier1_carve_3d_sloped_ramp",
+        heavy,
+        ramp(),
+        DynamicObstacle::new(Q::new(2.75, 1.25, 4.75), Q::new(3.25, 2.5, 5.25)),
+        &[A],
+    );
+    queries(n);
+    for count in [30, 200, 1000] {
+        orca(if count == 1000 { heavy } else { n }, count);
+    }
+}
