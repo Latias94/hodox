@@ -66,54 +66,33 @@ fn triangulate(
     while ring.len() > 3 {
         let len = ring.len();
         let mut ear = None;
-        let mut apex = None;
-        for (index, &vertex) in ring.iter().enumerate() {
+        'ears: for (index, &vertex) in ring.iter().enumerate() {
             let left = ring[(index + len - 1) % len];
             let right = ring[(index + 1) % len];
             let [a, b, c] = [left, vertex, right].map(|i| &points[i]);
             if sign(a, b, c, limit)? <= 0 {
                 continue;
             }
-            let mut all_on_chord = true;
-            let mut blocks = false;
+            // A boundary star can be concave. Points on the diagonal also
+            // disqualify an ear, preserving all retained edge constraints.
             for &other in &ring {
                 if other == left || other == vertex || other == right {
                     continue;
                 }
-                let side = sign(c, a, &points[other], limit)?;
-                if side != 0 {
-                    all_on_chord = false;
+                let p = &points[other];
+                if sign(c, a, p, limit)? >= 0
+                    && sign(a, b, p, limit)? >= 0
+                    && sign(b, c, p, limit)? >= 0
+                {
+                    continue 'ears;
                 }
-                if side >= 0 {
-                    blocks = true;
-                }
             }
-            if !blocks {
-                ear = Some((index, [left, vertex, right]));
-                break;
-            }
-            if all_on_chord {
-                apex = Some(index);
-            }
+            ear = Some((index, [left, vertex, right]));
+            break;
         }
-        if let Some((index, triangle)) = ear {
-            triangles.push(triangle);
-            ring.remove(index);
-            continue;
-        }
-        if let Some(index) = apex {
-            let vertex = ring[index];
-            for step in 1..(len - 1) {
-                let first = ring[(index + step) % len];
-                let second = ring[(index + step + 1) % len];
-                if sign(&points[vertex], &points[first], &points[second], limit)? <= 0 {
-                    return Err(CarveError::PrecisionLoss);
-                }
-                triangles.push([vertex, first, second]);
-            }
-            return Ok(());
-        }
-        return Err(CarveError::PrecisionLoss);
+        let (index, triangle) = ear.ok_or(CarveError::PrecisionLoss)?;
+        triangles.push(triangle);
+        ring.remove(index);
     }
     let [a, b, c] = <[usize; 3]>::try_from(ring).map_err(|_| CarveError::PrecisionLoss)?;
     if sign(&points[a], &points[b], &points[c], limit)? <= 0 {
@@ -165,6 +144,52 @@ impl Mesh {
             incidence,
             triangles,
         })
+    }
+
+    // Subtraction extends each clip line past the blocker. Undo only the
+    // artificial vertices where both incident boundary edges follow the same
+    // exterior parent side. A real corner or a disconnected fan stays intact.
+    pub(super) fn simplify_boundary(
+        &mut self,
+        exterior: [bool; 3],
+        keep: &BTreeSet<&Point>,
+        limit: usize,
+    ) -> CarveResult<()> {
+        for (v, &on) in self.incidence.iter().enumerate() {
+            if on.count_ones() != 1
+                || !exterior[on.trailing_zeros() as usize]
+                || keep.contains(&self.points[v])
+            {
+                continue;
+            }
+            // Opposite edges, in CCW order, form the open chain of the star.
+            let mut next = BTreeMap::new();
+            let mut incoming = BTreeSet::new();
+            for tri in &self.triangles {
+                if let Some(i) = tri.iter().position(|&x| x == v) {
+                    let (a, b) = (tri[(i + 1) % 3], tri[(i + 2) % 3]);
+                    if next.insert(a, b).is_some() || !incoming.insert(b) {
+                        return Err(CarveError::PrecisionLoss);
+                    }
+                }
+            }
+            let Some(&start) = next.keys().find(|a| !incoming.contains(a)) else {
+                continue;
+            };
+            let mut ring = alloc::vec![start];
+            let mut end = start;
+            while let Some(vertex) = next.remove(&end) {
+                ring.push(vertex);
+                end = vertex;
+            }
+            if !next.is_empty() || self.incidence[start] & self.incidence[end] & on == 0 {
+                continue;
+            }
+            let before = self.triangles.len();
+            self.triangles.retain(|tri| !tri.contains(&v));
+            triangulate(&self.points, ring, &mut self.triangles, before, limit)?;
+        }
+        Ok(())
     }
 
     pub(super) fn source_side(&self, [a, b]: [usize; 2]) -> Option<u8> {

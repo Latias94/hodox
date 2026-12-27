@@ -48,6 +48,23 @@ impl<V> TilePackage<V> {
     }
 }
 
+// Knuth TwoSum recovers the exact residual of a finite binary64 sum.
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let delta = sum - a;
+    (sum, (a - (sum - delta)) + (b - delta))
+}
+
+fn add_up(a: f64, b: f64) -> f64 {
+    let (sum, error) = two_sum(a, b);
+    if error > 0. { sum.next_up() } else { sum }
+}
+
+fn sub_down(a: f64, b: f64) -> f64 {
+    let (sum, error) = two_sum(a, -b);
+    if error < 0. { sum.next_down() } else { sum }
+}
+
 /// Inclusive local AABB. In 3D the Y coordinates specify the vertical span.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DynamicObstacle<V> {
@@ -79,30 +96,15 @@ impl<V: SurfacePoint> DynamicObstacle<V> {
             && self.padding >= 0.
     }
     pub(crate) fn bounds(self, profile: AgentProfile) -> (DVec3, DVec3) {
-        let d = self.padding + profile.radius();
+        let d = add_up(self.padding, profile.radius());
         let min = self.min.xyz();
         let max = self.max.xyz();
-        let mut lo = min - DVec3::new(d, profile.height(), d);
-        let mut hi = max + DVec3::new(d, 0., d);
-        // TwoSum recovers the residual of y_min - H. Round the lower
-        // constraint outwards only if the subtraction rounded up.
-        let delta = lo.y - min.y;
-        if (min.y - (lo.y - delta)) + (-profile.height() - delta) < 0. {
-            lo.y = lo.y.next_down();
-        }
-        // At a large offset even a positive radius can disappear entirely.
-        if lo.x == min.x {
-            lo.x = lo.x.next_down();
-        }
-        if lo.z == min.z {
-            lo.z = lo.z.next_down();
-        }
-        if hi.x == max.x {
-            hi.x = hi.x.next_up();
-        }
-        if hi.z == max.z {
-            hi.z = hi.z.next_up();
-        }
+        let lo = DVec3::new(
+            sub_down(min.x, d),
+            sub_down(min.y, profile.height()),
+            sub_down(min.z, d),
+        );
+        let hi = DVec3::new(add_up(max.x, d), max.y, add_up(max.z, d));
         (lo, hi)
     }
 }

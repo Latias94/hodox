@@ -8,7 +8,7 @@ use super::{
 use crate::{
     DynamicObstacle, NavTile, ReplacementSeam, SurfacePoint, TileReplacement,
     hash::CanonicalHasher,
-    identity::{LogicalFaceId, SurfaceSheetId, WallClearanceConvention},
+    identity::{LogicalFaceId, SurfaceSheetId},
     math::orient,
 };
 use alloc::{
@@ -73,16 +73,12 @@ fn snap(
     fixed: Option<DVec2>,
     limit: usize,
 ) -> CarveResult<DVec3> {
-    let height = work.parent.height.at(point, limit)?.round(limit)?.nearest;
-    if !height.is_finite() {
-        return Err(CarveError::PrecisionLoss);
-    }
     let edges = mesh::triangle_edges(work.parent.xyz.map(plane));
     let mut support = Vec::new();
     for blocker in &work.blockers {
         blocker.support(point, limit, &mut support)?;
     }
-    for candidate in planar::rounded_candidates(point, limit)? {
+    'candidates: for candidate in planar::rounded_candidates(point, limit)? {
         if fixed.is_some_and(|point| candidate != point) {
             continue;
         }
@@ -92,18 +88,15 @@ fn snap(
         }) {
             continue;
         }
-        if !support.is_empty() {
-            let exact = planar::point(candidate, limit)?;
-            let mut outside = true;
-            for line in &support {
-                if line.at(&exact, limit)?.sign() > 0 {
-                    outside = false;
-                    break;
-                }
+        let exact = planar::point(candidate, limit)?;
+        for line in &support {
+            if line.at(&exact, limit)?.sign() > 0 {
+                continue 'candidates;
             }
-            if !outside {
-                continue;
-            }
+        }
+        let height = work.parent.height.at(&exact, limit)?.round(limit)?.nearest;
+        if !height.is_finite() {
+            continue;
         }
         return Ok(DVec3::new(candidate.x, height, candidate.y));
     }
@@ -116,7 +109,6 @@ struct Output<V> {
     triangles: Vec<[u32; 3]>,
     parents: Vec<u32>,
     seams: Vec<ReplacementSeam>,
-    clearance: BTreeSet<(u32, u8)>,
 }
 
 impl<V: SurfacePoint> Output<V> {
@@ -127,7 +119,6 @@ impl<V: SurfacePoint> Output<V> {
             triangles: Vec::new(),
             parents: Vec::new(),
             seams: Vec::new(),
-            clearance: BTreeSet::new(),
         }
     }
 
@@ -204,6 +195,17 @@ impl<V: SurfacePoint> Output<V> {
             if winding <= 0. || !winding.is_finite() {
                 return Err(CarveError::PrecisionLoss);
             }
+            // Check the actual rounded footprint on the immutable parent plane.
+            // The reconstructed child's own plane may differ by a rounding error.
+            if !work.blockers.is_empty() {
+                let [u, v, w] = [a, b, c].map(|p| planar::point(p, limit));
+                let exact = [u?, v?, w?];
+                for blocker in &work.blockers {
+                    if planar::intersects(&exact, &blocker.lines, limit)? {
+                        return Err(CarveError::PrecisionLoss);
+                    }
+                }
+            }
             let [Some(a), Some(b), Some(c)] = triangle.map(|index| indices[index]) else {
                 return Err(CarveError::PrecisionLoss);
             };
@@ -211,18 +213,6 @@ impl<V: SurfacePoint> Output<V> {
             self.triangles.push([a, b, c]);
             self.parents.push(face);
             for (side, edge) in mesh::triangle_edges(*triangle).into_iter().enumerate() {
-                let cut = mesh.source_side(edge).is_none()
-                    && work.blockers.iter().any(|blocker| {
-                        blocker.lines.iter().any(|line| {
-                            edge.iter().all(|&vertex| {
-                                line.at(&mesh.points[vertex], limit)
-                                    .is_ok_and(|value| value.sign() == 0)
-                            })
-                        })
-                    });
-                if cut {
-                    self.clearance.insert((child, side as u8));
-                }
                 let Some(plan) = mesh
                     .source_side(edge)
                     .and_then(|side| plans.get(&(face, side)))
@@ -263,7 +253,7 @@ impl<V: SurfacePoint> Output<V> {
             .iter()
             .map(|&face| base.sheets()[face as usize])
             .collect::<Vec<_>>();
-        let faces = child_ids(base, &self.parents);
+        let faces = child_ids(base, &self.parents, &self.vertices, &self.triangles);
         let mut tile = Arc::new(
             NavTile::new_with_costs(
                 self.vertices,
@@ -277,21 +267,9 @@ impl<V: SurfacePoint> Output<V> {
             .map_err(|_| CarveError::PrecisionLoss)?
             .with_epoch(base.epoch()),
         );
-        for (face, side) in self.clearance {
-            if tile.opposite()[face as usize][side as usize].is_some() {
-                continue;
-            }
-            tile = Arc::new(
-                Arc::unwrap_or_clone(tile)
-                    .with_edge_clearance(face, side, WallClearanceConvention::ErodedAgentCenter)
-                    .map_err(|_| CarveError::PrecisionLoss)?,
-            );
-        }
         scene.validate(&tile)?;
-        if scene.active_on(base) {
-            base.validate_carve_clearance(&mut tile)
-                .map_err(|_| CarveError::PrecisionLoss)?;
-        }
+        base.validate_carve_clearance(&mut tile, &plans.keys().copied().collect())
+            .map_err(|_| CarveError::PrecisionLoss)?;
         self.seams.sort_unstable_by(|a, b| {
             a.border
                 .cmp(&b.border)
@@ -324,7 +302,22 @@ impl<V: SurfacePoint> Output<V> {
     }
 }
 
-fn child_ids<V: SurfacePoint>(base: &NavTile<V>, parents: &[u32]) -> Vec<LogicalFaceId> {
+fn vertex_bits<V: SurfacePoint>(triangle: [V; 3]) -> [[u64; 3]; 3] {
+    let mut bits = triangle.map(|v| {
+        v.xyz()
+            .to_array()
+            .map(|x| crate::math::canonicalize_f64(x).to_bits())
+    });
+    bits.sort_unstable();
+    bits
+}
+
+fn child_ids<V: SurfacePoint>(
+    base: &NavTile<V>,
+    parents: &[u32],
+    vertices: &[V],
+    triangles: &[[u32; 3]],
+) -> Vec<LogicalFaceId> {
     let mut taken: BTreeSet<(SurfaceSheetId, LogicalFaceId)> = base
         .sheets()
         .iter()
@@ -332,21 +325,26 @@ fn child_ids<V: SurfacePoint>(base: &NavTile<V>, parents: &[u32]) -> Vec<Logical
         .zip(base.logical_faces().iter().copied())
         .collect();
     let mut counts = vec![0u64; base.triangles().len()];
+    for &parent in parents {
+        counts[parent as usize] += 1;
+    }
     parents
         .iter()
-        .map(|&face| {
+        .zip(triangles)
+        .map(|(&face, tri)| {
             let index = face as usize;
             let parent = base.logical_faces()[index];
-            let child = counts[index];
-            counts[index] += 1;
-            if child == 0 {
+            let bits = vertex_bits(tri.map(|i| vertices[i as usize]));
+            if counts[index] == 1 && bits == vertex_bits(base.points(face)) {
                 return parent;
             }
             let sheet = base.sheets()[index];
             let mut hash = CanonicalHasher::new("tier1 carve child");
             hash.field(&sheet.0.to_le_bytes());
             hash.field(&parent.0.to_le_bytes());
-            hash.field(&child.to_le_bytes());
+            for coordinate in bits.into_iter().flatten() {
+                hash.field(&coordinate.to_le_bytes());
+            }
             let digest = hash.finish();
             let mut id = LogicalFaceId(u64::from_le_bytes(core::array::from_fn(|index| {
                 digest[index]
@@ -367,16 +365,17 @@ pub(super) fn carve<V: SurfacePoint>(
     budget: CarveBudget,
 ) -> CarveResult<TileReplacement<V>> {
     let limit = budget.max_limbs;
-    let scene = Scene::new(base.profile(), obstacles, polygons, limit)?;
-    if !scene.active_on(base) {
-        return Ok(TileReplacement::Inherited(base.clone()));
-    }
+    let scene = Scene::new(base, sources, obstacles, polygons, limit)?;
     let max_faces = budget.max_output_faces.min(u32::MAX as usize / 3);
     let plans = sources
         .map(|sources| seams::plan(&scene, base, sources, max_faces, limit))
         .transpose()?
         .unwrap_or_default();
     let mut changed = plans.values().any(|plan| !plan.whole);
+    if !changed && !scene.active_on(base) {
+        return Ok(TileReplacement::Inherited(base.clone()));
+    }
+    let mut minimum_faces = 0usize;
     let mut work = Vec::new();
     for face in 0..base.triangles().len() as u32 {
         let parent = Parent::new(base.points(face).map(V::xyz), limit)?;
@@ -387,6 +386,12 @@ pub(super) fn carve<V: SurfacePoint>(
             budget.max_pieces_per_face,
             limit,
         )?;
+        for piece in &pieces {
+            minimum_faces = minimum_faces.saturating_add(piece.len() - 2);
+            if minimum_faces > max_faces {
+                return Err(CarveError::BudgetExceeded);
+            }
+        }
         changed |= cut;
         work.push(Work {
             parent,
@@ -417,7 +422,12 @@ pub(super) fn carve<V: SurfacePoint>(
             .chain(keep.iter().copied())
             .cloned();
         let remaining = max_faces - output.triangles.len();
-        let mesh = Mesh::new(&work.parent, &work.pieces, extra, remaining, limit)?;
+        let mut mesh = Mesh::new(&work.parent, &work.pieces, extra, remaining, limit)?;
+        mesh.simplify_boundary(
+            base.opposite()[face as usize].map(|edge| edge.is_none()),
+            &keep,
+            limit,
+        )?;
         output.append(base, face, work, &mesh, &plans, limit)?;
     }
     output.finish(base, &scene, &plans)

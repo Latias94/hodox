@@ -1,5 +1,7 @@
 //! Clean-slate Tier 1 carving in a tile's local frame.
 
+mod containment;
+pub(crate) use containment::contained;
 mod mesh;
 mod planar;
 mod rational;

@@ -411,12 +411,12 @@ impl<V: SurfacePoint> NavWorld<V> {
         }
         let mut masked = BTreeSet::new();
         let edited = !tx.obstacles.is_empty();
-        if !completing {
-            next.update_masks(tx.tick, tx.obstacles, &tiles, &mut masked)?;
-        }
         let seams_changed = next.seams != old.seams;
         if seams_changed {
-            next.revoke_stale_fragments(old);
+            next.refresh_seam_products(old, &mut tiles)?;
+        }
+        if !completing {
+            next.update_masks(tx.tick, tx.obstacles, &tiles, &mut masked)?;
         }
         if !tiles.is_empty() || seams_changed {
             next.validate_borders(old, &tiles)

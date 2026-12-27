@@ -100,19 +100,7 @@ pub(crate) fn canonical_point<V: SurfacePoint>(p: V) -> V {
 // Compute each minor independently. Subtracting a distant common vertex
 // first can round two distinct edges to the same vector.
 fn face_normal(points: [DVec3; 3]) -> DVec3 {
-    let [a, b, c] = points;
-    let scale = (b - a)
-        .to_array()
-        .into_iter()
-        .chain((c - a).to_array())
-        .map(f64::abs)
-        .fold(0., f64::max);
-    let minor = |project: fn(DVec3) -> DVec2| crate::math::normal_minor(points.map(project), scale);
-    let n = DVec3::new(
-        minor(|p| DVec2::new(p.y, p.z)),
-        minor(|p| DVec2::new(p.z, p.x)),
-        minor(|p| DVec2::new(p.x, p.y)),
-    );
+    let n = crate::math::normal_cofactors(points);
     n / n.x.abs().max(n.y.abs()).max(n.z.abs())
 }
 
