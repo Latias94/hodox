@@ -12,6 +12,8 @@ pub struct Bake3dSettings {
     /// Sampling, regions, contours, detail and area volumes. The input bounds,
     /// tiling mode and agent parameters are derived at bake time. For volumes,
     /// use Recast area 0 to block or 1..=64 for navigation areas 0..=63.
+    /// Blocking volumes always win. Later tags override earlier tags on
+    /// spans that survive blocking and radius erosion.
     pub builder: ConfigBuilder,
     /// Authoritative radius, height, climb and slope.
     pub profile: AgentProfile,
@@ -121,13 +123,16 @@ pub(crate) fn prepare(
             mesh.vertices.push(p.into())
         }
         mesh.indices.push([base, base + 1, base + 2].into());
-        mesh.area_types.push(AreaType::NOT_WALKABLE);
-    }
-    mesh.mark_walkable_triangles(b.walkable_slope_angle);
-    for (i, a) in mesh.area_types.iter_mut().enumerate() {
-        if a.is_walkable() {
-            *a = AreaType(1 + input.areas.as_ref().map_or(0, |v| v[i].index() as u8))
-        }
+        // Classify before rasterization. A binary32 cosine rounds to one
+        // for small positive slopes, excluding even horizontal triangles.
+        mesh.area_types
+            .push(if !walkable_3d(tri.map(|v| v.map(f64::from)), p) {
+                AreaType::NOT_WALKABLE
+            } else if let Some(areas) = &input.areas {
+                AreaType(1 + areas[i].index() as u8)
+            } else {
+                AreaType::DEFAULT_WALKABLE
+            });
     }
     if !mesh.area_types.iter().any(AreaType::is_walkable) {
         return Err(BakeError::EmptySurface);
@@ -204,11 +209,15 @@ pub(crate) fn pipeline(
     let mut compact = field
         .into_compact(c.walkable_height, c.walkable_climb)
         .map_err(|_| voxel("compact heightfield"))?;
+    for volume in c.area_volumes.iter().filter(|v| !v.area.is_walkable()) {
+        compact.mark_convex_poly_area(volume);
+    }
     if c.walkable_radius > 0 {
         compact.erode_walkable_area(c.walkable_radius)
     }
-    for volume in &c.area_volumes {
-        compact.mark_convex_poly_area(volume)
+    // Recast skips removed spans, so no tag can reopen a blocked cell.
+    for volume in c.area_volumes.iter().filter(|v| v.area.is_walkable()) {
+        compact.mark_convex_poly_area(volume);
     }
     if !compact.areas.iter().any(AreaType::is_walkable) {
         return Ok((compact, vec![]));

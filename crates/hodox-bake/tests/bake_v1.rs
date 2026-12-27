@@ -288,6 +288,7 @@ mod planar {
 
 #[cfg(feature = "3d-rerecast")]
 mod spatial {
+    mod volumes;
     use super::*;
     use hodox_cook::{CookedBundle3d, DVec3 as P};
     fn settings() -> Bake3dSettings {

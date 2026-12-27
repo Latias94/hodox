@@ -105,6 +105,23 @@ impl<'a, 'b> Sections<'a, 'b> {
     }
 }
 
+// alloc's B=6 tree has 11 key/value slots per node. Bound every node as
+// internal (12 child pointers), plus four words for the parent pointer,
+// parent index, length and padding. All wire types have alignment <= 8.
+// Insertions only split nodes. The root holds at least one entry and every
+// other node holds at least five, including immediately after a split.
+pub(crate) fn tree_bytes<T>(entries: usize) -> Result<usize> {
+    if entries == 0 {
+        return Ok(0);
+    }
+    let nodes = 1 + (entries - 1) / 5;
+    size_of::<T>()
+        .checked_mul(11)
+        .and_then(|slots| slots.checked_add(16 * size_of::<usize>()))
+        .and_then(|node| node.checked_mul(nodes))
+        .ok_or(WireError::Overflow.into())
+}
+
 pub(crate) struct Reader<'a, 'b> {
     bytes: &'a [u8],
     budget: &'b mut BinaryBudget,
@@ -120,22 +137,22 @@ impl<'a> Reader<'a, '_> {
     }
     // Charge decoded storage in addition to the frame, before allocating. The
     // minimum encoded size prevents a tiny body from requesting a huge reserve.
-    fn count<T: Wire>(&mut self, overhead: usize) -> Result<usize> {
+    fn count<T: Wire>(&mut self, storage: fn(usize) -> Result<usize>) -> Result<usize> {
         let n = self.len()?;
         let min = n.checked_mul(T::MIN_BYTES).ok_or(WireError::Overflow)?;
         if min > self.bytes.len() {
             return Err(WireError::Truncated.into());
         }
-        let stride = size_of::<T>()
-            .checked_add(overhead)
-            .ok_or(WireError::Overflow)?;
-        let bytes = n
-            .checked_mul(stride)
-            .filter(|v| *v <= isize::MAX as usize)
-            .ok_or(WireError::Overflow)?;
+        let bytes = storage(n)?;
         self.budget.charge(bytes as u64)?;
         Ok(n)
     }
+}
+
+fn vector_bytes<T>(n: usize) -> Result<usize> {
+    n.checked_mul(size_of::<T>())
+        .filter(|v| *v <= isize::MAX as usize)
+        .ok_or(WireError::Overflow.into())
 }
 
 pub(crate) trait Wire: Sized {
@@ -229,7 +246,7 @@ impl<T: Wire> Wire for Vec<T> {
         }
     }
     fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
-        let n = r.count::<T>(0)?;
+        let n = r.count::<T>(vector_bytes::<T>)?;
         let mut v = Vec::new();
         v.try_reserve_exact(n).map_err(|_| WireError::Overflow)?;
         for _ in 0..n {
@@ -248,7 +265,7 @@ impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
         }
     }
     fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
-        let n = r.count::<(K, V)>(32)?;
+        let n = r.count::<(K, V)>(tree_bytes::<(K, V)>)?;
         let mut map = Self::new();
         for _ in 0..n {
             let k = K::read(r)?;
@@ -267,7 +284,7 @@ impl Wire for String {
         out.extend_from_slice(self.as_bytes())
     }
     fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
-        let n = r.count::<u8>(0)?;
+        let n = r.count::<u8>(vector_bytes::<u8>)?;
         Ok(core::str::from_utf8(r.take(n)?)
             .map_err(|_| CookError::NonCanonical)?
             .into())

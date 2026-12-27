@@ -8,6 +8,9 @@ use hodox_cook::{CookedBundle3d, RawMesh3d, walkable_3d};
 use rerecast::{CompactHeightfield, Config, RegionId, TriMesh};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod heights;
+use heights::BorderSamples;
+
 type Point = [f64; 3];
 type Coord = [i32; 2];
 // Normal axis, grid plane and along-border tile coordinate.
@@ -25,6 +28,7 @@ struct Stitch {
     faces: Vec<([usize; 3], NavAreaId)>,
     lines: BTreeMap<Line, Vec<Border>>,
     splits: BTreeMap<[usize; 2], Vec<usize>>,
+    profiles: Vec<([usize; 2], BorderSamples)>,
 }
 
 fn bounds(grid: TileGridSpec, coord: Coord) -> [[f64; 2]; 2] {
@@ -63,11 +67,17 @@ fn tile_input(
     c.aabb.min.z = -pad;
     c.aabb.max.x = side + pad;
     c.aabb.max.z = side + pad;
-    let offset = [box_[0][0] as f32, box_[1][0] as f32];
+    let local_axis = |value: f32, axis: usize| {
+        let offset = (f64::from(value) - box_[axis][0]) as f32;
+        offset
+            .is_finite()
+            .then_some(offset)
+            .ok_or(BakeError::InvalidSettings)
+    };
     for volume in &mut c.area_volumes {
         for p in &mut volume.vertices {
-            p.x -= offset[0];
-            p.y -= offset[1];
+            p.x = local_axis(p.x, 0)?;
+            p.y = local_axis(p.y, 1)?;
         }
     }
     let mut local = TriMesh::default();
@@ -85,11 +95,8 @@ fn tile_input(
         }
         let base = local.vertices.len() as u32;
         for p in &mut points {
-            p.x = (f64::from(p.x) - box_[0][0]) as f32;
-            p.z = (f64::from(p.z) - box_[1][0]) as f32;
-            if !p.is_finite() {
-                return Err(BakeError::InvalidSettings);
-            }
+            p.x = local_axis(p.x, 0)?;
+            p.z = local_axis(p.z, 1)?;
         }
         local.vertices.extend(points);
         local.indices.push([base, base + 1, base + 2].into());
@@ -252,7 +259,9 @@ impl Stitch {
                         let signature = (index, samples);
                         if let Some((other, opposite)) = spans.remove(&signature) {
                             if opposite != edge.upper {
-                                joins.push(([prev, next], other))
+                                let profile =
+                                    BorderSamples::capture(samples, &planes[i..=j], [lo, x], k, c);
+                                joins.push(([prev, next], other, profile))
                             }
                         } else {
                             spans.insert(signature, ([prev, next], edge.upper));
@@ -271,12 +280,15 @@ impl Stitch {
         let mut parent: Vec<_> = (0..self.vertices.len()).collect();
         let mut connected = BTreeSet::new();
         let mut shared = BTreeSet::new();
-        for (a, b) in joins {
+        for (a, b, profile) in joins {
             if a.iter().zip(b).any(|(&i, j)| {
                 (self.vertices[i][1] - self.vertices[j][1]).abs() > f64::from(c.cell_height) * 2.
             }) {
                 continue;
             }
+            // Weld geometry for indexed connectivity only. Keep both
+            // reciprocal height channels before the union loses side identity.
+            self.profiles.push((a, profile));
             for [i, j] in [a, b] {
                 connected.insert([i.min(j), i.max(j)]);
                 shared.extend([i, j]);
@@ -381,7 +393,9 @@ impl Stitch {
             wall_clearance: s.wall_clearance,
             area_costs: s.area_costs,
         };
-        Ok(mesh.compile(grid)?)
+        let mut bundle = mesh.compile(grid)?;
+        heights::apply(&mut bundle, self.profiles, &parent)?;
+        Ok(bundle)
     }
 }
 fn root(parent: &mut [usize], mut i: usize) -> usize {

@@ -107,11 +107,7 @@ pub(crate) fn check_face(points: [[f64; 3]; 3], profile: AgentProfile, face: u32
     }
     let [a, b, c] = points;
     if a[1] != b[1] || a[1] != c[1] {
-        let minor = |i: usize, j: usize| {
-            let [a, b, c] = points.map(|p| DVec2::new(p[i], p[j]));
-            orient(a, b, c)
-        };
-        let n = DVec3::new(minor(1, 2), -det, minor(0, 1));
+        let n = orientation::normal(points);
         let n = n / n.x.abs().max(n.y.abs()).max(n.z.abs());
         let limit = profile.max_slope_rad().min(core::f64::consts::FRAC_PI_2);
         if !n.is_finite() || exceeds_slope(n, limit, f64::from(verim::sin_cos(limit as f32).1)) {
@@ -224,144 +220,8 @@ fn sanitize<const D: usize>(mesh: &mut RawMesh<D>) -> Result<Vec<SurfaceSheetId>
         .collect())
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Vertex {
-    p: [f64; 3],
-    source: u64,
-}
-#[derive(Default)]
-struct Cuts {
-    // A shared source edge may be visited in opposite directions and after
-    // different earlier cuts. Always interpolate on the unsplit source edge.
-    edges: BTreeMap<(u64, usize, i32), Vertex>,
-    corners: BTreeMap<(u64, i32), Vertex>,
-}
-impl Cuts {
-    fn intersect<const D: usize>(
-        &mut self,
-        vertices: &[[f64; D]],
-        mut ends: [Vertex; 2],
-        axis: usize,
-        index: i32,
-        line: f64,
-    ) -> Result<Vertex> {
-        let source = common_edge(ends[0].source, ends[1].source).unwrap_or(u64::MAX);
-        let slot = if source != u64::MAX {
-            ends = [(source >> 32) as u32, source as u32].map(|v| Vertex {
-                p: xyz(vertices[v as usize]),
-                source,
-            });
-            self.edges.entry((source, axis, index))
-        } else {
-            // The second sweep intersects the first sweep's vertical cuts.
-            return match self.corners.entry((ends[0].p[0].to_bits(), index)) {
-                alloc::collections::btree_map::Entry::Occupied(e) => Ok(*e.get()),
-                alloc::collections::btree_map::Entry::Vacant(e) => {
-                    Ok(*e.insert(interpolate(ends, axis, line, source)?))
-                }
-            };
-        };
-        match slot {
-            alloc::collections::btree_map::Entry::Occupied(e) => Ok(*e.get()),
-            alloc::collections::btree_map::Entry::Vacant(e) => {
-                Ok(*e.insert(interpolate(ends, axis, line, source)?))
-            }
-        }
-    }
-}
-fn interpolate([a, b]: [Vertex; 2], axis: usize, line: f64, source: u64) -> Result<Vertex> {
-    let k = axis * 2;
-    let (a, b) = if (line - a.p[k]).abs() <= (line - b.p[k]).abs() {
-        (a.p, b.p)
-    } else {
-        (b.p, a.p)
-    };
-    // Solve the affine equation relative to the tentative cut. The exact
-    // orientation fallback recovers the residual even when the products
-    // cancel at a grid corner. Never snap by a distance tolerance.
-    let span = b[k] - a[k];
-    if !span.is_finite() || span == 0. {
-        return Err(CookError::InvalidGeometry);
-    }
-    let t = (line - a[k]) / span;
-    let mut p = a;
-    for i in 0..3 {
-        if i == k {
-            p[i] = line;
-            continue;
-        }
-        if a[i] == b[i] {
-            continue;
-        }
-        let estimate = a[i] + (b[i] - a[i]) * t;
-        if !estimate.is_finite() {
-            return Err(CookError::InvalidGeometry);
-        }
-        let residual = orient(
-            DVec2::new(a[k], a[i]),
-            DVec2::new(b[k], b[i]),
-            DVec2::new(line, estimate),
-        );
-        p[i] = zero(estimate - residual / span);
-    }
-    if !p.into_iter().all(finite) {
-        return Err(CookError::InvalidGeometry);
-    }
-    Ok(Vertex { p, source })
-}
-// Sutherland-Hodgman with two output lists. An on-plane endpoint is copied
-// directly. A strict crossing generates one shared intersection.
-fn strips<const D: usize>(
-    vertices: &[[f64; D]],
-    grid: TileGridSpec,
-    cuts: &mut Cuts,
-    mut poly: Vec<Vertex>,
-    axis: usize,
-) -> Result<Vec<(i32, Vec<Vertex>)>> {
-    let k = axis * 2;
-    let min = poly.iter().map(|v| v.p[k]).fold(f64::INFINITY, f64::min);
-    let max = poly
-        .iter()
-        .map(|v| v.p[k])
-        .fold(f64::NEG_INFINITY, f64::max);
-    if max > grid.plane(axis, i64::from(i32::MAX) + 1) {
-        return Err(CookError::InvalidGeometry);
-    }
-    let mut i = grid.locate(axis, min)?;
-    let mut result = Vec::new();
-    loop {
-        let line = grid.plane(axis, i64::from(i) + 1);
-        if !line.is_finite() || line <= grid.plane(axis, i64::from(i)) {
-            return Err(CookError::InvalidGeometry);
-        }
-        if max <= line {
-            result.push((i, poly));
-            break;
-        }
-        let next = i.checked_add(1).ok_or(CookError::InvalidGeometry)?;
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        for n in 0..poly.len() {
-            let a = poly[n];
-            let b = poly[(n + 1) % poly.len()];
-            if a.p[k] <= line {
-                left.push(a)
-            }
-            if a.p[k] >= line {
-                right.push(a)
-            }
-            if a.p[k].min(b.p[k]) < line && line < a.p[k].max(b.p[k]) {
-                let cut = cuts.intersect(vertices, [a, b], axis, next, line)?;
-                left.push(cut);
-                right.push(cut);
-            }
-        }
-        result.push((i, left));
-        poly = right;
-        i = next;
-    }
-    Ok(result)
-}
+mod clip;
+use clip::{Cuts, Vertex, strips};
 
 #[derive(Default)]
 struct Builder<const D: usize> {
@@ -380,7 +240,11 @@ impl<const D: usize> Builder<D> {
         face: u32,
         sheet: SurfaceSheetId,
         area_id: NavAreaId,
+        balance: &mut orientation::Accumulator,
     ) -> Result<()> {
+        if poly.len() < 3 {
+            return Err(CookError::InvalidGeometry);
+        }
         let first = poly
             .iter()
             .enumerate()
@@ -391,12 +255,12 @@ impl<const D: usize> Builder<D> {
         for pair in poly[1..].windows(2) {
             let tri = [poly[0], pair[0], pair[1]];
             let det = area(tri.map(|v| v.p));
-            if det == 0. {
-                continue;
-            }
-            if !det.is_finite() || det < 0. {
+            // Strict cuts of a convex triangle only produce live fans.
+            // A zero here means distinct exact vertices collapsed in f64.
+            if !det.is_finite() || det <= 0. {
                 return Err(CookError::InvalidGeometry);
             }
+            balance.add(tri.map(|v| plane(v.p)));
             let mut indices = [0; 3];
             for (idx, v) in indices.iter_mut().zip(tri) {
                 let key = (
@@ -451,6 +315,8 @@ impl<const D: usize> RawMesh<D> {
         let mut cuts = Cuts::default();
         for (face, t) in self.triangles.iter().enumerate() {
             cuts.corners.clear();
+            let parent = t.map(|i| plane(xyz(self.vertices[i as usize])));
+            let mut balance = orientation::Accumulator::new(parent);
             let poly = t
                 .iter()
                 .map(|&i| Vertex {
@@ -465,13 +331,16 @@ impl<const D: usize> RawMesh<D> {
                         face as u32,
                         sheets[face],
                         self.areas[face],
+                        &mut balance,
                     )?;
                 }
+            }
+            if !balance.conserved(parent) {
+                return Err(CookError::InvalidGeometry);
             }
         }
         let tiles = builders
             .into_iter()
-            .filter(|(_, b)| !b.triangles.is_empty())
             .map(|(coord, b)| {
                 (
                     TileKey {

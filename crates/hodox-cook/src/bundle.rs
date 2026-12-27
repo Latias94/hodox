@@ -1,14 +1,6 @@
 //! HODXBN v1. IDs are logical keys. Section 6 contains only removable symbols.
-use crate::{
-    BinaryBudget, BinaryLimits, CookError, TileGridSpec,
-    codec::*,
-    slicer::{check_face, common_edge, edge_id, xyz},
-};
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    string::String,
-    vec::Vec,
-};
+use crate::{BinaryBudget, BinaryLimits, CookError, TileGridSpec, codec::*};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use hodox::{
     filter::*, identity::*, math::is_canonical_finite_f64 as finite, seam::*, wire::WireProtocol,
 };
@@ -303,204 +295,10 @@ pub type CookedBundle2d = CookedBundle<2>;
 /// HODXBN spatial asset.
 pub type CookedBundle3d = CookedBundle<3>;
 
-type HalfEdge = (TileKey, (u32, u8));
-impl<const D: usize> CookedTile<D> {
-    fn validate(
-        &self,
-        profile: AgentProfile,
-        bounds: [[f64; 2]; 2],
-        key: TileKey,
-        unverified: &mut BTreeSet<HalfEdge>,
-    ) -> Result<()> {
-        let n = self.triangles.len();
-        if n == 0
-            || n > u32::MAX as usize / 3
-            || self.vertices.len() > u32::MAX as usize
-            || self.vertices.len() != self.vertex_sources.len()
-            || [
-                self.sheets.len(),
-                self.logical_faces.len(),
-                self.areas.len(),
-            ] != [n; 3]
-            || !self.area_costs.iter().all(|&x| finite(x) && x > 0.)
-        {
-            return Err(CookError::InvalidGeometry);
-        }
-        for (&point, &source) in self.vertices.iter().zip(&self.vertex_sources) {
-            let p = xyz(point);
-            if !p.into_iter().all(finite)
-                || (0..2).any(|i| p[i * 2] < bounds[i][0] || p[i * 2] > bounds[i][1])
-                || source >> 32 > u64::from(source as u32)
-            {
-                return Err(CookError::InvalidGeometry);
-            }
-        }
-        for (f, t) in self.triangles.iter().enumerate() {
-            if t.iter().any(|&v| v as usize >= self.vertices.len()) {
-                return Err(CookError::InvalidReference);
-            }
-            if check_face(t.map(|v| xyz(self.vertices[v as usize])), profile, f as u32)? < 0. {
-                return Err(CookError::NonCanonical);
-            }
-        }
-        // Reuse one bounded index array for both uniqueness checks. Only
-        // endpoints requested by the seam directory need cross-tile storage.
-        let mut order = Vec::new();
-        let count = n.checked_mul(3).ok_or(hodox::wire::WireError::Overflow)?;
-        order
-            .try_reserve_exact(count)
-            .map_err(|_| hodox::wire::WireError::Overflow)?;
-        order.extend(0..n as u32);
-        let logical = |&i: &u32| (self.sheets[i as usize], self.logical_faces[i as usize]);
-        order.sort_unstable_by_key(logical);
-        if order.windows(2).any(|w| logical(&w[0]) == logical(&w[1])) {
-            return Err(CookError::InvalidReference);
-        }
-        order.clear();
-        order.extend(0..count as u32);
-        let ends = |i: u32| {
-            let t = self.triangles[(i / 3) as usize];
-            let side = (i % 3) as usize;
-            [t[side], t[(side + 1) % 3]]
-        };
-        let undirected = |&i: &u32| {
-            let [a, b] = ends(i);
-            edge_id(a, b)
-        };
-        order.sort_unstable_by_key(undirected);
-        for group in order.chunk_by(|a, b| undirected(a) == undirected(b)) {
-            match *group {
-                [i] => {
-                    unverified.remove(&(key, (i / 3, (i % 3) as u8)));
-                }
-                [i, j]
-                    if ends(i)[0] == ends(j)[1]
-                        && self.sheets[(i / 3) as usize] == self.sheets[(j / 3) as usize] => {}
-                _ => return Err(CookError::NonManifoldEdge(ends(group[0]))),
-            }
-        }
-        Ok(())
-    }
-}
-struct Endpoint {
-    points: [[f64; 3]; 2],
-    parent: u64,
-    source: Option<u64>,
-    profile: u32,
-}
+mod validation;
+use validation::HalfEdge;
+
 impl<const D: usize> CookedBundle<D> {
-    /// Check geometry, manifold topology, source lineage and every reference.
-    pub fn validate(&self) -> Result<()> {
-        self.grid.validate()?;
-        if !matches!(D, 2 | 3)
-            || self.profiles.is_empty()
-            || self.tiles.is_empty()
-            || !self.profiles.windows(2).all(|p| p[0].key() < p[1].key())
-        {
-            return Err(CookError::NonCanonical);
-        }
-        let mut unverified = BTreeSet::new();
-        for b in self.seams.values() {
-            if !unverified.insert((b.tile_a, b.edge_a)) || !unverified.insert((b.tile_b, b.edge_b))
-            {
-                return Err(CookError::InvalidSeam);
-            }
-        }
-        for (&key, tile) in &self.tiles {
-            let p = self
-                .profiles
-                .get(tile.profile_index as usize)
-                .ok_or(CookError::InvalidReference)?;
-            tile.validate(
-                p.profile,
-                self.grid.bounds(key.coord)?,
-                key,
-                &mut unverified,
-            )?;
-        }
-        if !unverified.is_empty() {
-            return Err(CookError::InvalidSeam);
-        }
-        for (&id, b) in &self.seams {
-            let seam = &b.seam;
-            let [lo, hi] = seam.interval;
-            if id != seam.border
-                || b.tile_a >= b.tile_b
-                || b.tile_a.island != b.tile_b.island
-                || !finite(lo)
-                || !finite(hi)
-                || lo == hi
-                || !(0.0..=1.).contains(&lo)
-                || !(0.0..=1.).contains(&hi)
-            {
-                return Err(CookError::InvalidSeam);
-            }
-            let x = b.tile_a.coord;
-            let y = b.tile_b.coord;
-            if u64::from(x.0.abs_diff(y.0)) + u64::from(x.1.abs_diff(y.1)) != 1 {
-                return Err(CookError::InvalidSeam);
-            }
-            // Both endpoints were proved to be boundary half-edges above.
-            let endpoint = |key, edge: (u32, u8)| -> Result<Endpoint> {
-                let tile = &self.tiles[&key];
-                let f = edge.0 as usize;
-                let s = edge.1 as usize;
-                if tile.sheets[f] != seam.sheet {
-                    return Err(CookError::InvalidSeam);
-                }
-                let pair = [s, (s + 1) % 3].map(|i| tile.triangles[f][i] as usize);
-                let [u, v] = pair.map(|i| tile.vertex_sources[i]);
-                Ok(Endpoint {
-                    points: pair.map(|i| xyz(tile.vertices[i])),
-                    parent: tile.logical_faces[f].0 as u32 as u64,
-                    source: common_edge(u, v),
-                    profile: tile.profile_index,
-                })
-            };
-            let a = endpoint(b.tile_a, b.edge_a)?;
-            let mut c = endpoint(b.tile_b, b.edge_b)?;
-            c.points.reverse();
-            if a.profile != c.profile {
-                return Err(CookError::InvalidSeam);
-            }
-            for i in 0..2 {
-                let p = a.points[i];
-                let q = c.points[i];
-                let t = i as f64;
-                if p[0] != q[0]
-                    || p[2] != q[2]
-                    || seam.outgoing.height(t) != Some(p[1])
-                    || seam.incoming.height(t) != Some(q[1])
-                {
-                    return Err(CookError::InvalidSeam);
-                }
-            }
-            let valid = match seam.provenance {
-                SeamProvenance::SharedSourceEdge(e) => {
-                    a.parent != c.parent
-                        && a.source == Some(e)
-                        && c.source == Some(e)
-                        && a.points == c.points
-                }
-                SeamProvenance::ContinuousSourceFace(f) => {
-                    a.parent == f
-                        && c.parent == f
-                        && a.source.is_none()
-                        && c.source.is_none()
-                        && a.points == c.points
-                }
-                SeamProvenance::ExplicitBorderContract(_) => true,
-                SeamProvenance::None => false,
-            };
-            if !valid {
-                return Err(CookError::InvalidSeam);
-            }
-        }
-        for link in self.links.values() {
-            link.validate(D as u8)?
-        }
-        Ok(())
-    }
     fn bytes(&self, debug: bool) -> Vec<u8> {
         let mut f = Frame::default();
         let symbols = self.debug_symbols.as_ref().filter(|_| debug);
@@ -550,11 +348,12 @@ impl<const D: usize> CookedBundle<D> {
         f.finish()?;
         // Charge validation scratch before allocating the edge index and
         // the two outstanding half-edge references per seam.
-        let mut scratch = result
+        let endpoints = result
             .seams
             .len()
-            .checked_mul(2 * (size_of::<HalfEdge>() + 32))
+            .checked_mul(2)
             .ok_or(hodox::wire::WireError::Overflow)?;
+        let mut scratch = tree_bytes::<HalfEdge>(endpoints)?;
         for tile in result.tiles.values() {
             scratch = tile
                 .triangles
@@ -566,5 +365,71 @@ impl<const D: usize> CookedBundle<D> {
         budget.charge(scratch as u64)?;
         result.validate()?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RawMesh2d;
+    use alloc::vec;
+
+    fn bundle(shared: bool) -> CookedBundle2d {
+        let (vertices, triangles) = if shared {
+            (
+                vec![[1., 0.], [1., 1.], [0., 0.], [2., 0.]],
+                vec![[0, 1, 2], [0, 3, 1]],
+            )
+        } else {
+            (vec![[0., 0.], [2., 0.], [0., 1.]], vec![[0, 1, 2]])
+        };
+        RawMesh2d {
+            vertices,
+            areas: vec![NavAreaId::new(0).unwrap(); triangles.len()],
+            triangles,
+            area_costs: [1.; AREA_COUNT],
+            profile: AgentProfile::new(0.1, 1.8, 0.4, 1.).unwrap(),
+            wall_clearance: WallClearanceConvention::SolidBoundary,
+        }
+        .compile(TileGridSpec {
+            origin: [0.; 2],
+            tile_size: 1.,
+        })
+        .unwrap()
+    }
+
+    fn invalid(b: &CookedBundle2d) {
+        assert_eq!(b.validate(), Err(CookError::InvalidSeam));
+        assert_eq!(b.encode(), Err(CookError::InvalidSeam));
+        // Bypass encode's validation to exercise the actual wire reader.
+        assert_eq!(
+            CookedBundle2d::decode(&b.bytes(false)),
+            Err(CookError::InvalidSeam)
+        );
+    }
+
+    #[test]
+    fn missing_continuous_face_cut_is_invalid() {
+        let mut b = bundle(false);
+        assert_eq!(b.seams.len(), 1);
+        b.seams.clear();
+        invalid(&b);
+    }
+
+    #[test]
+    fn source_witnesses_match_each_directed_endpoint() {
+        for shared in [true, false] {
+            let mut b = bundle(shared);
+            let s = &b.seams[&0];
+            let tile = b.tiles.get_mut(&s.tile_b).unwrap();
+            let edge = s.edge_b.1 as usize;
+            let t = tile.triangles[s.edge_b.0 as usize];
+            tile.vertex_sources
+                .swap(t[edge] as usize, t[(edge + 1) % 3] as usize);
+            invalid(&b);
+            b.seams.get_mut(&0).unwrap().seam.provenance =
+                SeamProvenance::ExplicitBorderContract(7);
+            assert_eq!(CookedBundle2d::decode(&b.encode().unwrap()).unwrap(), b);
+        }
     }
 }
