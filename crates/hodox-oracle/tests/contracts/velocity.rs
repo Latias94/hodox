@@ -98,6 +98,19 @@ fn avoid_inflates_walls_once_and_checks_height_spans() {
     assert_eq!(check(w), AvoidOutcome::Feasible(Vec2::new(1.0, 0.0)));
 }
 
+fn min_distance_over_horizon(p_a: Vec2, v_a: Vec2, p_b: Vec2, v_b: Vec2, horizon: f64) -> f64 {
+    let dp = verim::DVec2::from(p_b) - verim::DVec2::from(p_a);
+    let dv = verim::DVec2::from(v_b) - verim::DVec2::from(v_a);
+    let dv_sq = dv.dot(dv);
+    let t = if dv_sq > 0.0 {
+        (-dp.dot(dv) / dv_sq).clamp(0.0, horizon)
+    } else {
+        0.0
+    };
+    let sep = dp + dv * t;
+    verim::sqrt_f64(sep.dot(sep))
+}
+
 #[test]
 fn invalid_input_fails_before_output_and_neighbors_are_never_truncated() {
     let mut scratch = AvoidScratch::with_batch_capacities(2, 129, 1);
@@ -133,14 +146,27 @@ fn invalid_input_fails_before_output_and_neighbors_are_never_truncated() {
         solve_orca_batch(&[a], &obstacles, &[], PARAMS, &mut scratch, &mut out).unwrap();
     });
     assert_eq!(counts.count_total, 0);
-    // The 129th fast incoming obstacle must not be truncated: agent must steer away from preferred (1, 0).
-    match out[0] {
-        AvoidOutcome::Feasible(v) => assert!(
-            (v - Vec2::new(1.0, 0.0)).length() > 0.5,
-            "expected evasion from 129th obstacle, got {v:?}"
-        ),
-        AvoidOutcome::Infeasible { .. } => {}
-    }
+    // The 129th fast incoming obstacle has a feasible evasion within max_speed=2 and must not collide.
+    let AvoidOutcome::Feasible(vel) = out[0] else {
+        panic!(
+            "expected feasible evasion for 129th obstacle, got {:?}",
+            out[0]
+        );
+    };
+    assert!(
+        verim::DVec2::from(vel).length_squared() <= f64::from(a.max_speed) * f64::from(a.max_speed)
+    );
+    let min_sep = min_distance_over_horizon(
+        a.position,
+        vel,
+        obstacles[128].position,
+        obstacles[128].velocity,
+        f64::from(PARAMS.horizon),
+    );
+    assert!(
+        min_sep >= f64::from(a.radius + obstacles[128].radius),
+        "expected collision-free clearance >= 1.0, got {min_sep} for vel {vel:?}"
+    );
 }
 
 #[test]
@@ -157,9 +183,21 @@ fn candidate_checks_are_independent_of_batch_order() {
         solve_orca_batch(&[a, b, c], &[], &[], PARAMS, &mut scratch, &mut out).unwrap();
     });
     assert_eq!(counts.count_total, 0);
-    // Head-on reciprocal agents steer apart feasibly (not stuck on preferred collision course).
-    assert!(matches!(out[0], AvoidOutcome::Feasible(v) if v.x < 1.0 || v.y.abs() > 1e-4));
-    assert!(matches!(out[1], AvoidOutcome::Feasible(v) if v.x > -1.0 || v.y.abs() > 1e-4));
+    let (AvoidOutcome::Feasible(va), AvoidOutcome::Feasible(vb)) = (out[0], out[1]) else {
+        panic!("expected feasible reciprocal pair, got {:?}", &out[..2]);
+    };
+    assert!(
+        verim::DVec2::from(va).length_squared() <= f64::from(a.max_speed) * f64::from(a.max_speed)
+    );
+    assert!(
+        verim::DVec2::from(vb).length_squared() <= f64::from(b.max_speed) * f64::from(b.max_speed)
+    );
+    let pair_sep =
+        min_distance_over_horizon(a.position, va, b.position, vb, f64::from(PARAMS.horizon));
+    assert!(
+        pair_sep >= f64::from(a.radius + b.radius),
+        "reciprocal pair collided over horizon: min_sep={pair_sep}, va={va:?}, vb={vb:?}"
+    );
     assert_eq!(out[2], AvoidOutcome::Feasible(Vec2::new(0.25, 0.0)));
     let expected = [out[2], out[1], out[0]];
     let counts_rev = allocation_counter::measure(|| {
