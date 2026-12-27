@@ -6,6 +6,7 @@ mod m1a_surface;
 mod m1b_search;
 mod m2_dynamic;
 mod m3_islands;
+mod m4_carve;
 mod simulation;
 mod velocity;
 mod wire;

@@ -1,0 +1,243 @@
+use super::{
+    CarveError, CarveResult,
+    planar::{self, Line, Point, Polygon},
+    scene::Parent,
+};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
+use verim::DVec2;
+
+pub(super) struct Mesh {
+    pub points: Vec<Point>,
+    pub incidence: Vec<u8>,
+    pub triangles: Vec<[usize; 3]>,
+}
+
+fn sign(a: &Point, b: &Point, c: &Point, limit: usize) -> CarveResult<i8> {
+    Ok(Line::side(a, b, limit)?.at(c, limit)?.sign())
+}
+
+fn order_along<'a>(
+    from: &Point,
+    to: &Point,
+    points: impl Iterator<Item = &'a Point>,
+    limit: usize,
+) -> CarveResult<Vec<&'a Point>> {
+    let axis = usize::from(from[0] == to[0]);
+    let forward = from[axis].compare(&to[axis], limit)?;
+    let line = Line::side(from, to, limit)?;
+    let mut split: Vec<&Point> = Vec::new();
+    for candidate in points {
+        if candidate == to
+            || !planar::between(&candidate[axis], &from[axis], &to[axis], limit)?
+            || line.at(candidate, limit)?.sign() != 0
+        {
+            continue;
+        }
+        let (mut start, mut end) = (0, split.len());
+        while start < end {
+            let mid = start + (end - start) / 2;
+            if split[mid][axis].compare(&candidate[axis], limit)? == forward {
+                start = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+        split.insert(start, candidate);
+    }
+    Ok(split)
+}
+
+fn triangulate(
+    points: &[Point],
+    mut ring: Vec<usize>,
+    triangles: &mut Vec<[usize; 3]>,
+    max_faces: usize,
+    limit: usize,
+) -> CarveResult<()> {
+    if ring.len() < 3 {
+        return Err(CarveError::PrecisionLoss);
+    }
+    if triangles.len().saturating_add(ring.len() - 2) > max_faces {
+        return Err(CarveError::BudgetExceeded);
+    }
+    while ring.len() > 3 {
+        let len = ring.len();
+        let mut ear = None;
+        let mut apex = None;
+        for (index, &vertex) in ring.iter().enumerate() {
+            let left = ring[(index + len - 1) % len];
+            let right = ring[(index + 1) % len];
+            let [a, b, c] = [left, vertex, right].map(|i| &points[i]);
+            if sign(a, b, c, limit)? <= 0 {
+                continue;
+            }
+            let mut all_on_chord = true;
+            let mut blocks = false;
+            for &other in &ring {
+                if other == left || other == vertex || other == right {
+                    continue;
+                }
+                let side = sign(c, a, &points[other], limit)?;
+                if side != 0 {
+                    all_on_chord = false;
+                }
+                if side >= 0 {
+                    blocks = true;
+                }
+            }
+            if !blocks {
+                ear = Some((index, [left, vertex, right]));
+                break;
+            }
+            if all_on_chord {
+                apex = Some(index);
+            }
+        }
+        if let Some((index, triangle)) = ear {
+            triangles.push(triangle);
+            ring.remove(index);
+            continue;
+        }
+        if let Some(index) = apex {
+            let vertex = ring[index];
+            for step in 1..(len - 1) {
+                let first = ring[(index + step) % len];
+                let second = ring[(index + step + 1) % len];
+                if sign(&points[vertex], &points[first], &points[second], limit)? <= 0 {
+                    return Err(CarveError::PrecisionLoss);
+                }
+                triangles.push([vertex, first, second]);
+            }
+            return Ok(());
+        }
+        return Err(CarveError::PrecisionLoss);
+    }
+    let [a, b, c] = <[usize; 3]>::try_from(ring).map_err(|_| CarveError::PrecisionLoss)?;
+    if sign(&points[a], &points[b], &points[c], limit)? <= 0 {
+        return Err(CarveError::PrecisionLoss);
+    }
+    triangles.push([a, b, c]);
+    Ok(())
+}
+
+impl Mesh {
+    pub(super) fn new(
+        parent: &Parent,
+        pieces: &[Polygon],
+        extra_points: impl Iterator<Item = Point>,
+        max_faces: usize,
+        limit: usize,
+    ) -> CarveResult<Self> {
+        let unique: BTreeSet<_> = pieces
+            .iter()
+            .flatten()
+            .cloned()
+            .chain(extra_points)
+            .collect();
+        let indices: BTreeMap<_, _> = unique
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (point, index))
+            .collect();
+        let points: Vec<_> = unique.iter().cloned().collect();
+        let incidence = points
+            .iter()
+            .map(|point| parent.incident(point, limit))
+            .collect::<CarveResult<_>>()?;
+        let mut triangles = Vec::new();
+        for piece in pieces {
+            let mut ring = Vec::new();
+            for (from, to) in piece.iter().zip(piece.iter().cycle().skip(1)) {
+                for split in order_along(from, to, unique.iter(), limit)? {
+                    ring.push(indices[split]);
+                }
+            }
+            if ring.len() < 3 {
+                return Err(CarveError::PrecisionLoss);
+            }
+            triangulate(&points, ring, &mut triangles, max_faces, limit)?;
+        }
+        Ok(Self {
+            points,
+            incidence,
+            triangles,
+        })
+    }
+
+    pub(super) fn source_side(&self, [a, b]: [usize; 2]) -> Option<u8> {
+        let shared = self.incidence[a] & self.incidence[b];
+        (shared.count_ones() == 1).then_some(shared.trailing_zeros() as u8)
+    }
+
+    pub(super) fn boundary(&self) -> CarveResult<Vec<[usize; 2]>> {
+        let mut edges = BTreeMap::new();
+        for &triangle in &self.triangles {
+            for [a, b] in triangle_edges(triangle) {
+                let key = [a.min(b), a.max(b)];
+                match edges.entry(key) {
+                    alloc::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(Some([a, b]));
+                    }
+                    alloc::collections::btree_map::Entry::Occupied(mut entry)
+                        if *entry.get() == Some([b, a]) =>
+                    {
+                        entry.insert(None);
+                    }
+                    _ => return Err(CarveError::PrecisionLoss),
+                }
+            }
+        }
+        Ok(edges.into_values().flatten().collect())
+    }
+
+    pub(super) fn check_boundary(&self, rounded: &[Option<DVec2>]) -> CarveResult<()> {
+        let bounds = self.boundary()?;
+        for (index, first) in bounds.iter().enumerate() {
+            for second in &bounds[index + 1..] {
+                if first.iter().any(|a| second.contains(a)) {
+                    continue;
+                }
+                let [Some(a), Some(b)] = first.map(|vertex| rounded[vertex]) else {
+                    return Err(CarveError::PrecisionLoss);
+                };
+                let [Some(c), Some(d)] = second.map(|vertex| rounded[vertex]) else {
+                    return Err(CarveError::PrecisionLoss);
+                };
+                if !planar::box_contact([a.min(b), a.max(b)], [c.min(d), c.max(d)]) {
+                    continue;
+                }
+                let orient = crate::math::orient;
+                let (ac, ad, ca, cb) = (
+                    orient(a, b, c),
+                    orient(a, b, d),
+                    orient(c, d, a),
+                    orient(c, d, b),
+                );
+                let crosses = |u: f64, v: f64| u > 0. && v < 0. || u < 0. && v > 0.;
+                let interior_touch = |side: f64, point: DVec2, from: DVec2, to: DVec2| {
+                    side == 0.
+                        && point != from
+                        && point != to
+                        && point.min(from.min(to)) == from.min(to)
+                        && point.max(from.max(to)) == from.max(to)
+                };
+                if crosses(ac, ad) && crosses(ca, cb)
+                    || interior_touch(ac, c, a, b)
+                    || interior_touch(ad, d, a, b)
+                    || interior_touch(ca, a, c, d)
+                    || interior_touch(cb, b, c, d)
+                {
+                    return Err(CarveError::PrecisionLoss);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn triangle_edges<T: Copy>([a, b, c]: [T; 3]) -> [[T; 2]; 3] {
+    [[a, b], [b, c], [c, a]]
+}

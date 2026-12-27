@@ -5,6 +5,10 @@
 
 extern crate alloc;
 
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub mod carve;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub use carve::*;
 pub mod cow;
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub mod dynamic;
