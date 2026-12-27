@@ -14,3 +14,12 @@ pub mod seam;
 pub mod wire;
 
 pub use query::*;
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub mod link;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub mod spatial;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub mod surface;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub use {link::*, surface::*};

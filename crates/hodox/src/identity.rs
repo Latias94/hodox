@@ -32,7 +32,7 @@ id!(AdmissionRevision, u64, "Revision of traversal rules.");
 pub struct TileCoord(pub i32, pub i32);
 
 /// Lexicographic key for save rebinding and deterministic search ties.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SurfaceKey {
     /// Source island.
     pub island: IslandId,

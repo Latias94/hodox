@@ -37,3 +37,8 @@ pub fn orient2d_i128(a: [i64; 2], b: [i64; 2], c: [i64; 2]) -> Option<i128> {
         .checked_mul(delta(c, 1))?
         .checked_sub(delta(b, 1).checked_mul(delta(c, 0))?)
 }
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+mod orientation;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub(crate) use orientation::orient;

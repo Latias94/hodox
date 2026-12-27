@@ -1,0 +1,110 @@
+use super::scratch::Queue;
+use super::*;
+use crate::math::sqrt_f64;
+use SearchOutcome::*;
+
+struct SplitMix64(u64);
+impl SplitMix64 {
+    fn unit(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+impl<V: SurfacePoint> NavQuery<'_, V> {
+    fn reachable(
+        &self,
+        start: V,
+        f: &NavQueryFilter,
+        mut budget: QueryBudget,
+        queue: &mut Queue<SurfaceKey>,
+    ) -> Result<(), SearchOutcome> {
+        queue.clear();
+        let root = &self.0.root;
+        let key = root.anchor(start, f).ok_or(Unknown)?.key;
+        queue.add(key, None)?;
+        let mut i = 0;
+        while let Some(&(key, _)) = queue.items.get(i) {
+            budget.charge()?;
+            for edge in root.transitions(key, f) {
+                queue.add(edge.key.0, None)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+    /// Sample a reachable triangle by projected area, then sample uniformly in it.
+    pub fn sample_reachable(
+        &self,
+        start: V,
+        filter: impl Borrow<NavQueryFilter>,
+        seed: u64,
+        budget: QueryBudget,
+        scratch: &mut QueryScratch,
+    ) -> Result<Option<SurfaceProjection<V>>, SearchOutcome> {
+        let queue = &mut scratch.samples;
+        self.reachable(start, filter.borrow(), budget, queue)?;
+        let mut rng = SplitMix64(seed);
+        let mut chosen = None;
+        let mut total = 0.;
+        for &(key, _) in &queue.items {
+            let tile = &self.0.root.tiles[&key.tile];
+            let area = tile.triangle_areas()[key.face.0 as usize];
+            total += area;
+            if rng.unit() * total < area {
+                chosen = Some(key);
+            }
+        }
+        let Some(key) = chosen else {
+            return Ok(None);
+        };
+        let tile = &self.0.root.tiles[&key.tile];
+        let face = key.face.0 as u32;
+        let [a, b, c] = tile.points(face).map(V::xyz);
+        let s = sqrt_f64(rng.unit());
+        let t = rng.unit();
+        let point = V::from_xyz(a * (1. - s) + b * (s * (1. - t)) + c * (s * t));
+        let slot = self
+            .0
+            .root
+            .tiles
+            .keys()
+            .position(|&k| k == key.tile)
+            .unwrap();
+        Ok(Some(SurfaceProjection {
+            key,
+            poly: self.0.bind(slot as u32, face),
+            point,
+            distance_squared: 0.,
+            area: tile.areas()[face as usize],
+        }))
+    }
+    /// Smallest eligible logical face outside the directed reachability set.
+    pub fn find_first_unreachable_face(
+        &self,
+        start: V,
+        filter: impl Borrow<NavQueryFilter>,
+        scratch: &mut QueryScratch,
+    ) -> Result<Option<SurfaceKey>, SearchOutcome> {
+        let f = filter.borrow();
+        let q = &mut scratch.samples;
+        self.reachable(start, f, QueryBudget(u32::MAX), q)?;
+        let root = &self.0.root;
+        for (&coord, tile) in &root.tiles {
+            let missing = (0..tile.triangles().len() as u32)
+                .map(|face| tile.key(coord, face))
+                .filter(|&key| root.allowed(key, f) && q.index(key).is_none())
+                .min();
+            if missing.is_some() {
+                return if root.incomplete {
+                    Err(Unknown)
+                } else {
+                    Ok(missing)
+                };
+            }
+        }
+        Ok(None)
+    }
+}

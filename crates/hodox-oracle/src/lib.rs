@@ -2,4 +2,5 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dijkstra_ref;
 pub mod exact;

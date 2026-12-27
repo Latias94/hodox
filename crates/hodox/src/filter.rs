@@ -8,6 +8,11 @@ pub const AREA_COUNT: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NavAreaId(u8);
 impl NavAreaId {
+    /// Stable zero-based table index.
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
     /// Validate the index before shifting the mask.
     pub fn new(index: u8) -> Option<Self> {
         (usize::from(index) < AREA_COUNT).then_some(Self(index))
@@ -33,6 +38,48 @@ pub struct NavQueryFilter {
     pub profile: AgentProfile,
     /// Traversable areas.
     pub areas: NavAreaMask,
+    /// Optional per-area multipliers. `None` uses the cooked cost.
+    overrides: [Option<f64>; AREA_COUNT],
+}
+
+impl NavQueryFilter {
+    /// Construct a filter with the cooked costs of every selected area.
+    pub const fn new(profile: AgentProfile, areas: NavAreaMask) -> Self {
+        Self {
+            profile,
+            areas,
+            overrides: [None; AREA_COUNT],
+        }
+    }
+
+    /// Return a copy with one valid override installed.
+    pub fn with_area_cost(mut self, area: NavAreaId, cost: f64) -> Option<Self> {
+        self.set_area_cost(area, cost).then_some(self)
+    }
+
+    /// Install a finite, strictly positive override.
+    pub fn set_area_cost(&mut self, area: NavAreaId, cost: f64) -> bool {
+        if !cost.is_finite() || cost <= 0.0 {
+            return false;
+        }
+        self.overrides[usize::from(area.0)] = Some(cost);
+        true
+    }
+
+    /// Select the override or the cooked cost for an area.
+    pub fn effective_cost(&self, area: NavAreaId, cooked: &[f64; AREA_COUNT]) -> f64 {
+        self.overrides[usize::from(area.0)].unwrap_or(cooked[usize::from(area.0)])
+    }
+
+    /// Find the least finite cost among selected areas.
+    pub fn min_area_cost(&self, cooked: &[f64; AREA_COUNT]) -> Option<f64> {
+        (0..AREA_COUNT as u8)
+            .map(NavAreaId)
+            .filter(|&id| self.areas.contains(id))
+            .map(|id| self.effective_cost(id, cooked))
+            .filter(|&cost| cost.is_finite() && cost > 0.0)
+            .min_by(f64::total_cmp)
+    }
 }
 
 /// Admission state for a typed off-mesh traversal.

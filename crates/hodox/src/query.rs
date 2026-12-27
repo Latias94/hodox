@@ -1,8 +1,5 @@
 //! Query storage, result contracts and dimension-specific world facades.
 
-use crate::identity::SurfaceKey;
-use alloc::vec::Vec;
-
 /// Evidence produced by a bounded search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchOutcome {
@@ -36,20 +33,52 @@ pub enum NavRaycastOutcome {
 /// Deterministic work units available to a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryBudget(pub u32);
-/// Reusable caller-owned frontier storage.
-#[derive(Debug, Default)]
-pub struct QueryScratch(pub Vec<SurfaceKey>);
-/// Logical route suffix remaining after movement.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PathCorridor(pub Vec<SurfaceKey>);
-
+/// Search policy for a single path request.
+#[derive(Debug, Clone, Copy)]
+pub struct PathRequest {
+    /// Shared allowance for regional planning, refinement and string pulling.
+    pub budget: QueryBudget,
+    /// Return the nearest proven reachable point after exhaustion.
+    pub partial: bool,
+}
+impl From<QueryBudget> for PathRequest {
+    fn from(budget: QueryBudget) -> Self {
+        Self {
+            budget,
+            partial: false,
+        }
+    }
+}
+impl QueryBudget {
+    /// Opt into partial paths on proven disconnection.
+    pub fn with_partial(self) -> PathRequest {
+        PathRequest {
+            budget: self,
+            partial: true,
+        }
+    }
+    #[cfg(any(feature = "2d", feature = "3d"))]
+    fn charge(&mut self) -> Result<(), SearchOutcome> {
+        self.0 = self
+            .0
+            .checked_sub(1)
+            .ok_or(SearchOutcome::BudgetExhausted)?;
+        Ok(())
+    }
+}
+#[cfg(any(feature = "2d", feature = "3d"))]
+fn push<T>(buf: &mut alloc::vec::Vec<T>, v: T) -> Result<(), SearchOutcome> {
+    if buf.len() == buf.capacity() {
+        return Err(SearchOutcome::ScratchTooSmall);
+    }
+    buf.push(v);
+    Ok(())
+}
+#[cfg(any(feature = "2d", feature = "3d"))]
+mod corridor;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub use corridor::*;
 #[cfg(any(feature = "2d", feature = "3d"))]
 mod world;
 #[cfg(any(feature = "2d", feature = "3d"))]
-pub use world::{
-    NavChangeSet, NavSnapshot, NavTransaction, PortalDelta, TransactionError, ViewPoly,
-};
-#[cfg(feature = "2d")]
-pub use world::{NavQuery2d, NavView2d, NavWorld2d};
-#[cfg(feature = "3d")]
-pub use world::{NavQuery3d, NavView3d, NavWorld3d};
+pub use world::*;

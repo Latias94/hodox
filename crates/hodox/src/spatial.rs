@@ -1,0 +1,111 @@
+//! Deterministic, flat AABB index used by immutable surface tiles.
+
+use alloc::vec::Vec;
+
+/// An axis-aligned box in the tile's projected coordinate space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Aabb<const N: usize> {
+    /// Minimum coordinates.
+    pub min: [f64; N],
+    /// Maximum coordinates.
+    pub max: [f64; N],
+}
+
+impl<const N: usize> Aabb<N> {
+    /// Create an invalid empty box for incremental expansion.
+    pub const fn empty() -> Self {
+        Self {
+            min: [f64::INFINITY; N],
+            max: [f64::NEG_INFINITY; N],
+        }
+    }
+
+    /// Expand this box to include another box.
+    pub fn include(&mut self, other: Self) {
+        for i in 0..N {
+            self.min[i] = self.min[i].min(other.min[i]);
+            self.max[i] = self.max[i].max(other.max[i]);
+        }
+    }
+
+    /// Test overlap with an inclusive query box.
+    pub fn overlaps(self, min: [f64; N], max: [f64; N]) -> bool {
+        (0..N).all(|i| self.max[i] >= min[i] && self.min[i] <= max[i])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Node<const N: usize> {
+    bounds: Aabb<N>,
+    kind: Branch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Branch {
+    Face(u32),
+    Split(u32, u32),
+}
+
+/// Median-split tree with a single triangle per leaf.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bvh<const N: usize>(Vec<Node<N>>);
+
+impl<const N: usize> Bvh<N> {
+    pub(crate) fn build(boxes: &[Aabb<N>]) -> Self {
+        let mut order: Vec<_> = (0..boxes.len() as u32).collect();
+        let mut tree = Self(Vec::with_capacity(boxes.len() * 2 - 1));
+        tree.split(boxes, &mut order);
+        tree
+    }
+
+    fn split(&mut self, boxes: &[Aabb<N>], order: &mut [u32]) -> u32 {
+        let mut bounds = Aabb::empty();
+        for &face in order.iter() {
+            bounds.include(boxes[face as usize]);
+        }
+        let kind = if order.len() == 1 {
+            Branch::Face(order[0])
+        } else {
+            let width = |i: usize| bounds.max[i] - bounds.min[i];
+            let axis = (0..N)
+                .max_by(|&a, &b| width(a).total_cmp(&width(b)))
+                .unwrap();
+            let center = |i: u32| {
+                let b = boxes[i as usize];
+                b.min[axis] * 0.5 + b.max[axis] * 0.5
+            };
+            let mid = order.len() / 2;
+            order.select_nth_unstable_by(mid, |&a, &b| {
+                center(a).total_cmp(&center(b)).then(a.cmp(&b))
+            });
+            let (left, right) = order.split_at_mut(mid);
+            Branch::Split(self.split(boxes, left), self.split(boxes, right))
+        };
+        let index = self.0.len() as u32;
+        self.0.push(Node { bounds, kind });
+        index
+    }
+
+    /// Visit overlapping faces in deterministic tree order.
+    pub fn visit(&self, min: [f64; N], max: [f64; N], mut visitor: impl FnMut(u32)) {
+        // Median splits and u32 face indices bound the stack to 33 entries.
+        let mut stack = [0u32; 64];
+        stack[0] = (self.0.len() - 1) as u32;
+        let mut top = 1;
+        while top > 0 {
+            top -= 1;
+            let node = self.0[stack[top] as usize];
+            if !node.bounds.overlaps(min, max) {
+                continue;
+            }
+            match node.kind {
+                Branch::Face(face) => visitor(face),
+                Branch::Split(left, right) => {
+                    stack[top] = right;
+                    stack[top + 1] = left;
+                    top += 2;
+                }
+            }
+        }
+    }
+}

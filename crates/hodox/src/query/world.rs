@@ -1,10 +1,41 @@
+use super::{PathRequest, QueryBudget, SearchOutcome, corridor::*, push};
 use crate::{
-    filter::OffMeshLinkPolicy, hash::CanonicalHasher, identity::*, math::canonicalize_f64,
+    filter::{NavAreaId, NavAreaMask, NavQueryFilter, OffMeshLinkPolicy},
+    identity::*,
+    link::*,
+    seam::SeamBinding,
+    surface::*,
 };
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use core::borrow::Borrow;
+use verim::DVec3;
+
+mod digest;
+mod funnel;
+mod hierarchy;
+mod projection;
+mod sampling;
+mod scratch;
+mod search;
+mod transaction;
+mod walk;
+
+pub use hierarchy::*;
+pub use projection::*;
+pub use scratch::QueryScratch;
+pub use transaction::*;
+pub use walk::*;
+
+type HalfEdge = (TileCoord, (u32, u8));
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BorderRef {
+    id: u64,
+    step_ok: bool,
+}
 
 /// The physical index and its unforgeable view binding travel together.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewPoly {
     epoch: ViewEpoch,
     handle: PolyHandle,
@@ -36,6 +67,46 @@ impl<O> NavView<O> {
         self.root.links.get(&id).copied()
     }
 
+    /// Mounted product in the view's local coordinate frame.
+    pub fn tile(&self, coord: TileCoord) -> Option<&NavTile<O>> {
+        self.root.tiles.get(&coord).map(Arc::as_ref)
+    }
+    /// All products in logical tile order.
+    pub fn tiles(&self) -> &BTreeMap<TileCoord, Arc<NavTile<O>>> {
+        &self.root.tiles
+    }
+    /// Canonical seams, keyed by border identity.
+    pub fn seams(&self) -> &BTreeMap<u64, SeamBinding> {
+        &self.root.seams
+    }
+    /// Resolved traversal and its two surface anchors.
+    pub fn link(&self, id: OffMeshLinkId) -> Option<&ResolvedLink<O>> {
+        self.root.resolved.get(&id)
+    }
+    /// Rebind a saved traversal, preferring the smallest ID on ambiguity.
+    pub fn find_link(
+        &self,
+        bidirectional: bool,
+        tag: u32,
+        area: NavAreaId,
+    ) -> Option<OffMeshLinkId> {
+        self.root.resolved.iter().find_map(|(&id, l)| {
+            let d = &l.desc;
+            ((d.bidirectional, d.tag, d.area) == (bidirectional, tag, area)).then_some(id)
+        })
+    }
+    /// Published regional graph shared with search and portal changes.
+    pub fn regional_graph(&self) -> &RegionalGraph {
+        &self.root.graph
+    }
+    /// Whether a missing connection is conclusive.
+    pub fn connectivity_complete(&self) -> bool {
+        !self.root.incomplete
+    }
+    /// Published topology version.
+    pub fn topology_revision(&self) -> TopologyRevision {
+        self.root.topology
+    }
     /// Query bound to this immutable view.
     pub fn query(&self) -> NavQuery<'_, O> {
         NavQuery(self)
@@ -50,6 +121,13 @@ pub struct NavQuery<'a, O>(pub &'a NavView<O>);
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NavSnapshot<O> {
     origin: O,
+    tiles: BTreeMap<TileCoord, Arc<NavTile<O>>>,
+    seams: BTreeMap<u64, SeamBinding>,
+    borders: BTreeMap<HalfEdge, BorderRef>,
+    resolved: BTreeMap<OffMeshLinkId, ResolvedLink<O>>,
+    face_count: usize,
+    graph: Arc<RegionalGraph>,
+    incomplete: bool,
     next_link: u64,
     links: BTreeMap<OffMeshLinkId, OffMeshLinkPolicy>,
     topology: TopologyRevision,
@@ -71,47 +149,6 @@ impl<O: Default> Default for NavWorld<O> {
         }
     }
 }
-
-/// Candidate policy changes bound to the root that authorized them.
-#[derive(Debug)]
-pub struct NavTransaction {
-    token: PublicationToken,
-    policies: BTreeMap<OffMeshLinkId, OffMeshLinkPolicy>,
-}
-
-impl NavTransaction {
-    /// Stage a policy replacement. Repeated edits retain the final selection.
-    pub fn set_link_policy(&mut self, link: OffMeshLinkId, policy: OffMeshLinkPolicy) {
-        self.policies.insert(link, policy);
-    }
-
-    /// Consume the staged changes without publishing them.
-    pub fn cancel(self) {}
-}
-
-/// A rejected transaction leaves the entire published root intact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransactionError {
-    /// Another root or rollback branch is now authoritative.
-    Stale,
-    /// A staged link is absent from this world.
-    UnknownLink,
-    /// Advancing a revision would wrap its counter.
-    RevisionExhausted,
-}
-
-/// Localized changes for corridor validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NavChangeSet {
-    /// Admission revision after this commit.
-    pub admission: AdmissionRevision,
-    /// Changed link identities in canonical order.
-    pub links: Vec<OffMeshLinkId>,
-}
-
-/// M0 portal admission changes, in logical link order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PortalDelta(pub Vec<(OffMeshLinkId, OffMeshLinkPolicy)>);
 
 impl<O: Clone> NavWorld<O> {
     /// Create an immutable read epoch for the current root.
@@ -156,73 +193,6 @@ impl<O: Clone> NavWorld<O> {
         state.links.insert(id, OffMeshLinkPolicy::Closed);
         Some(id)
     }
-
-    /// Stage edits independently of the visible world.
-    pub fn begin_transaction(&self) -> NavTransaction {
-        NavTransaction {
-            token: self.issue_publication_token(),
-            policies: BTreeMap::new(),
-        }
-    }
-
-    /// Validate every edit before atomically publishing the final policies.
-    pub fn commit(
-        &mut self,
-        tx: NavTransaction,
-    ) -> Result<(NavChangeSet, PortalDelta), TransactionError> {
-        if !self.validate_publication_token(&tx.token) {
-            return Err(TransactionError::Stale);
-        }
-        let mut delta = Vec::new();
-        for (id, policy) in tx.policies {
-            let old = self
-                .root
-                .links
-                .get(&id)
-                .ok_or(TransactionError::UnknownLink)?;
-            if *old != policy {
-                delta.push((id, policy));
-            }
-        }
-        if !delta.is_empty() {
-            let next = self
-                .root
-                .admission
-                .0
-                .checked_add(1)
-                .ok_or(TransactionError::RevisionExhausted)?;
-            let state = self.edit();
-            state.admission = AdmissionRevision(next);
-            for &(id, policy) in &delta {
-                state.links.insert(id, policy);
-            }
-        }
-        let changes = NavChangeSet {
-            admission: self.root.admission,
-            links: delta.iter().map(|p| p.0).collect(),
-        };
-        Ok((changes, PortalDelta(delta)))
-    }
-
-    /// Discard a transaction and retain the prior root.
-    pub fn cancel(&self, tx: NavTransaction) {
-        tx.cancel();
-    }
-    fn digest(&self, domain: &str, origin: &[f64]) -> [u8; 32] {
-        let mut h = CanonicalHasher::new(domain);
-        for &v in origin {
-            h.field(&canonicalize_f64(v).to_le_bytes());
-        }
-        let r = &self.root;
-        for v in [r.next_link, r.topology.0, r.pose.0, r.admission.0] {
-            h.field(&v.to_le_bytes());
-        }
-        for (id, policy) in &r.links {
-            h.field(&id.0.to_le_bytes());
-            h.field(&[*policy as u8]);
-        }
-        h.finish()
-    }
 }
 
 macro_rules! dimension {
@@ -256,10 +226,7 @@ macro_rules! dimension {
             }
             /// Capture and hash every future-affecting field in logical order.
             pub fn capture_with_digest(&self) -> (Arc<NavSnapshot<$vec>>, [u8; 32]) {
-                (
-                    self.capture(),
-                    self.digest($domain, &self.root.origin.to_array()),
-                )
+                (self.capture(), self.root.digest($domain))
             }
         }
     };

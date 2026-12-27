@@ -94,10 +94,49 @@ pub struct CanonicalSeam {
 impl CanonicalSeam {
     /// Require source connectivity and legal step magnitude across the entire span.
     pub fn admits(&self, profile: AgentProfile) -> bool {
+        self.admits_direction(profile, false)
+    }
+}
+
+/// One border record referenced by two boundary half-edges.
+/// Parameters run along edge A. Edge B has the opposite winding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeamBinding {
+    /// Departure tile in the canonical direction.
+    pub tile_a: crate::identity::TileCoord,
+    /// Face and side on A.
+    pub edge_a: (u32, u8),
+    /// Arrival tile in the canonical direction.
+    pub tile_b: crate::identity::TileCoord,
+    /// Face and side on B.
+    pub edge_b: (u32, u8),
+    /// Shared connectivity evidence and height samples.
+    pub seam: CanonicalSeam,
+}
+
+impl SeamHeightProfile {
+    /// Ordered parameter/height samples.
+    pub fn knots(&self) -> &[(f64, f64)] {
+        &self.0
+    }
+}
+
+impl CanonicalSeam {
+    /// Directed span and departure/arrival profiles in the shared parameterization.
+    pub fn directed(&self, reverse: bool) -> ([f64; 2], &SeamHeightProfile, &SeamHeightProfile) {
+        let [a, b] = self.interval;
+        if reverse {
+            ([b, a], &self.incoming, &self.outgoing)
+        } else {
+            ([a, b], &self.outgoing, &self.incoming)
+        }
+    }
+    /// Evaluate the entire directed interval, including knots on either side.
+    pub fn admits_direction(&self, profile: AgentProfile, reverse: bool) -> bool {
+        let (span, from, to) = self.directed(reverse);
         self.provenance != SeamProvenance::None
-            && self
-                .outgoing
-                .delta_bounds(&self.incoming, self.interval)
+            && from
+                .delta_bounds(to, span)
                 .is_some_and(|[lo, hi]| lo >= -profile.max_climb() && hi <= profile.max_climb())
     }
 }
