@@ -5,9 +5,14 @@ use crate::{
 };
 use verim::DVec2;
 
-fn unit(d: DVec2, fallback: DVec2) -> DVec2 {
-    let n = d.length();
-    if n > 0.0 { d / n } else { fallback }
+fn radial(delta: DVec2, fallback: DVec2) -> (DVec2, f64) {
+    let distance = delta.length();
+    let normal = if distance > 0.0 {
+        delta / distance
+    } else {
+        fallback
+    };
+    (normal, distance)
 }
 
 fn axis(a: u64, b: u64) -> DVec2 {
@@ -17,7 +22,6 @@ fn axis(a: u64, b: u64) -> DVec2 {
 struct DiscContext {
     horizon: f64,
     step: f64,
-    reciprocal: bool,
     responsibility: f64,
     other_id: u64,
 }
@@ -36,51 +40,45 @@ fn disc(
     let radius = f64::from(a.radius) + other_r;
     let distance_squared = relative_position.dot(relative_position);
     let radius_squared = radius * radius;
-    let (direction, correction) = if distance_squared > radius_squared {
-        let inverse_horizon = 1.0 / context.horizon;
-        let w = relative_velocity - relative_position * inverse_horizon;
-        let w_squared = w.dot(w);
+    // Construct the support plane n · (v - other_v) >= relative_bound directly.
+    let (normal, relative_bound, time_scale) = if distance_squared <= radius_squared {
+        // Contact forbids closing. Overlap requires separation on the same side,
+        // even if the current velocity would cross the center within one step.
+        let (normal, distance) = radial(-relative_position, axis(a.id.0, context.other_id));
+        let depth = radius - distance;
+        (normal, depth / context.step, context.step)
+    } else {
+        let w = relative_velocity - relative_position / context.horizon;
         let dot = w.dot(relative_position);
-        if dot < 0.0 && dot * dot > radius_squared * w_squared {
-            let length = w.length();
-            let unit_w = unit(w, axis(a.id.0, context.other_id));
-            (
-                DVec2::new(-unit_w.y, unit_w.x),
-                unit_w * (radius * inverse_horizon - length),
-            )
+        if dot < 0.0 && dot * dot > radius_squared * w.dot(w) {
+            // Outward support of the cutoff circle centered at p / horizon.
+            let normal = w / w.length();
+            let bound = (normal.dot(relative_position) + radius) / context.horizon;
+            (normal, bound, context.horizon)
         } else {
-            let leg = verim::sqrt_f64((distance_squared - radius_squared).max(0.0));
-            let perpendicular = DVec2::new(-relative_position.y, relative_position.x);
-            let direction = if relative_position.perp_dot(w) > 0.0 {
-                (relative_position * leg - perpendicular * radius) / distance_squared
+            // Both tangent lines pass through the origin. Their outward unit
+            // normals satisfy n · p = -radius, with the transverse component
+            // pointing toward the side of the ray containing w.
+            let leg = verim::sqrt_f64(distance_squared - radius_squared);
+            let left = DVec2::new(-relative_position.y, relative_position.x);
+            let side = if relative_position.perp_dot(w) > 0.0 {
+                left
             } else {
-                -(relative_position * leg + perpendicular * radius) / distance_squared
+                -left
             };
-            (
-                direction,
-                direction * relative_velocity.dot(direction) - relative_velocity,
-            )
+            let normal = (side * leg - relative_position * radius) / distance_squared;
+            (normal, 0.0, context.horizon)
         }
-    } else {
-        let inverse_step = 1.0 / context.step;
-        let w = relative_velocity - relative_position * inverse_step;
-        let length = w.length();
-        let unit_w = unit(w, axis(a.id.0, context.other_id));
-        (
-            DVec2::new(-unit_w.y, unit_w.x),
-            unit_w * (radius * inverse_step - length),
-        )
     };
-    let responsibility = if context.reciprocal {
-        context.responsibility
-    } else {
-        1.0
-    };
-    let point = velocity + correction * responsibility;
-    let normal = DVec2::new(direction.y, -direction.x);
+    // Interpolate the signed normal correction, including when the current
+    // relative velocity is safe and the correction grants room to approach.
+    let share = context.responsibility;
+    let bound =
+        (1.0 - share) * normal.dot(velocity) + share * (normal.dot(other_v) + relative_bound);
     Line {
         normal,
-        bound: normal.dot(point),
+        bound,
+        time_scale,
     }
 }
 
@@ -89,22 +87,28 @@ fn wall(a: AvoidAgentInput, w: &WallSegment, horizon: f64, step: f64) -> Line {
     let start = DVec2::from(w.ends[0]);
     let end = DVec2::from(w.ends[1]);
     let edge = end - start;
-    let t = ((p - start).dot(edge) / edge.dot(edge)).clamp(0.0, 1.0);
-    let nearest = start + edge * t;
-    let delta = p - nearest;
-    let d = delta.length();
-    let fallback = unit(DVec2::new(-edge.y, edge.x), DVec2::X);
-    let n = unit(delta, fallback);
+    let length = edge.length();
+    let dir = edge / length;
+    let left = DVec2::new(-dir.y, dir.x);
+    let along = (p - start).dot(dir);
+    let (normal, d) = if along <= 0.0 || along >= length {
+        let endpoint = if along <= 0.0 { start } else { end };
+        radial(p - endpoint, left)
+    } else {
+        // Take the cross product before normalization to preserve collinearity.
+        let perp = edge.perp_dot(p - start) / length;
+        (if perp < 0.0 { -left } else { left }, perp.abs())
+    };
     let r = match w.clearance {
         WallClearanceConvention::SolidBoundary => f64::from(a.radius),
         WallClearanceConvention::ErodedAgentCenter => 0.0,
     };
-    let bound = if d < r {
-        (r - d) / step
-    } else {
-        (r - d) / horizon
-    };
-    Line { normal: n, bound }
+    let time_scale = if d < r { step } else { horizon };
+    Line {
+        normal,
+        bound: (r - d) / time_scale,
+        time_scale,
+    }
 }
 
 pub(crate) fn solve_agent(
@@ -142,7 +146,6 @@ pub(crate) fn solve_agent(
                 DiscContext {
                     horizon: h,
                     step,
-                    reciprocal: false,
                     responsibility: 1.0,
                     other_id: 0,
                 },
@@ -151,6 +154,7 @@ pub(crate) fn solve_agent(
     }
     let hard_count = scratch.lines.len();
 
+    let share = f64::from(options.responsibility);
     for &neighbor_index in &scratch.neighbors {
         let neighbor = agents[neighbor_index];
         scratch.lines.push(disc(
@@ -161,8 +165,11 @@ pub(crate) fn solve_agent(
             DiscContext {
                 horizon: h,
                 step,
-                reciprocal: true,
-                responsibility: f64::from(options.responsibility),
+                responsibility: if a.id < neighbor.id {
+                    share
+                } else {
+                    1.0 - share
+                },
                 other_id: neighbor.id.0,
             },
         ));

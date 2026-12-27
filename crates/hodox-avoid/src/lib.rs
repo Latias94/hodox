@@ -57,7 +57,8 @@ pub struct PassiveObstacle {
 /// Stationary boundary in the batch frame.
 #[derive(Debug, Clone, Copy)]
 pub struct WallSegment {
-    /// Distinct segment endpoints.
+    /// Distinct directed endpoints. The wall is two-sided, with the left
+    /// normal used when an agent center lies exactly on the segment.
     pub ends: [Vec2; 2],
     /// Radius accounting at this boundary.
     pub clearance: WallClearanceConvention,
@@ -75,7 +76,9 @@ pub struct AvoidParams {
 pub struct AvoidOptions {
     /// Emergency separation interval in seconds.
     pub time_step: f32,
-    /// Reciprocal responsibility for agent-agent constraints.
+    /// Share of the signed ORCA correction assigned to the lower agent ID,
+    /// in `0.0..=1.0`. The higher ID takes the complementary share. Passive
+    /// obstacles always leave the entire correction to the agent.
     pub responsibility: f32,
     /// Optional shorter horizon for an imminent waypoint.
     pub waypoint_horizon: f32,
@@ -144,11 +147,12 @@ impl AvoidScratch {
 pub enum AvoidOutcome {
     /// Candidate satisfies every generated half-plane and the speed disc.
     Feasible(Vec2),
-    /// Constraints cannot all be met within the speed disc.
+    /// No verified binary32 velocity was found within the speed disc.
     Infeasible {
         /// Best effort velocity.
         fallback: Vec2,
-        /// Maximum positive constraint deficit in distance units.
+        /// Maximum positive constraint deficit in distance units, saturated
+        /// to the finite positive normal range of `f32` for nonzero deficits.
         violation: f32,
     },
 }
@@ -174,7 +178,7 @@ pub(crate) fn positive_loss(loss: f64) -> f32 {
     if loss <= 0.0 {
         0.0
     } else {
-        (loss as f32).max(f32::MIN_POSITIVE)
+        loss.clamp(f64::from(f32::MIN_POSITIVE), f64::from(f32::MAX)) as f32
     }
 }
 
