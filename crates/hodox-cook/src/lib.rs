@@ -1,4 +1,29 @@
 //! Canonical surface compilation and HODX wire formats.
+//!
+//! [`RawMesh2d::compile`] and [`RawMesh3d::compile`] produce indexed assets
+//! without enabling either runtime facade. Features `2d` and `3d` add tile
+//! conversion. Register each selected [`CookedSeam`] once in the transaction
+//! that mounts its endpoints.
+//!
+//! # Wire v1
+//!
+//! After the 16-byte HODX header, a `u8` count precedes a sorted directory
+//! of `(u8 tag, u64 byte_length)` entries. Bodies follow contiguously in
+//! directory order. All integers and binary64 bits are little endian. Maps,
+//! vectors and UTF-8 strings start with a `u64` count. Maps use strictly
+//! increasing logical keys. Booleans and option discriminants use `0` or `1`.
+//!
+//! * HODXBN tags 1–5 hold dimension/grid/flags, profiles, tiles, seams and
+//!   links. Flag bit zero selects the optional debug string table at tag 6.
+//! * HODXCP tags 1–9 follow the field order of [`PortableCheckpoint`].
+//! * HODXDL tag 1 holds the base and target digests. Remaining tags are the
+//!   checkpoint tags plus one, omitting sections without changes.
+//!
+//! The default decoders start a fresh [`BinaryBudget`]. For concatenated
+//! streams pass each exact frame to `decode_with_budget` with the same
+//! counter. The total covers frame bytes, decoded collections and topology
+//! validation storage. Asset-owned references resolve against the named
+//! bundle when loading a checkpoint.
 
 #![forbid(unsafe_code)]
 #![no_std]
@@ -6,9 +31,19 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use hodox::wire::{BinaryBudget, EnvelopeHeader, WireError, WireProtocol};
+use hodox::wire::{EnvelopeHeader, WireError, WireProtocol};
 
+pub use hodox::wire::{BinaryBudget, BinaryLimits};
+pub mod bundle;
+pub mod checkpoint;
+mod codec;
+pub mod delta;
 pub mod diff;
+pub mod slicer;
+pub use bundle::*;
+pub use checkpoint::*;
+pub use delta::*;
+pub use slicer::*;
 mod quantization;
 pub use quantization::*;
 
@@ -17,6 +52,24 @@ pub use quantization::*;
 pub enum CookError {
     /// A coordinate, grid or passage is invalid.
     InvalidGeometry,
+    /// A source edge has incompatible incident faces.
+    NonManifoldEdge([u32; 2]),
+    /// A source triangle is steeper than its product permits.
+    ExceedsMaxSlope(u32),
+    /// The frame belongs to a different HODX protocol.
+    WrongProtocol,
+    /// Missing, unknown or repeated section identifier.
+    InvalidSection,
+    /// Invalid scalar encoding, duplicate logical key or out-of-order data.
+    NonCanonical,
+    /// Dangling logical key, index or incompatible products.
+    InvalidReference,
+    /// A seam lacks matching boundary geometry or source evidence.
+    InvalidSeam,
+    /// Delta belongs to a different base.
+    BaseDigestMismatch,
+    /// Reconstructed state does not match the declared target.
+    TargetDigestMismatch,
     /// Compact output would change a protected property.
     QuantizationLoss(QuantizationLoss),
     /// HODX framing or budget failure.
@@ -70,4 +123,19 @@ impl<'a> CookedEnvelope<'a> {
         h.update(&self.header().encode()).update(self.payload);
         *h.finalize().as_bytes()
     }
+}
+
+/// Runtime types used by producers and by the optional tile conversions.
+pub use hodox;
+/// Coordinate types used by the runtime facades.
+pub use verim::{DVec2, DVec3};
+
+/// Signed projected double area with the compiler's exact orientation fallback.
+pub fn orient_2d(points: [[f64; 2]; 3]) -> f64 {
+    slicer::area(points.map(|[x, y]| [x, 0., y]))
+}
+
+/// Test an offline triangle with the same degeneracy and slope rules as cooking.
+pub fn walkable_3d(points: [[f64; 3]; 3], profile: hodox::identity::AgentProfile) -> bool {
+    points.iter().flatten().all(|x| x.is_finite()) && slicer::check_face(points, profile, 0).is_ok()
 }

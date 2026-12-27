@@ -1,0 +1,356 @@
+//! Shared v1 primitives. The payload starts with a u8 directory count, then
+//! (u8 tag, u64 length) entries and tightly packed bodies in ascending tag order.
+//! Integers are little endian. Collection counts are u64, including on Wasm.
+use crate::{BinaryBudget, CookError, CookedEnvelope};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use hodox::{
+    filter::*,
+    identity::*,
+    math::is_canonical_finite_f64,
+    wire::{WireError, WireProtocol},
+};
+
+pub(crate) type Result<T> = core::result::Result<T, CookError>;
+
+#[derive(Default)]
+pub(crate) struct Frame {
+    directory: Vec<u8>,
+    body: Vec<u8>,
+}
+impl Frame {
+    pub fn section(&mut self, tag: u8, value: &impl Wire) {
+        let start = self.body.len();
+        value.write(&mut self.body);
+        self.directory.push(tag);
+        ((self.body.len() - start) as u64).write(&mut self.directory);
+    }
+    pub fn finish(self, protocol: WireProtocol) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let header = hodox::wire::EnvelopeHeader {
+            protocol,
+            payload_len: 1 + self.directory.len() as u64 + self.body.len() as u64,
+        };
+        bytes.extend(header.encode());
+        bytes.push((self.directory.len() / 9) as u8);
+        bytes.extend(self.directory);
+        bytes.extend(self.body);
+        bytes
+    }
+}
+
+pub(crate) struct Sections<'a, 'b> {
+    directory: &'a [u8],
+    body: Reader<'a, 'b>,
+}
+impl<'a, 'b> Sections<'a, 'b> {
+    pub fn new(
+        bytes: &'a [u8],
+        budget: &'b mut BinaryBudget,
+        protocol: WireProtocol,
+    ) -> Result<Self> {
+        let frame = CookedEnvelope::decode(bytes, budget)?;
+        if frame.protocol != protocol {
+            return Err(CookError::WrongProtocol);
+        }
+        let mut body = Reader {
+            bytes: frame.payload,
+            budget,
+        };
+        let count = usize::from(u8::read(&mut body)?);
+        let directory = body.take(count.checked_mul(9).ok_or(WireError::Overflow)?)?;
+        if directory
+            .as_chunks::<9>()
+            .0
+            .iter()
+            .map(|entry| entry[0])
+            .try_fold(0, |prev, t| (t > prev).then_some(t))
+            .is_none()
+        {
+            return Err(CookError::InvalidSection);
+        }
+        Ok(Self { directory, body })
+    }
+    pub fn has(&self, tag: u8) -> bool {
+        self.directory.first() == Some(&tag)
+    }
+    pub fn read<T: Wire>(&mut self, tag: u8) -> Result<T> {
+        if !self.has(tag) {
+            return Err(CookError::InvalidSection);
+        }
+        let mut dir = Reader {
+            bytes: self.directory,
+            budget: self.body.budget,
+        };
+        dir.take(1)?;
+        let len = dir.len()?;
+        self.directory = dir.bytes;
+        let mut section = Reader {
+            bytes: self.body.take(len)?,
+            budget: self.body.budget,
+        };
+        let value = T::read(&mut section)?;
+        if !section.bytes.is_empty() {
+            return Err(WireError::TrailingBytes.into());
+        }
+        Ok(value)
+    }
+    pub fn finish(self) -> Result<()> {
+        if !self.directory.is_empty() {
+            return Err(CookError::InvalidSection);
+        }
+        if !self.body.bytes.is_empty() {
+            return Err(WireError::TrailingBytes.into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Reader<'a, 'b> {
+    bytes: &'a [u8],
+    budget: &'b mut BinaryBudget,
+}
+impl<'a> Reader<'a, '_> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let (head, tail) = self.bytes.split_at_checked(n).ok_or(WireError::Truncated)?;
+        self.bytes = tail;
+        Ok(head)
+    }
+    fn len(&mut self) -> Result<usize> {
+        usize::try_from(u64::read(self)?).map_err(|_| WireError::Overflow.into())
+    }
+    // Charge decoded storage in addition to the frame, before allocating. The
+    // minimum encoded size prevents a tiny body from requesting a huge reserve.
+    fn count<T: Wire>(&mut self, overhead: usize) -> Result<usize> {
+        let n = self.len()?;
+        let min = n.checked_mul(T::MIN_BYTES).ok_or(WireError::Overflow)?;
+        if min > self.bytes.len() {
+            return Err(WireError::Truncated.into());
+        }
+        let stride = size_of::<T>()
+            .checked_add(overhead)
+            .ok_or(WireError::Overflow)?;
+        let bytes = n
+            .checked_mul(stride)
+            .filter(|v| *v <= isize::MAX as usize)
+            .ok_or(WireError::Overflow)?;
+        self.budget.charge(bytes as u64)?;
+        Ok(n)
+    }
+}
+
+pub(crate) trait Wire: Sized {
+    const MIN_BYTES: usize;
+    fn write(&self, out: &mut Vec<u8>);
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self>;
+}
+macro_rules! integer {
+    ($($t:ty),*) => {$(
+        impl Wire for $t {
+            const MIN_BYTES: usize = size_of::<Self>();
+            fn write(&self, out: &mut Vec<u8>) {
+                out.extend(self.to_le_bytes());
+            }
+            fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+                let bytes = r.take(Self::MIN_BYTES)?.try_into().map_err(|_| WireError::Truncated)?;
+                Ok(Self::from_le_bytes(bytes))
+            }
+        }
+    )*};
+}
+integer!(u8, u32, i32, u64);
+impl Wire for f64 {
+    const MIN_BYTES: usize = 8;
+    fn write(&self, out: &mut Vec<u8>) {
+        self.to_bits().write(out)
+    }
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+        let f = Self::from_bits(u64::read(r)?);
+        is_canonical_finite_f64(f)
+            .then_some(f)
+            .ok_or(CookError::NonCanonical)
+    }
+}
+impl Wire for bool {
+    const MIN_BYTES: usize = 1;
+    fn write(&self, out: &mut Vec<u8>) {
+        out.push(*self as u8)
+    }
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+        match u8::read(r)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(CookError::NonCanonical),
+        }
+    }
+}
+impl<T: Wire> Wire for Option<T> {
+    const MIN_BYTES: usize = 1;
+    fn write(&self, out: &mut Vec<u8>) {
+        self.is_some().write(out);
+        if let Some(v) = self {
+            v.write(out)
+        }
+    }
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+        bool::read(r)?.then(|| T::read(r)).transpose()
+    }
+}
+impl<A: Wire, B: Wire> Wire for (A, B) {
+    const MIN_BYTES: usize = A::MIN_BYTES + B::MIN_BYTES;
+    fn write(&self, out: &mut Vec<u8>) {
+        self.0.write(out);
+        self.1.write(out)
+    }
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+        Ok((A::read(r)?, B::read(r)?))
+    }
+}
+impl<T: Wire + Copy + Default, const N: usize> Wire for [T; N] {
+    const MIN_BYTES: usize = N * T::MIN_BYTES;
+    fn write(&self, out: &mut Vec<u8>) {
+        for v in self {
+            v.write(out)
+        }
+    }
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+        let mut a = [T::default(); N];
+        for v in &mut a {
+            *v = T::read(r)?
+        }
+        Ok(a)
+    }
+}
+impl<T: Wire> Wire for Vec<T> {
+    const MIN_BYTES: usize = 8;
+    fn write(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).write(out);
+        for v in self {
+            v.write(out)
+        }
+    }
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+        let n = r.count::<T>(0)?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(n).map_err(|_| WireError::Overflow)?;
+        for _ in 0..n {
+            v.push(T::read(r)?)
+        }
+        Ok(v)
+    }
+}
+impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
+    const MIN_BYTES: usize = 8;
+    fn write(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).write(out);
+        for (k, v) in self {
+            k.write(out);
+            v.write(out)
+        }
+    }
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+        let n = r.count::<(K, V)>(32)?;
+        let mut map = Self::new();
+        for _ in 0..n {
+            let k = K::read(r)?;
+            if map.last_key_value().is_some_and(|(prev, _)| prev >= &k) {
+                return Err(CookError::NonCanonical);
+            }
+            map.insert(k, V::read(r)?);
+        }
+        Ok(map)
+    }
+}
+impl Wire for String {
+    const MIN_BYTES: usize = 8;
+    fn write(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).write(out);
+        out.extend_from_slice(self.as_bytes())
+    }
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+        let n = r.count::<u8>(0)?;
+        Ok(core::str::from_utf8(r.take(n)?)
+            .map_err(|_| CookError::NonCanonical)?
+            .into())
+    }
+}
+// A record declaration fixes field order for reading, writing and preflight.
+macro_rules! record {
+    ($name:ty, $($field:ident : $t:ty),+ $(,)?) => {
+        impl Wire for $name {
+            const MIN_BYTES: usize = 0 $(+ <$t as Wire>::MIN_BYTES)+;
+            fn write(&self, out: &mut Vec<u8>) {
+                $(self.$field.write(out);)+
+            }
+            fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+                Ok(Self { $($field: <$t as Wire>::read(r)?),+ })
+            }
+        }
+    };
+}
+pub(crate) use record;
+macro_rules! ids {
+    ($($name:ident : $t:ty),* $(,)?) => {$(
+        impl Wire for $name {
+            const MIN_BYTES: usize = <$t as Wire>::MIN_BYTES;
+            fn write(&self, out: &mut Vec<u8>) {
+                self.0.write(out)
+            }
+            fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+                Ok(Self(<$t>::read(r)?))
+            }
+        }
+    )*};
+}
+use crate::TileVariantId;
+ids!(
+    IslandId: u64,
+    IslandIncarnation: u64,
+    SurfaceSheetId: u32,
+    LogicalFaceId: u64,
+    OffMeshLinkId: u64,
+    TileVariantId: u64,
+    TileEpoch: u64,
+    TopologyRevision: u64,
+    PoseRevision: u64,
+    AdmissionRevision: u64,
+);
+record!(
+    SurfaceKey,
+    island: IslandId,
+    incarnation: IslandIncarnation,
+    tile: TileCoord,
+    sheet: SurfaceSheetId,
+    face: LogicalFaceId,
+);
+impl Wire for TileCoord {
+    const MIN_BYTES: usize = 8;
+    fn write(&self, out: &mut Vec<u8>) {
+        (self.0, self.1).write(out)
+    }
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+        Ok(Self(i32::read(r)?, i32::read(r)?))
+    }
+}
+impl Wire for NavAreaId {
+    const MIN_BYTES: usize = 1;
+    fn write(&self, out: &mut Vec<u8>) {
+        out.push(self.index() as u8)
+    }
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+        Self::new(u8::read(r)?).ok_or(CookError::InvalidReference)
+    }
+}
+impl Wire for OffMeshLinkPolicy {
+    const MIN_BYTES: usize = 1;
+    fn write(&self, out: &mut Vec<u8>) {
+        out.push(*self as u8)
+    }
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+        match u8::read(r)? {
+            0 => Ok(Self::Open),
+            1 => Ok(Self::DrainOnly),
+            2 => Ok(Self::Closed),
+            _ => Err(CookError::NonCanonical),
+        }
+    }
+}
