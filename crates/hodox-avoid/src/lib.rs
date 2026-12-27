@@ -1,12 +1,17 @@
 //! Stateless deterministic local velocity coordination.
-
 #![forbid(unsafe_code)]
 #![no_std]
-
 extern crate alloc;
 
+mod frame;
+mod lp;
+mod orca;
+mod spatial_hash;
+
 use alloc::vec::Vec;
-use verim::{DVec2, Vec2, Vec3};
+pub use frame::{platform_local_velocity, platform_world_velocity};
+use lp::Line;
+use verim::Vec2;
 
 /// Radius convention inherited from the wall producer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,7 +21,6 @@ pub enum WallClearanceConvention {
     /// Already eroded for the selected agent.
     ErodedAgentCenter,
 }
-
 /// Stable identity used to disambiguate neighbors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AvoidAgentId(pub u64);
@@ -38,7 +42,6 @@ pub struct AvoidAgentInput {
     /// Closed vertical span, bottom first.
     pub height_span: [f32; 2],
 }
-
 /// Disc that maintains its velocity without reciprocal steering.
 #[derive(Debug, Clone, Copy)]
 pub struct PassiveObstacle {
@@ -51,7 +54,6 @@ pub struct PassiveObstacle {
     /// Closed vertical span.
     pub height_span: [f32; 2],
 }
-
 /// Stationary boundary in the batch frame.
 #[derive(Debug, Clone, Copy)]
 pub struct WallSegment {
@@ -62,43 +64,94 @@ pub struct WallSegment {
     /// Closed vertical span.
     pub height_span: [f32; 2],
 }
-
 /// Batch-wide velocity prediction parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct AvoidParams {
     /// Positive prediction window in seconds.
     pub horizon: f32,
 }
-
-/// Caller-provisioned candidate velocities, one per agent.
-#[derive(Debug, Default)]
-pub struct AvoidScratch(Vec<Vec2>);
-impl AvoidScratch {
-    /// Allocate once before entering the simulation loop.
-    pub fn with_capacity(agents: usize) -> Self {
-        Self(Vec::with_capacity(agents))
-    }
-
-    /// Maximum supported batch size without growth.
-    pub fn capacity(&self) -> usize {
-        self.0.capacity()
+/// Optional ORCA controls. The legacy API uses these defaults.
+#[derive(Debug, Clone, Copy)]
+pub struct AvoidOptions {
+    /// Emergency separation interval in seconds.
+    pub time_step: f32,
+    /// Reciprocal responsibility for agent-agent constraints.
+    pub responsibility: f32,
+    /// Optional shorter horizon for an imminent waypoint.
+    pub waypoint_horizon: f32,
+}
+impl Default for AvoidOptions {
+    fn default() -> Self {
+        Self {
+            time_step: 1.0 / 60.0,
+            responsibility: 0.5,
+            waypoint_horizon: 0.0,
+        }
     }
 }
-
-/// Result for the candidate evaluated by the M0 feasibility pass.
+/// Caller-provisioned working storage for a batch.
+#[derive(Debug, Default)]
+pub struct AvoidScratch {
+    pub(crate) candidates: Vec<Vec2>,
+    pub(crate) neighbors: Vec<usize>,
+    pub(crate) lines: Vec<Line>,
+    pub(crate) projected: Vec<Line>,
+    pub(crate) grid: spatial_hash::Grid,
+    pub(crate) obstacle_order: Vec<usize>,
+    pub(crate) wall_order: Vec<usize>,
+}
+impl AvoidScratch {
+    /// Allocate storage for a typical agent-only batch.
+    ///
+    /// Batches containing walls or passive obstacles should use
+    /// [`Self::with_batch_capacities`] so every fixed buffer is sized explicitly.
+    pub fn with_capacity(agents: usize) -> Self {
+        let line_capacity = agents.max(16);
+        Self {
+            candidates: Vec::with_capacity(agents),
+            neighbors: Vec::with_capacity(agents),
+            lines: Vec::with_capacity(line_capacity),
+            projected: Vec::with_capacity(line_capacity.saturating_mul(2)),
+            grid: spatial_hash::Grid::new(agents.max(1)),
+            obstacle_order: Vec::with_capacity(agents.max(16)),
+            wall_order: Vec::with_capacity(agents.max(16)),
+        }
+    }
+    /// Allocate explicit line and temporary LP capacity.
+    pub fn with_capacities(agents: usize, constraints: usize) -> Self {
+        let mut scratch = Self::with_capacity(agents);
+        scratch.lines = Vec::with_capacity(constraints);
+        scratch.projected = Vec::with_capacity(constraints);
+        scratch.obstacle_order = Vec::with_capacity(constraints);
+        scratch.wall_order = Vec::with_capacity(constraints);
+        scratch
+    }
+    /// Allocate enough ordered and LP storage for one complete batch shape.
+    pub fn with_batch_capacities(agents: usize, obstacles: usize, walls: usize) -> Self {
+        let constraints = agents.saturating_add(obstacles).saturating_add(walls);
+        let mut scratch = Self::with_capacities(agents, constraints);
+        scratch.obstacle_order = Vec::with_capacity(obstacles);
+        scratch.wall_order = Vec::with_capacity(walls);
+        scratch
+    }
+    /// Maximum supported batch size without growth.
+    pub fn capacity(&self) -> usize {
+        self.candidates.capacity()
+    }
+}
+/// Result for the velocity selected by the deterministic LP.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AvoidOutcome {
-    /// Candidate satisfies the conservative separation constraints.
+    /// Candidate satisfies every generated half-plane and the speed disc.
     Feasible(Vec2),
-    /// Candidate violates a constraint. The host chooses how to handle the fallback.
+    /// Constraints cannot all be met within the speed disc.
     Infeasible {
-        /// Current velocity, without a safety guarantee.
+        /// Best effort velocity.
         fallback: Vec2,
-        /// Maximum projected clearance deficit in distance units.
+        /// Maximum positive constraint deficit in distance units.
         violation: f32,
     },
 }
-
 /// Rejected batches leave caller output untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AvoidError {
@@ -108,146 +161,158 @@ pub enum AvoidError {
     ScratchTooSmall,
 }
 
-/// Compose translation, angular motion and rotated local velocity about positive Y.
-pub fn platform_world_velocity(
-    v_island: Vec3,
-    omega_y: f32,
-    lever_arm: Vec3,
-    yaw_rad: f32,
-    v_local: Vec3,
-) -> Vec3 {
-    let (sin, cos) = verim::sin_cos(yaw_rad);
-    v_island
-        + Vec3::new(omega_y * lever_arm.z, 0.0, -omega_y * lever_arm.x)
-        + Vec3::new(
-            cos * v_local.x + sin * v_local.z,
-            v_local.y,
-            cos * v_local.z - sin * v_local.x,
-        )
+pub(crate) fn overlaps(a: [f32; 2], b: [f32; 2]) -> bool {
+    a[0] <= b[1] && b[0] <= a[1]
 }
-
 fn valid_span([lo, hi]: [f32; 2]) -> bool {
     lo.is_finite() && hi.is_finite() && lo <= hi
 }
-
-fn overlaps(a: [f32; 2], b: [f32; 2]) -> bool {
-    a[0] <= b[1] && b[0] <= a[1]
-}
-
 fn positive(x: f32) -> bool {
     x.is_finite() && x > 0.0
 }
-
-fn wide(v: Vec2) -> DVec2 {
-    DVec2::new(f64::from(v.x), f64::from(v.y))
-}
-
-fn candidate(a: &AvoidAgentInput) -> Vec2 {
-    let v = wide(a.preferred_velocity);
-    let n = v.length();
-    if n <= f64::from(a.max_speed) {
-        return a.preferred_velocity;
+pub(crate) fn positive_loss(loss: f64) -> f32 {
+    if loss <= 0.0 {
+        0.0
+    } else {
+        (loss as f32).max(f32::MIN_POSITIVE)
     }
-    let clipped = v * (f64::from(a.max_speed) / n);
-    Vec2::new(clipped.x as f32, clipped.y as f32)
 }
 
-// Keep the initial separating plane for the entire linear prediction window.
-fn deficit(offset: DVec2, motion: DVec2, radius: f64) -> f64 {
-    let distance = offset.length();
-    if distance == 0.0 {
-        return radius.max(motion.length());
+fn validate(
+    a: &[AvoidAgentInput],
+    o: &[PassiveObstacle],
+    w: &[WallSegment],
+    p: AvoidParams,
+    x: AvoidOptions,
+) -> bool {
+    positive(p.horizon)
+        && positive(x.time_step)
+        && x.responsibility.is_finite()
+        && (0.0..=1.0).contains(&x.responsibility)
+        && x.waypoint_horizon.is_finite()
+        && a.iter().enumerate().all(|(i, v)| {
+            v.position.is_finite()
+                && v.velocity.is_finite()
+                && v.preferred_velocity.is_finite()
+                && positive(v.radius)
+                && v.max_speed.is_finite()
+                && v.max_speed >= 0.0
+                && valid_span(v.height_span)
+                && !a[..i].iter().any(|q| q.id == v.id)
+        })
+        && o.iter().all(|v| {
+            v.position.is_finite()
+                && v.velocity.is_finite()
+                && positive(v.radius)
+                && valid_span(v.height_span)
+        })
+        && w.iter().all(|v| {
+            valid_span(v.height_span)
+                && v.ends[0] != v.ends[1]
+                && v.ends.iter().all(|p| p.is_finite())
+        })
+}
+fn horizon(p: AvoidParams, x: AvoidOptions) -> f32 {
+    if x.waypoint_horizon > 0.0 && x.waypoint_horizon < p.horizon {
+        x.waypoint_horizon
+    } else {
+        p.horizon
     }
-    radius - distance + (offset.dot(motion) / distance).max(0.0)
 }
 
-/// Validate a whole batch and test speed-limited preferences against all neighbors.
-/// M0 checks conservative half-planes, leaving optimization of failed candidates
-/// to a later solver. Output follows input order. Neither path grows scratch.
-pub fn solve_orca_batch(
+fn capacity_precheck(
     agents: &[AvoidAgentInput],
     obstacles: &[PassiveObstacle],
     walls: &[WallSegment],
-    params: AvoidParams,
-    scratch: &mut AvoidScratch,
+    scratch: &AvoidScratch,
+    out: &[AvoidOutcome],
+) -> bool {
+    agents.len() <= scratch.candidates.capacity()
+        && agents.len() <= scratch.neighbors.capacity()
+        && agents.len() <= scratch.grid.capacity()
+        && agents.len() <= out.len()
+        && obstacles.len() <= scratch.obstacle_order.capacity()
+        && walls.len() <= scratch.wall_order.capacity()
+}
+
+fn line_capacity_precheck(
+    agents: &[AvoidAgentInput],
+    obstacles: &[PassiveObstacle],
+    walls: &[WallSegment],
+    scratch: &spatial_hash::Grid,
+    line_capacity: usize,
+    projected_capacity: usize,
+) -> bool {
+    agents.iter().enumerate().all(|(i, agent)| {
+        let wall_count = walls
+            .iter()
+            .filter(|wall| overlaps(agent.height_span, wall.height_span))
+            .count();
+        let obstacle_count = obstacles
+            .iter()
+            .filter(|obstacle| overlaps(agent.height_span, obstacle.height_span))
+            .count();
+        let needed = wall_count + obstacle_count + scratch.neighbor_count(agents, i);
+        needed <= line_capacity && needed <= projected_capacity
+    })
+}
+
+/// Solve one stateless batch with reciprocal ORCA and hard wall/obstacle constraints.
+pub fn solve_orca_batch(
+    a: &[AvoidAgentInput],
+    o: &[PassiveObstacle],
+    w: &[WallSegment],
+    p: AvoidParams,
+    s: &mut AvoidScratch,
     out: &mut [AvoidOutcome],
 ) -> Result<(), AvoidError> {
-    if agents.len() > scratch.capacity() || agents.len() > out.len() {
+    solve_orca_batch_with_options(a, o, w, p, AvoidOptions::default(), s, out)
+}
+
+/// Solve a batch with explicit emergency, reciprocal and waypoint settings.
+pub fn solve_orca_batch_with_options(
+    a: &[AvoidAgentInput],
+    o: &[PassiveObstacle],
+    w: &[WallSegment],
+    p: AvoidParams,
+    x: AvoidOptions,
+    s: &mut AvoidScratch,
+    out: &mut [AvoidOutcome],
+) -> Result<(), AvoidError> {
+    if !capacity_precheck(a, o, w, s, out) {
         return Err(AvoidError::ScratchTooSmall);
     }
-    if !positive(params.horizon)
-        || agents.iter().enumerate().any(|(i, a)| {
-            !a.position.is_finite()
-                || !a.velocity.is_finite()
-                || !a.preferred_velocity.is_finite()
-                || !positive(a.radius)
-                || !a.max_speed.is_finite()
-                || a.max_speed < 0.0
-                || !valid_span(a.height_span)
-                || agents[..i].iter().any(|b| a.id == b.id)
-        })
-        || obstacles.iter().any(|o| {
-            !o.position.is_finite()
-                || !o.velocity.is_finite()
-                || !positive(o.radius)
-                || !valid_span(o.height_span)
-        })
-        || walls.iter().any(|w| {
-            !valid_span(w.height_span)
-                || w.ends[0] == w.ends[1]
-                || !w.ends.iter().all(|v| v.is_finite())
-        })
-    {
+    if !validate(a, o, w, p, x) {
         return Err(AvoidError::InvalidInput);
     }
-    scratch.0.clear();
-    scratch.0.extend(agents.iter().map(candidate));
-    let horizon = f64::from(params.horizon);
-    for (i, a) in agents.iter().enumerate() {
-        let p = wide(a.position);
-        let v = wide(scratch.0[i]);
-        let r = f64::from(a.radius);
-        let mut loss = 0.0_f64;
-        for (j, b) in agents.iter().enumerate() {
-            if i != j && overlaps(a.height_span, b.height_span) {
-                loss = loss.max(deficit(
-                    wide(b.position) - p,
-                    (v - wide(scratch.0[j])) * horizon,
-                    r + f64::from(b.radius),
-                ));
-            }
-        }
-        for o in obstacles
-            .iter()
-            .filter(|o| overlaps(a.height_span, o.height_span))
-        {
-            loss = loss.max(deficit(
-                wide(o.position) - p,
-                (v - wide(o.velocity)) * horizon,
-                r + f64::from(o.radius),
-            ));
-        }
-        for w in walls
-            .iter()
-            .filter(|w| overlaps(a.height_span, w.height_span))
-        {
-            let start = wide(w.ends[0]);
-            let d = wide(w.ends[1]) - start;
-            let closest = start + d * ((p - start).dot(d) / d.dot(d)).clamp(0.0, 1.0);
-            let clearance = match w.clearance {
-                WallClearanceConvention::SolidBoundary => r,
-                WallClearanceConvention::ErodedAgentCenter => 0.0,
-            };
-            loss = loss.max(deficit(closest - p, v * horizon, clearance));
-        }
-        out[i] = if loss > 0.0 {
-            AvoidOutcome::Infeasible {
-                fallback: a.velocity,
-                violation: loss.clamp(f64::from(f32::from_bits(1)), f64::from(f32::MAX)) as f32,
-            }
-        } else {
-            AvoidOutcome::Feasible(scratch.0[i])
-        };
+
+    let h = horizon(p, x);
+    s.grid.build(a, f64::from(h));
+    if !line_capacity_precheck(a, o, w, &s.grid, s.lines.capacity(), s.projected.capacity()) {
+        return Err(AvoidError::ScratchTooSmall);
+    }
+
+    s.obstacle_order.clear();
+    s.obstacle_order.extend(0..o.len());
+    s.obstacle_order
+        .sort_unstable_by_key(|&index| spatial_hash::obstacle_order(&o[index]));
+    s.wall_order.clear();
+    s.wall_order.extend(0..w.len());
+    s.wall_order
+        .sort_unstable_by_key(|&index| spatial_hash::wall_order(&w[index]));
+
+    s.candidates.clear();
+    s.candidates.resize(a.len(), Vec2::ZERO);
+    for (i, agent) in a.iter().enumerate() {
+        s.candidates[i] = lp::narrow(
+            lp::clip(agent.preferred_velocity.into(), f64::from(agent.max_speed)),
+            f64::from(agent.max_speed),
+        );
+    }
+
+    for (i, output) in out.iter_mut().enumerate().take(a.len()) {
+        s.grid.neighbors(a, i, &mut s.neighbors);
+        *output = orca::solve_agent(i, a, o, w, h, x, s);
     }
     Ok(())
 }
