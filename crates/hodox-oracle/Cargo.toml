@@ -12,10 +12,13 @@ publish = false
 [lints]
 workspace = true
 
-[dev-dependencies]
+[dependencies]
 hodox = { workspace = true, features = ["2d", "3d"] }
 hodox-avoid.workspace = true
-hodox-cook.workspace = true
-verim.workspace = true
+hodox-cook = { workspace = true, features = ["2d", "3d"] }
+# Detect AVX2 at runtime in baseline x86-64 oracle builds.
+verim = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
 allocation-counter = "0.8.1"
 hodox-bake = { workspace = true, features = ["2d", "3d-rerecast"] }

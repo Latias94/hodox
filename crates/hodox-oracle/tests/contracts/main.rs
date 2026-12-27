@@ -7,6 +7,7 @@ mod m1b_search;
 mod m2_dynamic;
 mod m3_islands;
 mod m4_carve;
+mod m7_gate_a;
 mod simulation;
 mod velocity;
 mod wire;
