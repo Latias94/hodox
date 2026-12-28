@@ -13,3 +13,7 @@ hodox = { path = "../crates/hodox", default-features = false, features = ["2d", 
 hodox-cook = { path = "../crates/hodox-cook", default-features = false, features = ["2d", "3d"] }
 verim = { version = "0.4", default-features = false }
 hodox-avoid = { path = "../crates/hodox-avoid", default-features = false }
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0

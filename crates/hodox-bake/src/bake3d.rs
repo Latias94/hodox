@@ -41,6 +41,8 @@ impl Default for Bake3dSettings {
     }
 }
 /// Two-sided triangle soup in world XYZ. Vertical faces remain solid obstacles.
+/// Closed shells can still enclose walkable floors. Use a blocking area volume
+/// in [`Bake3dSettings::builder`] to declare a solid interior.
 #[derive(Debug, Clone, Default)]
 pub struct RawSurface3d {
     /// Three world positions per input face.
@@ -178,6 +180,14 @@ pub(crate) fn pipeline(
         || w * h > 0xff_ffff
     {
         return Err(BakeError::InvalidSettings);
+    }
+    // Repeated binary32 clipping planes can overflow rerecast's fixed polygon
+    // buffer. Check the largest spacing on each axis after any tile rebasing.
+    for axis in [0, 2] {
+        let limit = c.aabb.min[axis].abs().max(c.aabb.max[axis].abs());
+        if limit - limit.next_down() > c.cell_size {
+            return Err(BakeError::InvalidSettings);
+        }
     }
     let mut field = HeightfieldBuilder {
         aabb: c.aabb,

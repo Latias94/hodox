@@ -23,6 +23,30 @@ pub struct Tilemap2d {
     pub area_costs: [f64; AREA_COUNT],
 }
 
+impl Tilemap2d {
+    /// Map row-major `true` cells to area zero and `false` cells to walls.
+    /// Baking checks that the slice contains exactly `width * height` cells.
+    pub fn from_bool_grid(
+        width: usize,
+        height: usize,
+        cell_size: f64,
+        walkable: &[bool],
+        profile: AgentProfile,
+    ) -> Self {
+        let area = NavAreaId::new(0).unwrap();
+        Self {
+            width,
+            height,
+            origin: [0.; 2],
+            cell_size,
+            cells: walkable.iter().map(|&open| open.then_some(area)).collect(),
+            profile,
+            wall_clearance: WallClearanceConvention::SolidBoundary,
+            area_costs: [1.; AREA_COUNT],
+        }
+    }
+}
+
 /// Emit two CCW faces per walkable cell. A checkerboard saddle has two
 /// separate corner indices. Every orthogonal neighbor shares a complete edge.
 pub fn bake_tilemap_2d(map: &Tilemap2d) -> Result<RawMesh2d, BakeError> {

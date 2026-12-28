@@ -40,8 +40,31 @@ macro_rules! mount {
         world
     }};
 }
+// Clip the whole segment against the open interior, allowing boundary contact.
+#[cfg(any(feature = "2d", feature = "3d-rerecast"))]
+#[track_caller]
+fn assert_avoids(p: [f64; 2], end: [f64; 2], bounds: [f64; 4]) {
+    let [x, y, x1, y1] = bounds;
+    let mut span = [0.0_f64, 1.0_f64];
+    for (a, b, lo, hi) in [(p[0], end[0], x, x1), (p[1], end[1], y, y1)] {
+        if a == b {
+            if a <= lo || a >= hi {
+                span = [1., 0.];
+                break;
+            }
+        } else {
+            let u = (lo - a) / (b - a);
+            let v = (hi - a) / (b - a);
+            span[0] = span[0].max(u.min(v));
+            span[1] = span[1].min(u.max(v));
+        }
+    }
+    assert!(span[0] >= span[1], "{p:?} -> {end:?} crosses {bounds:?}");
+}
+
 #[cfg(feature = "2d")]
 mod planar {
+    mod stress;
     use super::*;
     use hodox_cook::{CookedBundle2d, DVec2 as P, orient_2d};
     fn flood(mask: u16, start: usize) -> u16 {
@@ -234,21 +257,7 @@ mod planar {
                 };
                 // Intersect each whole segment with the two open hole interiors.
                 for x in [2., 8.] {
-                    let mut span = [0.0_f64, 1.0_f64];
-                    for (a, b, lo, hi) in [(p.x, end.x, x, x + 2.), (p.y, end.y, 3., 5.)] {
-                        if a == b {
-                            if a <= lo || a >= hi {
-                                span = [1., 0.];
-                                break;
-                            }
-                        } else {
-                            let u = (lo - a) / (b - a);
-                            let v = (hi - a) / (b - a);
-                            span[0] = span[0].max(u.min(v));
-                            span[1] = span[1].min(u.max(v));
-                        }
-                    }
-                    assert!(span[0] >= span[1]);
+                    assert_avoids([p.x, p.y], [end.x, end.y], [x, 3., x + 2., 5.]);
                 }
                 p = end;
             }
@@ -288,6 +297,7 @@ mod planar {
 
 #[cfg(feature = "3d-rerecast")]
 mod spatial {
+    mod stress;
     mod volumes;
     use super::*;
     use hodox_cook::{CookedBundle3d, DVec3 as P};

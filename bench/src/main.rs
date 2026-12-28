@@ -2,7 +2,10 @@
 
 use hodox::{filter::*, identity::*, *};
 use hodox_avoid as avoid;
-use hodox_cook::{RawMesh2d, TileGridSpec};
+use hodox_cook::{
+    CookedBundle2d, PortableCheckpoint, RawMesh2d, SparseDelta, TileGridSpec, apply_delta,
+    compute_delta, export_checkpoint_2d, mount_bundle_2d, restore_checkpoint_2d,
+};
 use std::{hint::black_box, sync::Arc, time::Instant};
 use verim::{DVec2 as P, DVec3 as Q, Vec2, fp_guard::DeterministicFpGuard};
 
@@ -77,22 +80,19 @@ fn tile<V: SurfacePoint>(vertices: Vec<V>, tris: Vec<[u32; 3]>) -> Arc<NavTile<V
     )
 }
 
+fn rectangle(w: f64, h: f64) -> RawMesh2d {
+    RawMesh2d::new(
+        vec![[0., 0.], [w, 0.], [w, h], [0., h]],
+        QUAD.to_vec(),
+        profile(),
+    )
+}
+
 fn strip(width: u32) -> NavWorld2d {
-    let w = f64::from(width);
-    let asset = RawMesh2d {
-        vertices: vec![[0., 0.], [w, 0.], [w, 1.], [0., 1.]],
-        triangles: QUAD.to_vec(),
-        areas: vec![area(); 2],
-        area_costs: [1.; AREA_COUNT],
-        profile: profile(),
-        wall_clearance: WallClearanceConvention::SolidBoundary,
-    }
-    .compile(TileGridSpec {
-        origin: [0.; 2],
-        tile_size: 1.,
-    })
-    .unwrap();
-    let world = hodox_cook::mount_bundle_2d(&asset).unwrap();
+    let asset = rectangle(f64::from(width), 1.)
+        .compile(TileGridSpec::origin_zero(1.))
+        .unwrap();
+    let world = mount_bundle_2d(&asset).unwrap();
     assert_eq!(world.view().tiles().len(), width as usize);
     world
 }
@@ -317,6 +317,102 @@ fn queries(n: usize) {
     );
 }
 
+fn large_world(n: usize, heavy: usize) {
+    let asset = rectangle(64., 32.)
+        .compile(TileGridSpec::origin_zero(1.))
+        .unwrap();
+    let world = mount_bundle_2d(&asset).unwrap();
+    let view = world.view();
+    assert_eq!(view.tiles().len(), 2048);
+    let q = view.query();
+    let filter = NavQueryFilter::new(profile(), NavAreaMask::ALL);
+    measure(
+        "nearest_surface_2048_tiles",
+        n,
+        |i| P::new((i % 64) as f64 + 0.25, (i % 32) as f64 + 0.75),
+        |p| q.nearest_surface(p, P::splat(0.5), filter).unwrap(),
+    );
+
+    let budget = QueryBudget(2_000_000);
+    let mut scratch = QueryScratch::with_capacity(32768, 8192);
+    let mut out = PathOutput2d::with_capacity(1024);
+    let mut steps = Vec::with_capacity(1024);
+    measure(
+        "find_path_funnel_2048_tiles",
+        heavy,
+        |_| (P::new(0.25, 16.25), P::new(63.75, 16.75)),
+        |(a, b)| {
+            assert_eq!(
+                q.find_path(a, b, filter, budget, &mut scratch, &mut out),
+                SearchOutcome::Complete
+            );
+            assert_eq!(
+                q.pull_funnel(&out.corridor, budget, &mut scratch, &mut steps),
+                SearchOutcome::Complete
+            );
+            black_box(&steps);
+        },
+    );
+    assert!(out.corridor.tiles().count() >= 64);
+    assert_eq!(steps, out.steps);
+
+    // A 4x4 box just inside the southern edge contains real wall fragments.
+    let mut walls = [NavWallSegment2d::default(); 32];
+    measure(
+        "collect_wall_segments_2048_tiles",
+        n,
+        |_| (P::new(30., 0.), P::new(34., 4.)),
+        |(min, max)| {
+            let count = q
+                .collect_wall_segments(min, max, filter, &mut walls)
+                .unwrap();
+            assert!(count > 0);
+            black_box(&walls[..count]);
+        },
+    );
+}
+
+fn wire(n: usize) {
+    let grid = TileGridSpec::origin_zero(1.);
+    let mesh = rectangle(8., 4.);
+    measure(
+        "cook_slice_and_encode_hodxbn",
+        n,
+        |_| mesh.clone(),
+        |source| {
+            let bundle = source.compile(grid).unwrap();
+            let bytes = bundle.encode().unwrap();
+            let decoded = CookedBundle2d::decode(&bytes).unwrap();
+            assert_eq!(decoded.tiles.len(), 32);
+            (bundle, bytes, decoded)
+        },
+    );
+
+    // Keep a pending cross-seam carve in the delta. Time both wire frames
+    // and restore from the decoded base plus the decoded patch.
+    let asset = mesh.compile(grid).unwrap();
+    let mut world = mount_bundle_2d(&asset).unwrap();
+    let base = export_checkpoint_2d(&world, &asset).unwrap();
+    let mut tx = world.begin_transaction_at(1);
+    tx.upsert_obstacle(
+        ObstacleId(1),
+        DynamicObstacle::new(P::new(3.875, 1.25), P::new(4.125, 1.75)),
+    );
+    world.commit(tx).unwrap();
+    let round_trip = |world: &NavWorld2d| {
+        let target = export_checkpoint_2d(world, &asset).unwrap();
+        let patch = compute_delta(&base, &target);
+        let cp = base.encode().unwrap();
+        let dl = patch.encode().unwrap();
+        let decoded = PortableCheckpoint::decode(&cp).unwrap();
+        let delta = SparseDelta::decode(&dl).unwrap();
+        let applied = apply_delta(&decoded, &delta).unwrap();
+        restore_checkpoint_2d(&applied, &asset).unwrap()
+    };
+    assert_eq!(round_trip(&world).digest(), world.digest());
+    measure("checkpoint_export_delta_restore", n, |_| &world, round_trip);
+}
+
 fn orca(n: usize, count: usize) {
     use avoid::*;
     let agents: Vec<_> = (0..count)
@@ -380,7 +476,9 @@ fn main() {
             "release"
         }
     );
-    println!("\nCOW 2,048 tiles · 2D queries 8 tiles · ship at 2²⁴ · ORCA two walls");
+    println!(
+        "\nCOW 2,048 tiles · 2D queries 8 and 2,048 tiles · wire 32 tiles · ship at 2²⁴ · ORCA two walls"
+    );
     println!(
         "\nSnapshot capture reports µs per operation over batches of {CAPTURES}. Other samples time one operation.\n"
     );
@@ -403,6 +501,8 @@ fn main() {
         &[A],
     );
     queries(n);
+    large_world(n, heavy);
+    wire(heavy);
     for count in [30, 200, 1000] {
         orca(if count == 1000 { heavy } else { n }, count);
     }

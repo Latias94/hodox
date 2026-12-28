@@ -42,6 +42,16 @@ pub struct TileGridSpec {
     pub tile_size: f64,
 }
 impl TileGridSpec {
+    /// Set the lower corner of tile (0, 0) and the tile side length.
+    pub const fn new(origin: [f64; 2], tile_size: f64) -> Self {
+        Self { origin, tile_size }
+    }
+
+    /// Place the lower corner of tile (0, 0) at the local origin.
+    pub const fn origin_zero(tile_size: f64) -> Self {
+        Self::new([0.; 2], tile_size)
+    }
+
     pub(crate) fn validate(self) -> Result<()> {
         if self.origin.into_iter().all(finite) && self.tile_size.is_finite() && self.tile_size > 0.
         {
@@ -306,6 +316,40 @@ impl<const D: usize> Builder<D> {
 }
 
 impl<const D: usize> RawMesh<D> {
+    /// Start with solid boundaries, area zero on every face and unit costs.
+    /// Geometry and attributes are validated together by [`Self::compile`].
+    pub fn new(vertices: Vec<[f64; D]>, triangles: Vec<[u32; 3]>, profile: AgentProfile) -> Self {
+        Self {
+            vertices,
+            areas: vec![NavAreaId::new(0).unwrap(); triangles.len()],
+            triangles,
+            profile,
+            area_costs: [1.; AREA_COUNT],
+            wall_clearance: WallClearanceConvention::SolidBoundary,
+        }
+    }
+
+    /// Assign one traversal area per triangle in source order.
+    #[must_use]
+    pub fn with_areas(mut self, areas: Vec<NavAreaId>) -> Self {
+        self.areas = areas;
+        self
+    }
+
+    /// Set a finite, positive traversal cost for one area.
+    #[must_use]
+    pub fn with_area_cost(mut self, area: NavAreaId, cost: f64) -> Self {
+        self.area_costs[area.index()] = cost;
+        self
+    }
+
+    /// Declare whether the source boundary already accounts for agent radius.
+    #[must_use]
+    pub fn with_wall_clearance(mut self, wall_clearance: WallClearanceConvention) -> Self {
+        self.wall_clearance = wall_clearance;
+        self
+    }
+
     /// Compile one island and variant (both zero), preserving source indices.
     pub fn compile(mut self, mut grid: TileGridSpec) -> Result<CookedBundle<D>> {
         grid.origin = grid.origin.map(zero);

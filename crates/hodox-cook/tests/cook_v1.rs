@@ -267,6 +267,8 @@ fn canonical_bundles_and_reference_checks() {
     assert_eq!(b.encode(), Err(CookError::InvalidReference));
 }
 
+#[path = "cook_v1/constructors.rs"]
+mod constructors;
 #[path = "cook_v1/wire.rs"]
 mod wire;
 use wire::{flipped, state};
