@@ -1,4 +1,8 @@
 //! Deterministic scalar operations. Tiny finite coordinates retain their bits.
+//!
+//! Use [`canonicalize_f64`] at serialization boundaries and
+//! [`is_canonical_finite_f64`] when validating incoming coordinates. The host
+//! sets the worker's floating-point environment via [`crate::prelude::DeterministicFpGuard`].
 
 pub use verim::{sqrt_f32, sqrt_f64};
 

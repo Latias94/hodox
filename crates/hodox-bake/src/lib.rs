@@ -1,13 +1,56 @@
-//! Offline geometry producers for the canonical hodox surface compiler.
+//! Bake tilemaps, contours, terrain and triangle soups into walkable surfaces offline.
 //!
-//! Enable `2d` for constrained polygon domains and orthogonal cell maps.
-//! Enable `3d-rerecast` for triangle soups and direct binary64 terrain.
-//! The features can be combined. Producers return indexed surfaces or
-//! compile them directly into HODXBN assets via `hodox-cook`.
+//! Run this crate in the editor or asset pipeline. Ship HODXBN v1 bytes to
+//! [`hodox_cook`] for validation and mounting. The offline build pins `rerecast`
+//! to `=1.0.0` so a voxelizer upgrade is an explicit asset change. Keeping it and
+//! `spade` here isolates their standard-library dependencies and build costs from
+//! the deterministic runtime.
 //!
-//! Planar domains and direct heightfields use the supplied clearance
-//! convention without modifying the footprint. Voxel builds erode by the
-//! profile radius only when targeting an agent-center boundary.
+//! | Feature | Input | Output |
+//! | --- | --- | --- |
+//! | `2d` | XY contours, holes, area regions or row-major grids | Constrained triangulation or indexed cells |
+//! | `3d-rerecast` | Local XYZ triangles or a binary64 heightfield | Voxelized detail mesh or direct terrain triangles |
+//!
+//! Features are additive and disabled by default. Functions ending in `_to_bundle`
+//! also slice the mesh on a [`TileGridSpec`]. Other producers return an indexed
+//! mesh that the host can inspect first.
+//!
+//! # Bake a grid (`2d`)
+//!
+//! ```
+//! # #[cfg(feature = "2d")]
+//! # {
+//! use hodox_bake::{AgentProfile, Tilemap2d, TileGridSpec, bake_tilemap_2d_to_bundle};
+//!
+//! let map = Tilemap2d::from_bool_grid(2, 2, 1., &[true, true, false, true],
+//!     AgentProfile::humanoid_default());
+//! let bundle = bake_tilemap_2d_to_bundle(&map, TileGridSpec::origin_zero(2.)).unwrap();
+//! assert_eq!(bundle.tiles.len(), 1);
+//! # }
+//! ```
+//!
+//! # Voxelize a ramp (`3d-rerecast`)
+//!
+//! ```
+//! # #[cfg(feature = "3d-rerecast")]
+//! # {
+//! use hodox_bake::{Bake3dSettings, RawSurface3d, TileGridSpec, bake_trimesh_3d_to_bundle};
+//!
+//! let [a, b, c, d] = [[0., 0., 0.], [12., 3., 0.], [12., 3., 8.], [0., 0., 8.]];
+//! let ramp = RawSurface3d { triangles: vec![[a, c, b], [a, d, c]], areas: None };
+//! let settings = Bake3dSettings::default();
+//! let bundle = bake_trimesh_3d_to_bundle(&ramp, &settings, TileGridSpec::origin_zero(6.)).unwrap();
+//! assert!(!bundle.seams.is_empty());
+//! # }
+//! ```
+//!
+//! # Clearance at the source
+//!
+//! Planar domains and direct heightfields carry the supplied
+//! [`WallClearanceConvention`] without changing the footprint. Voxel builds erode
+//! by the profile radius only for [`WallClearanceConvention::ErodedAgentCenter`].
+//! Pass the resulting per-edge convention through to local avoidance.
+
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "2d")]

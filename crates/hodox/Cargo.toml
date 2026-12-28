@@ -20,3 +20,27 @@ std = ["verim/std"]
 [dependencies]
 verim.workspace = true
 blake3.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "hello_2d"
+required-features = ["2d"]
+
+[[example]]
+name = "hello_3d"
+required-features = ["3d"]
+
+[[example]]
+name = "moving_ship_boarding"
+required-features = ["3d"]
+
+[[example]]
+name = "dynamic_carve_and_rollback"
+required-features = ["2d"]
+
+[[example]]
+name = "provisional_streaming"
+required-features = ["2d"]

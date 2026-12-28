@@ -1,4 +1,12 @@
 //! Query storage, result contracts and dimension-specific world facades.
+//!
+//! With either dimension enabled, commit edits through `NavWorld`, retain a
+//! `NavView` for the whole planning pass and reuse one `QueryScratch` per worker.
+//! Treat [`SearchOutcome::Unknown`] as missing evidence. Only
+//! [`SearchOutcome::Unreachable`] proves that a route does not exist.
+//!
+//! A continuous trace cannot board a link. On [`NavRaycastOutcome::Hit`] commit
+//! at most the returned segment and let the host decide whether to slide or replan.
 
 /// Evidence produced by a bounded search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

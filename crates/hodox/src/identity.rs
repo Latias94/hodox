@@ -1,4 +1,8 @@
 //! Logical names, physical handles and branch-local publication authority.
+//!
+//! Persist [`SurfaceKey`] for rebinding. Resolve a [`PolyHandle`] only in the
+//! view that issued it. Keep [`PublicationToken`] with its work item and reject
+//! late results after restore, even when all logical keys still match.
 
 use alloc::sync::Arc;
 

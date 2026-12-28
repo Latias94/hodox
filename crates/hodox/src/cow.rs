@@ -1,4 +1,8 @@
 //! Persistent B+ tree. A snapshot shares the root and a write detaches one path.
+//!
+//! Use [`PagedCowMap::shared_leaf_count`] to measure sharing across retained
+//! roots. [`PagedCowMap::diff`] visits logical differences. Page addresses and
+//! allocation counts have no place in a simulation digest.
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::ops::{Bound, Index, Range, RangeBounds};
 

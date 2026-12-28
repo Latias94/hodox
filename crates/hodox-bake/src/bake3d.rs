@@ -7,6 +7,9 @@ use rerecast::{
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Offline resolution, simplification and profile product.
+///
+/// Use [`bake_trimesh_3d_to_bundle`] for a single voxelization pass or
+/// [`bake_tiled_3d_to_bundle`] for tile-local rasterization.
 #[derive(Debug, Clone)]
 pub struct Bake3dSettings {
     /// Sampling, regions, contours, detail and area volumes. The input bounds,

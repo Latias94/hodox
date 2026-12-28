@@ -1,4 +1,8 @@
 //! Feature-gated translation between portable roots and runtime worlds.
+//!
+//! Mount once at level load. Export against the same [`CookedBundle`] after
+//! publishing edits. Restore checks the bundle digest before binding logical
+//! products and mints fresh authority for the receiving branch.
 use crate::{CookError, CookedBundle, DVec3, TileKey, checkpoint::*, codec::Result};
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use hodox::{

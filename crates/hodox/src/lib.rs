@@ -1,5 +1,126 @@
-//! Deterministic navigation on 2D and 3D walkable surfaces.
-
+//! Deterministic pathfinding on 2D and 3D walkable surfaces, with moving islands,
+//! incremental carving and copy-on-write rollback.
+//!
+//! [Website](https://frankorz.com/hodox/) · [Interactive sandbox](https://frankorz.com/hodox/sandbox/) ·
+//! [Source](https://github.com/Latias94/hodox) · [Host integration](https://github.com/Latias94/hodox/blob/main/docs/host-integration.md)
+//!
+//! Enable `2d`, `3d` or both. The runtime uses `no_std` with `alloc`. The host owns
+//! the clock, motion and history ring. Each simulation worker enters a
+//! [`DeterministicFpGuard`](prelude::DeterministicFpGuard) for its part of each tick.
+//!
+//! ```text
+//! hodox-bake  ->  hodox-cook  ->  hodox                       ->  hodox-avoid
+//! offline         HODXBN v1       NavWorld2d / NavWorld3d         ORCA
+//! contours        tiles           + NavSnapshot (CoW)             velocities
+//! voxelization    seams           + Tier 1 carve + NavIsland
+//!                                 view -> corridor -> walls
+//! ```
+//!
+//! Submit edits through a transaction, then plan and trace against one immutable
+//! view. A path includes pulled corners and explicit link actions. Keep the corridor
+//! to validate the untraveled suffix on later ticks. Pass walls to the independent
+//! avoidance solver in a shared local frame, then raycast the proposed displacement.
+//!
+//! # Coordinate conventions
+//!
+//! | Feature | Position | Positive yaw in radians |
+//! | --- | --- | --- |
+//! | `2d` | XY plane, `DVec2` | Counterclockwise about +Z, +X turns toward +Y |
+//! | `3d` | XZ ground with +Y up, `DVec3` | Right-handed about +Y, +X turns toward −Z |
+//!
+//! Convert engine axes once at the import boundary. Screen coordinates often grow
+//! downward. A 3D probe needs the intended floor's Y even when two floors share XZ.
+//! World positions stay in `f64` until the host subtracts a nearby batch origin.
+//!
+//! # Walk across a room (`2d`)
+//!
+//! ```
+//! # #[cfg(feature = "2d")]
+//! # {
+//! use hodox::d2::prelude::*;
+//!
+//! let _guard = DeterministicFpGuard::enter();
+//! let profile = AgentProfile::humanoid_default();
+//! let tile = NavTile2d::from_triangles(
+//!     [DVec2::ZERO, DVec2::X, DVec2::ONE, DVec2::Y].map(|p| p * 4.),
+//!     [[0, 1, 2], [0, 2, 3]], profile, WallClearanceConvention::SolidBoundary,
+//! ).unwrap();
+//! let mut world = NavWorld2d::new();
+//! let mut tx = world.begin_transaction();
+//! tx.mount_tile(TileCoord(0, 0), tile.into());
+//! world.commit(tx).unwrap();
+//!
+//! let view = world.view();
+//! let mut scratch = QueryScratch::with_capacity(32, 8);
+//! let mut path = PathOutput2d::with_capacity(8);
+//! let status = view.query().find_path(
+//!     DVec2::new(1., 3.), DVec2::new(3., 1.), NavQueryFilter::all(profile),
+//!     QueryBudget(512), &mut scratch, &mut path,
+//! );
+//! assert_eq!(status, SearchOutcome::Complete);
+//! assert_eq!(path.corridor.len(), 2);
+//! path.clear(); // Cancel the route and reuse the same buffers next tick.
+//! assert!(path.corridor.is_empty() && path.steps.capacity() >= 8);
+//! # }
+//! ```
+//!
+//! # Project onto a ramp (`3d`)
+//!
+//! ```
+//! # #[cfg(feature = "3d")]
+//! # {
+//! use hodox::d3::prelude::*;
+//!
+//! let _guard = DeterministicFpGuard::enter();
+//! let profile = AgentProfile::humanoid_default();
+//! let ramp = NavTile3d::from_triangles(
+//!     [DVec3::ZERO, DVec3::new(4., 2., 0.), DVec3::Z * 4.],
+//!     [[0, 1, 2]], profile, WallClearanceConvention::SolidBoundary,
+//! ).unwrap();
+//! let mut world = NavWorld3d::new();
+//! let mut tx = world.begin_transaction();
+//! tx.mount_tile(TileCoord(0, 0), ramp.into());
+//! world.commit(tx).unwrap();
+//!
+//! let view = world.view();
+//! let filter = NavQueryFilter::all(profile);
+//! let hit = view.query().nearest_surface(
+//!     DVec3::new(1., 0.6, 1.), DVec3::Y * 0.25, filter,
+//! ).unwrap();
+//! assert_eq!(hit.point.y, 0.5);
+//! let trace = view.query().nav_raycast(hit.point, DVec3::new(2., 0., 1.), filter);
+//! assert_eq!(trace.outcome, NavRaycastOutcome::Clear);
+//! assert_eq!(trace.position.y, 1.);
+//! # }
+//! ```
+//!
+//! # Module guide
+//!
+//! | Module | Start here to… |
+//! | --- | --- |
+//! | [`prelude`] | Import shared types and every enabled facade. |
+//! | [`query`] | Publish transactions, capture snapshots, find paths and trace steps. |
+//! | [`cow`] | Inspect page sharing and diff persistent maps. |
+//! | [`seam`] | Prove border connectivity and test climb intervals. |
+//! | [`filter`] | Set areas, costs and traversal policy. |
+//! | [`identity`] | Separate persistent keys from view handles and publication rights. |
+//! | [`wire`] | Bound HODX frames and cumulative decoding work. |
+//! | [`hash`] | Frame canonical fields for domain-separated BLAKE3 digests. |
+//! | [`math`] | Canonicalize scalars and evaluate orientation. |
+#![cfg_attr(feature = "2d", doc = "| [`d2`] | Work in XY with `d2::prelude::*`. |")]
+#![cfg_attr(
+    feature = "3d",
+    doc = "| [`d3`] | Work on elevated sheets with `d3::prelude::*`. |"
+)]
+#![cfg_attr(
+    any(feature = "2d", feature = "3d"),
+    doc = "| [`surface`] | Validate indexed triangles and choose wall clearance. |
+| [`dynamic`] | Select prebaked variants or queue obstacle changes. |
+| [`carve`] | Limit Tier 1 construction and inspect deferred groups. |
+| [`island`] | Transform points and directions on a moving deck. |
+| [`link`] | Pin traversal endpoints to world or island coordinates. |
+| [`spatial`] | Understand the bounds index behind local queries. |"
+)]
 #![forbid(unsafe_code)]
 #![no_std]
 
@@ -65,7 +186,8 @@ pub mod prelude {
     pub use verim::fp_guard::DeterministicFpGuard;
 }
 
-/// Planar navigation.
+/// Planar navigation in XY. Import [`d2::prelude`] for [`NavWorld2d`] and
+/// `DVec2`. Positive yaw carries the X axis toward Y.
 #[cfg(feature = "2d")]
 pub mod d2 {
     /// Host types for XY surfaces.
@@ -75,7 +197,8 @@ pub mod d2 {
     }
 }
 
-/// Navigation on spatial sheets.
+/// Walkable sheets in XZ with elevation along +Y. Import [`d3::prelude`]
+/// for [`NavWorld3d`] and `DVec3`. Bound vertical searches to the intended floor.
 #[cfg(feature = "3d")]
 pub mod d3 {
     /// Host types for XZ surfaces with Y elevation.

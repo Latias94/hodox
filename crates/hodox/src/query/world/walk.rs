@@ -7,7 +7,7 @@ use crate::{
 use core::borrow::Borrow;
 use verim::{DVec2, DVec3};
 
-/// Result of tracing a horizontal segment on connected sheets in the local frame.
+/// Trace on connected sheets in the input frame (world or island-local).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NavRaycastResult<V> {
     /// How the trace ended.
@@ -33,6 +33,9 @@ pub type NavRaycastResult3d = NavRaycastResult<DVec3>;
 pub struct QueryCapacityError;
 
 /// Directed wall with traversable space on the left in XY or XZ.
+///
+/// Keep [`Self::clearance`] with each fragment. For a local avoidance batch,
+/// pair [`Self::rebased_ends_f32`] with [`Self::rebased_height_span_f32`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NavWallSegment<V> {
     /// Stable identity of this boundary fragment.
@@ -41,7 +44,7 @@ pub struct NavWallSegment<V> {
     pub key: SurfaceKey,
     /// Side in normalized face winding.
     pub edge: u8,
-    /// Directed endpoints in local coordinates.
+    /// Endpoints in the collection frame (world or island-local).
     pub ends: [V; 2],
     /// Horizontal blocking normal pointing out of the face.
     pub normal: V,

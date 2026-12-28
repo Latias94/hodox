@@ -85,6 +85,7 @@ impl MetadataDelta {
 pub type Changes<K, V> = BTreeMap<K, Option<V>>;
 /// Base-bound sparse logical patch.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[doc(alias = "HODXDL")]
 pub struct SparseDelta {
     /// Expected input checkpoint digest.
     pub base_digest: [u8; 32],

@@ -26,6 +26,7 @@ pub struct Tilemap2d {
 impl Tilemap2d {
     /// Map row-major `true` cells to area zero and `false` cells to walls.
     /// Baking checks that the slice contains exactly `width * height` cells.
+    /// Pass the result to [`bake_tilemap_2d_to_bundle`] for a mountable asset.
     pub fn from_bool_grid(
         width: usize,
         height: usize,

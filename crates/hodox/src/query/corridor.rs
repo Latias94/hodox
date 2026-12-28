@@ -255,7 +255,9 @@ impl<V> PathOutput<V> {
             cost: 0.,
         }
     }
-    pub(super) fn clear(&mut self) {
+    /// Discard a cancelled route, its dependencies and cost without releasing storage.
+    /// [`NavQuery::find_path`] already does this at the start of each request.
+    pub fn clear(&mut self) {
         self.steps.clear();
         self.corridor.visits.clear();
         self.corridor.products.clear();

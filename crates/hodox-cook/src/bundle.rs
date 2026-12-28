@@ -275,6 +275,7 @@ record!(TileGridSpec, origin: [f64; 2], tile_size: f64);
 
 /// Canonical asset directory for one dimension.
 #[derive(Clone, Debug, PartialEq)]
+#[doc(alias = "HODXBN")]
 pub struct CookedBundle<const D: usize> {
     /// Shared local grid.
     pub grid: TileGridSpec,

@@ -21,3 +21,7 @@ std = ["hodox/std", "verim/std"]
 hodox.workspace = true
 verim.workspace = true
 blake3.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

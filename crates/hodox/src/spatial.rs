@@ -1,4 +1,8 @@
 //! Deterministic, flat AABB index used by immutable surface tiles.
+//!
+//! An [`Aabb`] intersection supplies candidates. Surface queries still check
+//! exact geometry, masks and the active profile. Use [`Bvh::visit`] when a
+//! caller needs to filter candidates without collecting a temporary list.
 
 use alloc::vec::Vec;
 

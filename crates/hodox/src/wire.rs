@@ -1,5 +1,9 @@
 //! HODX v1 framing. A frame has six magic bytes, a little-endian u16 version,
 //! a little-endian u64 payload length, then exactly that many payload bytes.
+//!
+//! Decode one exact frame with [`EnvelopeHeader::decode_frame`]. Share a
+//! [`BinaryBudget`] across the stream, including nested collections. The
+//! `hodox-cook` crate validates the typed payload for each [`WireProtocol`].
 
 /// Canonical protocol version.
 pub const WIRE_VERSION: u16 = 1;

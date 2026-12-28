@@ -1,11 +1,43 @@
-//! Canonical surface compilation and HODX wire formats.
+//! Compile indexed walkable surfaces into tiled assets and exchange portable navigation state.
 //!
-//! [`RawMesh2d::compile`] and [`RawMesh3d::compile`] produce indexed assets
-//! without enabling either runtime facade. Features `2d` and `3d` add tile
-//! conversion. Register each selected [`CookedSeam`] once in the transaction
-//! that mounts its endpoints.
+//! [`RawMesh2d::compile`] and [`RawMesh3d::compile`] work with no default features.
+//! Enable `2d` or `3d` to mount bundles and export or restore runtime worlds. The
+//! compiler and codecs use `no_std` with `alloc`, so a host can cook procedural
+//! surfaces without shipping the offline voxelizer.
 //!
-//! # Wire v1
+//! # Slice and round-trip a floor
+//!
+//! ```
+//! use hodox_cook::{CookedBundle2d, RawMesh2d, TileGridSpec, hodox::identity::AgentProfile};
+//!
+//! let floor = RawMesh2d::new(
+//!     vec![[0., 0.], [4., 0.], [4., 2.], [0., 2.]],
+//!     vec![[0, 1, 2], [0, 2, 3]], AgentProfile::humanoid_default(),
+//! );
+//! let bundle = floor.compile(TileGridSpec::origin_zero(2.)).unwrap();
+//! let bytes = bundle.encode().unwrap();
+//! let loaded = CookedBundle2d::decode(&bytes).unwrap();
+//! assert_eq!(loaded.tiles.len(), 2);
+//! assert!(!loaded.seams.is_empty());
+//! assert_eq!(loaded.digest().unwrap(), bundle.digest().unwrap());
+//! ```
+//!
+//! The [`slicer`] preserves shared source edges and records the parent of a face
+//! split by a tile cut. Coincident walls remain separate. Mount a complete bundle
+//! or register each selected [`CookedSeam`] once alongside both of its endpoints.
+//!
+//! # Choose a frame
+//!
+//! | Protocol | Payload | Receiver |
+//! | --- | --- | --- |
+//! | HODXBN v1 | [`CookedBundle`] of profiles, tiles, seams and links | Verify the asset digest and mount the selected products. |
+//! | HODXCP v1 | [`PortableCheckpoint`] with pending work and optional streaming candidate | Bind to the matching stripped bundle. |
+//! | HODXDL v1 | [`SparseDelta`] between two checkpoints | Use [`apply_delta`] to check both base and target digests. |
+//!
+//! Compare divergent roots with [`diff::diff_checkpoints`]. Treat the wire budget
+//! as a stream resource when processing a checkpoint followed by many deltas.
+//!
+//! # Wire layout
 //!
 //! After the 16-byte HODX header, a `u8` count precedes a sorted directory
 //! of `(u8 tag, u64 byte_length)` entries. Bodies follow contiguously in

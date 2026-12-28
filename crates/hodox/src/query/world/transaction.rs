@@ -115,7 +115,8 @@ impl<V> NavTransaction<V> {
     pub fn mount_tile_package(&mut self, coord: TileCoord, package: TilePackage<V>) {
         self.mount_tile_on_island(IslandId(0), coord, package);
     }
-    /// Mount local geometry or an owned package on a specific island.
+    /// Mount a [`NavTile`], a shared tile or a [`TilePackage`] on a specific island.
+    /// Vertices use the island's local axes. Set its world transform with [`Self::mount_island`].
     pub fn mount_tile_on_island(
         &mut self,
         island: IslandId,

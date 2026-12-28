@@ -237,6 +237,10 @@ pub(super) fn pull<V: SurfacePoint>(
 }
 impl<V: SurfacePoint> NavQuery<'_, V> {
     /// Revalidate and string-pull the remaining suffix into a preallocated vector.
+    ///
+    /// Starts at the current visit's stored entry, which can differ from the agent's
+    /// live position after [`PathCorridor::advance`]. The output uses current world
+    /// poses. Steer toward the next corner and trace motion with [`Self::nav_raycast`].
     pub fn pull_funnel(
         &self,
         corridor: &PathCorridor,

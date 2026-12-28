@@ -1,4 +1,55 @@
-//! Stateless deterministic local velocity coordination.
+//! Stateless ORCA velocity coordination for crowds in one planar frame.
+//!
+//! Supply discs, prescribed obstacles and two-sided walls to [`solve_orca_batch`].
+//! The solver uses `no_std` with `alloc` and depends only on [`verim`]. It needs
+//! no navigation world. The host traces the resulting displacement against its
+//! geometry and feeds back the velocity it actually applied.
+//!
+//! # One batch per tick
+//!
+//! ```
+//! use hodox_avoid::{AvoidAgentId, AvoidAgentInput, AvoidOutcome, AvoidParams,
+//!     AvoidScratch, WallClearanceConvention, WallSegment, solve_orca_batch, verim::Vec2};
+//!
+//! let agents = [AvoidAgentInput::new(AvoidAgentId(7), Vec2::ZERO, 0.25, 2.)
+//!     .preferred_velocity(Vec2::X)];
+//! let walls = [WallSegment::new(
+//!     [Vec2::new(1., -2.), Vec2::new(1., 2.)],
+//!     WallClearanceConvention::SolidBoundary,
+//! )];
+//! let mut scratch = AvoidScratch::with_batch_capacities(agents.len(), 0, walls.len());
+//! let mut out = [AvoidOutcome::Feasible(Vec2::ZERO)];
+//! solve_orca_batch(&agents, &[], &walls, AvoidParams::new(1.), &mut scratch, &mut out).unwrap();
+//! let AvoidOutcome::Feasible(v) = out[0] else { panic!("expected a safe velocity") };
+//! assert_eq!(v.x, 0.75); // Stop one radius short over the one-second horizon.
+//! ```
+//!
+//! Reuse [`AvoidScratch::with_batch_capacities`] and the output slice. A correctly
+//! sized solve allocates nothing. [`AvoidError::ScratchTooSmall`] leaves output
+//! untouched. Discard those old values and retry the complete batch.
+//!
+//! # Which constraints win?
+//!
+//! The linear program respects the speed disc and processes three tiers in order.
+//! If a tier fails, the solver balances violations there while preserving earlier
+//! feasible tiers. Inspect [`AvoidOutcome::Infeasible`] even for a small deficit.
+//!
+//! 1. **Walls** apply the radius once. [`WallClearanceConvention::SolidBoundary`]
+//!    takes one disc radius. [`WallClearanceConvention::ErodedAgentCenter`] already
+//!    describes the center limit and takes zero extra clearance.
+//! 2. **Passive obstacles** follow prescribed velocities. The agent takes the full
+//!    correction for a [`PassiveObstacle`].
+//! 3. **Reciprocal agents** split corrections equally by default. Use stable unique
+//!    IDs and [`AvoidOptions`] for a different split or emergency time step.
+//!
+//! # Moving platforms
+//!
+//! Use one origin, basis and height datum across the batch. In a world-frame solve,
+//! [`platform_world_velocity`] computes `v_island + omega × r + R * v_local` with
+//! positive Y yaw and a world-space lever arm `r`. Use [`platform_local_velocity`]
+//! before writing the result to a deck-local controller. A deck-only solve can
+//! keep the walls stationary in deck axes throughout.
+
 #![forbid(unsafe_code)]
 #![no_std]
 extern crate alloc;
@@ -339,62 +390,84 @@ fn line_capacity_precheck(
     })
 }
 
-/// Solve one stateless batch with reciprocal ORCA and hard wall/obstacle constraints.
+/// Solve one stateless batch using the defaults in [`AvoidOptions`].
+///
+/// Read the first `agents.len()` outcomes in input order after success. A successful
+/// call may still contain [`AvoidOutcome::Infeasible`]. Errors leave `out` unchanged.
+/// Use [`solve_orca_batch_with_options`] for a different simulation time step.
+#[doc(alias = "ORCA")]
 pub fn solve_orca_batch(
-    a: &[AvoidAgentInput],
-    o: &[PassiveObstacle],
-    w: &[WallSegment],
-    p: AvoidParams,
-    s: &mut AvoidScratch,
+    agents: &[AvoidAgentInput],
+    obstacles: &[PassiveObstacle],
+    walls: &[WallSegment],
+    params: AvoidParams,
+    scratch: &mut AvoidScratch,
     out: &mut [AvoidOutcome],
 ) -> Result<(), AvoidError> {
-    solve_orca_batch_with_options(a, o, w, p, AvoidOptions::default(), s, out)
+    solve_orca_batch_with_options(
+        agents,
+        obstacles,
+        walls,
+        params,
+        AvoidOptions::default(),
+        scratch,
+        out,
+    )
 }
 
 /// Solve a batch with explicit emergency, reciprocal and waypoint settings.
 pub fn solve_orca_batch_with_options(
-    a: &[AvoidAgentInput],
-    o: &[PassiveObstacle],
-    w: &[WallSegment],
-    p: AvoidParams,
-    x: AvoidOptions,
-    s: &mut AvoidScratch,
+    agents: &[AvoidAgentInput],
+    obstacles: &[PassiveObstacle],
+    walls: &[WallSegment],
+    params: AvoidParams,
+    options: AvoidOptions,
+    scratch: &mut AvoidScratch,
     out: &mut [AvoidOutcome],
 ) -> Result<(), AvoidError> {
-    if !capacity_precheck(a, o, w, s, out) {
+    if !capacity_precheck(agents, obstacles, walls, scratch, out) {
         return Err(AvoidError::ScratchTooSmall);
     }
-    if !validate(a, o, w, p, x) {
+    if !validate(agents, obstacles, walls, params, options) {
         return Err(AvoidError::InvalidInput);
     }
 
-    let h = horizon(p, x);
-    s.grid.build(a, f64::from(h));
-    if !line_capacity_precheck(a, o, w, &s.grid, s.lines.capacity(), s.projected.capacity()) {
+    let h = horizon(params, options);
+    scratch.grid.build(agents, f64::from(h));
+    if !line_capacity_precheck(
+        agents,
+        obstacles,
+        walls,
+        &scratch.grid,
+        scratch.lines.capacity(),
+        scratch.projected.capacity(),
+    ) {
         return Err(AvoidError::ScratchTooSmall);
     }
 
-    s.obstacle_order.clear();
-    s.obstacle_order.extend(0..o.len());
-    s.obstacle_order
-        .sort_unstable_by_key(|&index| spatial_hash::obstacle_order(&o[index]));
-    s.wall_order.clear();
-    s.wall_order.extend(0..w.len());
-    s.wall_order
-        .sort_unstable_by_key(|&index| spatial_hash::wall_order(&w[index]));
+    scratch.obstacle_order.clear();
+    scratch.obstacle_order.extend(0..obstacles.len());
+    scratch
+        .obstacle_order
+        .sort_unstable_by_key(|&index| spatial_hash::obstacle_order(&obstacles[index]));
+    scratch.wall_order.clear();
+    scratch.wall_order.extend(0..walls.len());
+    scratch
+        .wall_order
+        .sort_unstable_by_key(|&index| spatial_hash::wall_order(&walls[index]));
 
-    s.candidates.clear();
-    s.candidates.resize(a.len(), Vec2::ZERO);
-    for (i, agent) in a.iter().enumerate() {
-        s.candidates[i] = lp::narrow(
+    scratch.candidates.clear();
+    scratch.candidates.resize(agents.len(), Vec2::ZERO);
+    for (i, agent) in agents.iter().enumerate() {
+        scratch.candidates[i] = lp::narrow(
             lp::clip(agent.preferred_velocity.into(), f64::from(agent.max_speed)),
             f64::from(agent.max_speed),
         );
     }
 
-    for (i, output) in out.iter_mut().enumerate().take(a.len()) {
-        s.grid.neighbors(a, i, &mut s.neighbors);
-        *output = orca::solve_agent(i, a, o, w, h, x, s);
+    for (i, output) in out.iter_mut().enumerate().take(agents.len()) {
+        scratch.grid.neighbors(agents, i, &mut scratch.neighbors);
+        *output = orca::solve_agent(i, agents, obstacles, walls, h, options, scratch);
     }
     Ok(())
 }

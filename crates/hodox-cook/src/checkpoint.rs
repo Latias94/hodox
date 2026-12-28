@@ -59,6 +59,7 @@ record!(WorldMetadata, dimension: u8, bundle_digest: [u8; 32], origin: [f64; 3],
 
 /// Complete portable state. The outer root remains the cancellation root.
 #[derive(Clone, Debug, PartialEq)]
+#[doc(alias = "HODXCP")]
 pub struct PortableCheckpoint {
     /// Revisions, origin and allocation cursors.
     pub meta: WorldMetadata,

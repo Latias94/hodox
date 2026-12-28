@@ -1,4 +1,8 @@
 //! Single-owner border connectivity and piecewise-linear step tests.
+//!
+//! Record [`SeamProvenance`] when slicing. Store both height profiles in the
+//! same parameter direction and evaluate [`CanonicalSeam::admissible_intervals`]
+//! for the active agent. A narrow open span does not admit the entire border.
 
 use crate::identity::{AgentProfile, SurfaceSheetId};
 use crate::math::canonicalize_f64;
@@ -21,6 +25,11 @@ pub enum SeamProvenance {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeamHeightProfile(Vec<(f64, f64)>);
 impl SeamHeightProfile {
+    /// A level border over the full parameter interval. Returns `None` for non-finite heights.
+    pub fn flat(height: f64) -> Option<Self> {
+        Self::new(alloc::vec![(0., height), (1., height)])
+    }
+
     /// Validate finite samples, strict ordering and exact domain coverage.
     pub fn new(mut knots: Vec<(f64, f64)>) -> Option<Self> {
         if knots.first()?.0 != 0.0

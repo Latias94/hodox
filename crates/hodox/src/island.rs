@@ -1,4 +1,9 @@
 //! Gravity-preserving transforms. Positions are absolute binary64 coordinates.
+//!
+//! Store deck geometry and passengers in island space. Transform a position with
+//! [`IslandPose::local_to_world`] and a heading with [`IslandPose::local_dir_to_world`].
+//! After [`crate::NavWorld::set_island_pose`], recheck pending external crossings
+//! and refresh world corners with [`crate::NavQuery::pull_funnel`].
 use crate::{SurfacePoint, identity::*, math::canonicalize_f64, surface::canonical_point};
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
 use verim::DVec3;

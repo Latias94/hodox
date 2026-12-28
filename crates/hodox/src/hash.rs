@@ -1,4 +1,8 @@
 //! Canonical, domain-separated simulation digests.
+//!
+//! Give each record type its own stable domain. Feed [`CanonicalHasher::field`]
+//! in logical key order and encode numbers explicitly. Iteration order, padding
+//! and transient handles can otherwise leak into a replay comparison.
 
 /// BLAKE3 with explicit field framing and a stable domain.
 #[derive(Debug, Clone)]

@@ -20,3 +20,11 @@ default = []
 hodox-cook.workspace = true
 spade = { workspace = true, optional = true, features = ["std"] }
 rerecast = { workspace = true, optional = true, features = ["std"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "bake_cook_mount"
+required-features = ["2d", "3d-rerecast"]

@@ -1,4 +1,9 @@
 //! Clean-slate Tier 1 carving in a tile's local frame.
+//!
+//! Start with [`crate::NavWorld::step_tier1_carving_at`] for box obstacles.
+//! A [`CarveBudget`] bounds each attempt. Consume every publication in the
+//! [`StepCarveReport`] and keep deferred groups masked. Custom builders use
+//! [`carve_dirty_tile`] with the selected base and its incident seams.
 
 mod containment;
 pub(crate) use containment::contained;

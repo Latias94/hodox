@@ -1,4 +1,9 @@
 //! Immutable variant packages and inputs to coupled obstacle rebuilds.
+//!
+//! Use [`TilePackage`] for authored states such as a door with two meshes.
+//! Use [`DynamicObstacle`] for a changing footprint. Commit the mask first,
+//! then give the [`crate::carve`] queue a fixed number of attempts per tick.
+//! A [`DirtyTile`] carries the immutable source even after many cuts.
 use crate::{NavTile, SurfacePoint, TileOwner, cow::PagedCowMap, identity::*};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use verim::DVec3;
@@ -14,6 +19,11 @@ pub struct TilePackage<V> {
     pub variants: BTreeMap<TileVariantId, Arc<NavTile<V>>>,
     /// Checked by streaming retirement.
     pub owner: Option<TileOwner>,
+}
+impl<V> From<NavTile<V>> for TilePackage<V> {
+    fn from(tile: NavTile<V>) -> Self {
+        Self::new(Arc::new(tile))
+    }
 }
 impl<V> From<Arc<NavTile<V>>> for TilePackage<V> {
     fn from(tile: Arc<NavTile<V>>) -> Self {

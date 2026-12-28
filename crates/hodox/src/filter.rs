@@ -1,4 +1,9 @@
 //! Area visibility and traversal admission.
+//!
+//! Start with [`NavQueryFilter::all`] for the exact profile of the cooked product.
+//! Use [`NavAreaMask`] to exclude areas and [`NavQueryFilter::with_area_cost`]
+//! to prefer one permitted route over another. A host changing the filter should
+//! reconsider cached routes even if no world transaction ran.
 
 use crate::identity::AgentProfile;
 

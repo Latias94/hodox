@@ -1,4 +1,9 @@
 //! Immutable tile products in a common local frame. Tile coordinates are logical names.
+//!
+//! Start with [`NavTile::from_triangles`] for a uniform floor. Share vertex
+//! indices across interior edges. At a tile cut supply a [`crate::seam::SeamBinding`]
+//! with evidence of connectivity. A pair of coincident edges can also be a wall.
+//! The profile used here must match the one in [`crate::filter::NavQueryFilter`].
 use crate::{
     filter::{AREA_COUNT, NavAreaId},
     identity::*,
@@ -211,6 +216,19 @@ impl<V: SurfacePoint> NavTile<V> {
             V::from_xyz(DVec3::from_array(b.min)),
             V::from_xyz(DVec3::from_array(b.max)),
         )
+    }
+    /// Build a single-area mesh with [`NavAreaId::DEFAULT`] and unit costs.
+    /// Supply the actual boundary convention even for a hand-authored mesh.
+    /// Use [`Self::new`] for per-face labels or [`Self::new_with_costs`] for weights.
+    pub fn from_triangles(
+        vertices: impl Into<Vec<V>>,
+        triangles: impl Into<Vec<[u32; 3]>>,
+        profile: AgentProfile,
+        clearance: WallClearanceConvention,
+    ) -> Result<Self, SurfaceError> {
+        let triangles = triangles.into();
+        let areas = vec![NavAreaId::DEFAULT; triangles.len()];
+        Self::new(vertices, triangles, areas, profile, clearance)
     }
     /// Build with unit area costs. Side i runs from vertex i to (i + 1) modulo 3 after normalization.
     pub fn new(

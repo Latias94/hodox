@@ -1,4 +1,9 @@
 //! Typed off-mesh link descriptions.
+//!
+//! Pass plain world points to [`crate::NavTransaction::upsert_link`] or use
+//! [`LinkAnchor`] with [`crate::NavTransaction::upsert_anchored_link`].
+//! Navigation checks admission. The host owns a crossing from departure through
+//! landing and then calls [`crate::PathCorridor::complete_next_link`].
 
 use crate::{
     filter::{NavAreaId, NavTraversalKind},
@@ -9,9 +14,9 @@ use crate::{
 /// `OffMeshLinkDesc<LinkAnchor<V>>` to pin either endpoint to a local frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OffMeshLinkDesc<V> {
-    /// Start endpoint in local coordinates.
+    /// Start endpoint in its authored frame.
     pub start: V,
-    /// End endpoint in local coordinates.
+    /// End endpoint in its authored frame.
     pub end: V,
     /// Whether the host may traverse in both directions.
     pub bidirectional: bool,

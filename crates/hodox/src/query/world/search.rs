@@ -339,8 +339,10 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
     /// Plan between world positions. The cost uses the midpoint of each
     /// permitted span. Walking and vertical steps use the source face rate. Links
     /// use the departure tile's link-area rate times the authored multiplier.
-    /// Pass a `QueryBudget` for exact search
-    /// or `budget.with_partial()` to permit a verified intermediate destination.
+    /// Pass a [`QueryBudget`] for exact search or use [`QueryBudget::with_partial`]
+    /// to permit a verified intermediate destination. The returned [`PathOutput::steps`]
+    /// already include string pulling. Use [`Self::pull_funnel`] to refresh a retained
+    /// corridor after movement.
     /// Each regional/arrival expansion and funnel work unit shares one allowance.
     pub fn find_path(
         &self,
