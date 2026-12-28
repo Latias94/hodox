@@ -231,3 +231,58 @@ fn godot_82598_overcrowded_box_reports_positive_wall_violation() {
         matches!(out[0],AvoidOutcome::Infeasible{fallback,violation} if violation > 0. && violation.is_finite() && fallback.is_finite())
     );
 }
+
+#[test]
+fn large_batch_checks_ids_and_swept_walls_without_allocating() {
+    let _guard = DeterministicFpGuard::enter();
+    const N: usize = 4096;
+    let mut agents: Vec<_> = (0..N)
+        .map(|i| {
+            agent(
+                ((i * 709) % N) as u64,
+                Vec2::new(i as f32 * 8., 0.25),
+                -Vec2::Y,
+            )
+        })
+        .collect();
+    let wall = WallSegment::new(
+        [
+            Vec2::new(-2.0_f32.powi(60), 0.),
+            Vec2::new(8. * N as f32, 0.),
+        ],
+        ErodedAgentCenter,
+    );
+    let mut scratch = AvoidScratch::with_batch_capacities(N, 0, 1);
+    assert_eq!(scratch.capacity(), N);
+    let mut out = vec![STILL; N];
+    let stats = allocation_counter::measure(|| {
+        solve_orca_batch(
+            &agents,
+            &[],
+            &[wall],
+            AvoidParams::new(1.),
+            &mut scratch,
+            &mut out,
+        )
+        .unwrap();
+    });
+    assert_eq!((stats.count_total, stats.bytes_total), (0, 0));
+    assert!(out.iter().all(|&v| feasible(v) == -Vec2::Y * 0.25));
+    agents[N - 1].id = agents[0].id;
+    out.fill(STILL);
+    let stats = allocation_counter::measure(|| {
+        assert_eq!(
+            solve_orca_batch(
+                &agents,
+                &[],
+                &[wall],
+                AvoidParams::new(1.),
+                &mut scratch,
+                &mut out
+            ),
+            Err(AvoidError::InvalidInput)
+        );
+    });
+    assert_eq!((stats.count_total, stats.bytes_total), (0, 0));
+    assert!(out.iter().all(|&v| v == STILL));
+}

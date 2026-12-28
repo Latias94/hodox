@@ -1,5 +1,5 @@
 //! Incremental convex programs in velocity space.
-use crate::AvoidOutcome;
+use crate::{AvoidAgentInput, AvoidOutcome};
 use alloc::vec::Vec;
 use verim::{DVec2, Vec2, sqrt_f64};
 
@@ -28,7 +28,7 @@ enum Objective {
     Maximize(DVec2),
 }
 
-pub(super) fn clip(v: DVec2, speed: f64) -> DVec2 {
+fn clip(v: DVec2, speed: f64) -> DVec2 {
     if v.dot(v) > speed * speed {
         v * (speed / v.length())
     } else {
@@ -36,7 +36,12 @@ pub(super) fn clip(v: DVec2, speed: f64) -> DVec2 {
     }
 }
 
-fn linear_program1(lines: &[Line], i: usize, speed: f64, goal: Objective) -> Option<DVec2> {
+fn linear_program1<const STRICT: bool>(
+    lines: &[Line],
+    i: usize,
+    speed: f64,
+    goal: Objective,
+) -> Option<DVec2> {
     let line = lines[i];
     if line.bound.abs() > speed {
         return None;
@@ -48,8 +53,8 @@ fn linear_program1(lines: &[Line], i: usize, speed: f64, goal: Objective) -> Opt
     for prior in &lines[..i] {
         let slope = prior.normal.dot(tangent);
         let gap = prior.deficit(origin);
-        if slope.abs() <= 16.0 * f64::EPSILON {
-            if gap > prior.tolerance(origin, speed) {
+        if slope == 0.0 || (!STRICT && slope.abs() <= 16.0 * f64::EPSILON) {
+            if gap > 0.0 && (STRICT || gap > prior.tolerance(origin, speed)) {
                 return None;
             }
         } else if slope > 0.0 {
@@ -57,7 +62,7 @@ fn linear_program1(lines: &[Line], i: usize, speed: f64, goal: Objective) -> Opt
         } else {
             hi = hi.min(gap / slope);
         }
-        if lo > hi && lo - hi > 64.0 * f64::EPSILON * (1.0 + lo.abs() + hi.abs()) {
+        if lo > hi && (STRICT || lo - hi > 64.0 * f64::EPSILON * (1.0 + lo.abs() + hi.abs())) {
             return None;
         }
     }
@@ -74,15 +79,19 @@ fn linear_program1(lines: &[Line], i: usize, speed: f64, goal: Objective) -> Opt
     Some(origin + tangent * t)
 }
 
-fn linear_program2(lines: &[Line], speed: f64, goal: Objective) -> (DVec2, usize) {
+fn linear_program2<const STRICT: bool>(
+    lines: &[Line],
+    speed: f64,
+    goal: Objective,
+) -> (DVec2, usize) {
     let mut v = match goal {
         Objective::Closest(p) => clip(p, speed),
         Objective::Maximize(n) => n * speed,
     };
     for (i, line) in lines.iter().enumerate() {
         let gap = line.deficit(v);
-        if gap > 0.0 && gap > line.tolerance(v, speed) {
-            let Some(next) = linear_program1(lines, i, speed, goal) else {
+        if gap > 0.0 && (STRICT || gap > line.tolerance(v, speed)) {
+            let Some(next) = linear_program1::<STRICT>(lines, i, speed, goal) else {
                 return (v, i);
             };
             v = next;
@@ -91,7 +100,7 @@ fn linear_program2(lines: &[Line], speed: f64, goal: Objective) -> (DVec2, usize
     (v, lines.len())
 }
 
-fn linear_program3(
+fn linear_program3<const STRICT: bool>(
     lines: &[Line],
     hard: usize,
     failed: usize,
@@ -119,7 +128,8 @@ fn linear_program3(
                 });
             }
         }
-        let (next, k) = linear_program2(projected, speed, Objective::Maximize(active.normal));
+        let (next, k) =
+            linear_program2::<STRICT>(projected, speed, Objective::Maximize(active.normal));
         if k == projected.len() {
             v = next;
         }
@@ -129,7 +139,7 @@ fn linear_program3(
 }
 
 // Nearest binary32 rounding can put the velocity just outside the speed disc.
-pub(super) fn narrow(v: DVec2, speed: f64) -> Vec2 {
+fn narrow(v: DVec2, speed: f64) -> Vec2 {
     let v = clip(v, speed);
     let mut result = Vec2::new(v.x as f32, v.y as f32);
     if DVec2::from(result).length_squared() > speed * speed {
@@ -148,10 +158,17 @@ pub(super) fn narrow(v: DVec2, speed: f64) -> Vec2 {
 
 // Rounding at a corner may require moving both components. Probe the nearest
 // binary32 neighbors in a fixed order, with no tolerance on the returned value.
-fn verified_velocity(lines: &[Line], speed: f64, rounded: Vec2) -> Option<Vec2> {
+fn verified_velocity(
+    lines: &[Line],
+    speed: f64,
+    rounded: Vec2,
+    clears_walls: &impl Fn(DVec2) -> bool,
+) -> Option<Vec2> {
     let valid = |candidate: Vec2| {
         let v = DVec2::from(candidate);
-        v.length_squared() <= speed * speed && lines.iter().all(|line| line.deficit(v) <= 0.0)
+        v.length_squared() <= speed * speed
+            && lines.iter().all(|line| line.deficit(v) <= 0.0)
+            && clears_walls(v)
     };
     if valid(rounded) {
         return Some(rounded);
@@ -171,53 +188,100 @@ fn verified_velocity(lines: &[Line], speed: f64, rounded: Vec2) -> Option<Vec2> 
     None
 }
 
+// LP2 solves the feasible prefix. LP3 balances the first failing tier,
+// holding earlier tiers hard and excluding later ones.
+fn solve_prefix<const STRICT: bool>(
+    lines: &[Line],
+    wall_count: usize,
+    hard_count: usize,
+    speed: f64,
+    goal: DVec2,
+    projected: &mut Vec<Line>,
+) -> (DVec2, usize) {
+    let (v, failed) = linear_program2::<STRICT>(lines, speed, Objective::Closest(goal));
+    if failed == lines.len() {
+        return (v, failed);
+    }
+    let (start, end) = if failed < wall_count {
+        (0, wall_count)
+    } else if failed < hard_count {
+        (wall_count, hard_count)
+    } else {
+        (hard_count, lines.len())
+    };
+    let balanced = linear_program3::<STRICT>(&lines[..end], start, failed, speed, v, projected);
+    (balanced, start)
+}
+
 pub(super) fn solve(
     lines: &[Line],
     wall_count: usize,
     hard_count: usize,
-    preferred: Vec2,
-    speed: f32,
+    agent: &AvoidAgentInput,
     projected: &mut Vec<Line>,
+    clears_walls: impl Fn(DVec2) -> bool,
 ) -> AvoidOutcome {
-    let speed = f64::from(speed);
-    let (mut v, failed) = linear_program2(lines, speed, Objective::Closest(preferred.into()));
-    // LP2 has already solved the feasible prefix. LP3 balances every line of
-    // the first failing tier, holding earlier tiers hard and excluding later ones.
-    let mut required = lines.len();
-    for (start, end) in [
-        (0, wall_count),
-        (wall_count, hard_count),
-        (hard_count, lines.len()),
-    ] {
-        if failed < end {
-            v = linear_program3(&lines[..end], start, failed, speed, v, projected);
-            required = start;
+    let speed = f64::from(agent.max_speed);
+    let (mut v, mut required) = solve_prefix::<false>(
+        lines,
+        wall_count,
+        hard_count,
+        speed,
+        agent.preferred_velocity.into(),
+        projected,
+    );
+    // An initial penetration cannot be cleared over the *closed* interval.
+    // Keep the emergency separation velocity and report the initial depth.
+    let penetration = lines[..wall_count]
+        .iter()
+        .map(|line| line.bound * line.time_scale)
+        .fold(0.0, f64::max);
+    let check =
+        |prefix: &[Line], candidate| verified_velocity(prefix, speed, candidate, &clears_walls);
+    let mut verified = if required == lines.len() {
+        check(lines, narrow(v, speed))
+    } else {
+        None
+    };
+    // A tolerance-sized deficit can be many binary32 ulps near zero. Project
+    // the LP result (including any LP3 balance) onto each retained prefix
+    // with strict inequalities before dropping another tier.
+    while verified.is_none() && required > 0 {
+        let prefix = &lines[..required];
+        let (retry, retained) =
+            solve_prefix::<true>(prefix, wall_count, hard_count, speed, v, projected);
+        verified = check(prefix, narrow(retry, speed));
+        if verified.is_some() {
             break;
         }
-    }
-
-    // Even a feasible real intersection can have no binary32 point. Keep the
-    // same priorities when deciding which constraints to retain after rounding.
-    let rounded = narrow(v, speed);
-    let fallback = loop {
-        if let Some(candidate) = verified_velocity(&lines[..required], speed, rounded) {
-            if required == lines.len() {
-                return AvoidOutcome::Feasible(candidate);
-            }
-            break candidate;
-        }
-        if required > hard_count {
+        v = retry;
+        if retained < required {
+            required = retained;
+        } else if required > hard_count {
             required = hard_count;
         } else if required > wall_count {
             required = wall_count;
         } else {
-            break rounded;
+            break;
         }
-    };
+    }
+    // Zero belongs to every initially clear stationary wall. It also covers
+    // narrow corners with no representable nearby direction.
+    if verified.is_none() && wall_count > 0 && penetration == 0.0 {
+        required = wall_count;
+        verified = check(&lines[..wall_count], Vec2::ZERO);
+    }
+    if required == lines.len()
+        && penetration == 0.0
+        && let Some(candidate) = verified
+    {
+        return AvoidOutcome::Feasible(candidate);
+    }
+    let fallback = verified.unwrap_or_else(|| narrow(v, speed));
     let loss = lines
         .iter()
         .map(|line| line.deficit(fallback.into()) * line.time_scale)
-        .fold(0.0, f64::max);
+        .fold(penetration, f64::max);
     AvoidOutcome::Infeasible {
         fallback,
         violation: crate::positive_loss(loss),

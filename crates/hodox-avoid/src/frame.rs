@@ -1,4 +1,25 @@
-use verim::Vec3;
+use verim::{DVec3, Vec3, canonicalize_zero_f32};
+
+fn platform_motion(v_island: Vec3, omega_y: f32, lever_arm: Vec3) -> DVec3 {
+    let omega = f64::from(omega_y);
+    DVec3::from(v_island)
+        + DVec3::new(
+            omega * f64::from(lever_arm.z),
+            0.0,
+            -omega * f64::from(lever_arm.x),
+        )
+}
+
+fn rotate(v: DVec3, yaw_rad: f32) -> DVec3 {
+    let (sin, cos) = verim::sin_cos(yaw_rad);
+    let (sin, cos) = (f64::from(sin), f64::from(cos));
+    DVec3::new(cos * v.x + sin * v.z, v.y, cos * v.z - sin * v.x)
+}
+
+fn narrow(v: DVec3) -> Vec3 {
+    let component = |x: f64| canonicalize_zero_f32(x as f32);
+    Vec3::new(component(v.x), component(v.y), component(v.z))
+}
 
 /// Compose translation, angular motion and rotated local velocity about positive Y.
 pub fn platform_world_velocity(
@@ -8,14 +29,7 @@ pub fn platform_world_velocity(
     yaw_rad: f32,
     v_local: Vec3,
 ) -> Vec3 {
-    let (sin, cos) = verim::sin_cos(yaw_rad);
-    v_island
-        + Vec3::new(omega_y * lever_arm.z, 0.0, -omega_y * lever_arm.x)
-        + Vec3::new(
-            cos * v_local.x + sin * v_local.z,
-            v_local.y,
-            cos * v_local.z - sin * v_local.x,
-        )
+    narrow(platform_motion(v_island, omega_y, lever_arm) + rotate(v_local.into(), yaw_rad))
 }
 
 /// Convert a world velocity back to the island-local frame.
@@ -26,12 +40,6 @@ pub fn platform_local_velocity(
     yaw_rad: f32,
     v_world: Vec3,
 ) -> Vec3 {
-    let (sin, cos) = verim::sin_cos(yaw_rad);
-    let relative =
-        v_world - v_island - Vec3::new(omega_y * lever_arm.z, 0.0, -omega_y * lever_arm.x);
-    Vec3::new(
-        cos * relative.x - sin * relative.z,
-        relative.y,
-        sin * relative.x + cos * relative.z,
-    )
+    let relative = DVec3::from(v_world) - platform_motion(v_island, omega_y, lever_arm);
+    narrow(rotate(relative, -yaw_rad))
 }
