@@ -44,7 +44,7 @@ Follow `Planner::tick` and `Planner::steer` in [host_full_stack.rs](../crates/ho
 
 1. **Finish physics F.** Gather final poses, obstacle bounds and boarding policy. Publish them with `begin_transaction_at(F)` and `world.commit(tx)`. A rejected transaction leaves the old root intact. Stop affected movement until the missing safety edits can be published.
 2. **Apply masks immediately.** Keep the returned `NavChangeSet` and `PortalDelta`. Invalidate affected route suffixes against this view before anyone can move. A blocked bridge must stay blocked even with zero rebuild budget.
-3. **Spend the F+1 allowance.** Call `step_tier1_carving_at(F + 1, max_tiles, limits)`. Consume `report.publications` in order, including each `changes` and `delta`. A deferred group can coexist with successful publications. Forward directed portal changes to downstream planners in tick order, for example a flow field at F+2.
+3. **Spend the F+1 allowance.** Call `step_tier1_carving_at(F + 1, max_tiles, limits)`. Consume `report.publications` in order, including each `changes` and `delta`. A deferred group can coexist with successful publications. Forward `NavChangeSet` and directed `PortalDelta` records to downstream macro planners—such as a `krisix-spatial` 2.5D FlowField scheduled at `F+2`—in strict tick order as the **single source of truth** for local passability. Never maintain an independent passability grid in a macro planner; if `hodox` applies a conservative safety mask or clips a 3D height band, the macro layer must observe the exact same blockage so crowds never charge into closed seams.
 4. **Validate the remaining corridor.** Apply `PathCorridor::validate` for every change set, retaining any earlier failure. Check the final view before steering. Replan on failure or a host-side goal or filter change. A global revision change alone is insufficient reason to rerun A* for every pedestrian.
 5. **Solve one batch from one view.** Gather positions, current velocities, preferences, obstacles and walls before writing any velocity back. Keep `QueryScratch`, `PathOutput` and `AvoidScratch` per worker. A valid `find_path` already includes pulled `steps`. Use `pull_funnel` to refresh a retained corridor after motion. Its first point is the stored entry to the current face. Steer from the actual position toward the next unconsumed corner.
 6. **Clamp every proposed walk.** Trace `nav_raycast(start, start + velocity * dt, filter)` on the same view. On `Clear`, use the returned surface position, including ramp height. On `Hit`, stop at or before the returned position and recheck any slide with a new trace. On `NoSurface`, hold position and recover an admitted start on the intended sheet. Feed back the applied displacement divided by `dt`. Call `corridor.advance(last)` only for the face actually reached. If the key is absent, discard the route with `PathOutput::clear()` and replan.
@@ -87,6 +87,13 @@ The solver prioritizes walls, then passive obstacles, then reciprocal agents. `A
 
 Author a ship as a `NavIsland` with immutable local tiles. An `IslandPose` applies translation and yaw. Use `local_to_world` for points and `local_dir_to_world` for headings. Rigid motion advances `PoseRevision` without rebuilding the tile mesh or invalidating an intra-island corridor. Refresh world corners. Pending cross-island links still require validation against anchor displacement and `max_snap_distance`.
 
+### Filter physics micro-jitter with deadzones and hysteresis
+
+Rigid-body solvers (such as `baryx` floating hulls, suspended lifts or settling siege towers) produce tiny per-tick residual jitter even at rest. In the physics-to-navigation glue layer:
+
+- Apply a deterministic position and yaw **deadzone** before calling `set_island_pose`, advancing `PoseRevision` only when displacement exceeds the deadzone.
+- Drive cross-island link transitions (`Open -> DrainOnly -> Closed`) with **hysteresis**—distinct engage and release distance thresholds plus a minimum dwell tick count—so wave bobbing never chatters a gangplank between states or thrashes corridor validation.
+
 ### Apply platform motion once
 
 ```text
@@ -118,6 +125,8 @@ See [moving_ship_boarding.rs](../crates/hodox/examples/moving_ship_boarding.rs) 
 **Tier 0** suits authored states. Package the door’s open and closed meshes under `TileVariantId` values. Zero selects the mounted base. Use `set_tile_variant` for the discrete switch, a query filter for agent-specific permissions or a link policy for boarding. Reapplying an unchanged selection has no additional effect.
 
 **Tier 1** suits new footprints. Submit `DynamicObstacle` bounds in the static island frame. Keep `padding` for extra margin because the profile radius already expands the box. In 3D include the vertical span so a beam can obstruct the top of a ramp without closing the lower floor. Rebuild from the selected immutable base with the current obstacle set. Repeatedly clipping yesterday’s overlay causes drift and cannot restore removed material.
+
+When a settled physics body (for example from `baryx`) becomes a Tier 1 obstacle, snap its axis-aligned bounds in the host glue to a deterministic power-of-two **dyadic grid** (such as `1/256` m or `1/1024` m, exact in binary floating-point with zero rounding ambiguity) before calling `add_obstacle`. Snapping keeps exact rational denominators compact and prevents overlapping arbitrary-bit-width obstacles from inflating arithmetic limb counts toward `CarveBudget`.
 
 The [coupled carve replay](../crates/hodox/examples/dynamic_carve_and_rollback.rs) demonstrates a useful acceptance test.
 

@@ -5,36 +5,34 @@ description: Single-worker Apple Silicon measurements for 18 navigation, rollbac
 
 ## Benchmark conditions
 
-**Measured** on `aarch64-macos` Apple Silicon, `verim` NEON, release profile, one worker. Latencies are observations on this hardware. Gate A compares output bits across targets independently of timing.
-
-The headline figures are reference **p50** measurements. The **3.42–5.04 µs** range spans two measured medians for the first write to a retained 2,048-tile world. Other runs can fall outside this range. The [earlier series](https://github.com/Latias94/hodox/blob/ffecebc/README.md) measured 3.42 µs.
+**Measured** on `aarch64-macos` Apple Silicon (14 logical CPUs), `verim` NEON, release profile, one worker, one warm-up, nearest rank. Latencies are observations on this hardware. Gate A compares output bits across targets independently of timing.
 
 **0 B** covers provisioned hot queries and avoidance after setup. The oracle tests use a counting allocator. Allocating scratch, cooking, publishing edits and retaining divergent pages have separate costs.
 
 ## All 18 operations
 
-This independent release run on the same platform class (14 logical CPUs, one worker, revision `844c741`) reports one complete distribution per operation. The **Reference** column gives previously measured medians where available. The p50, p95, p99 and maximum columns give this run’s latencies in **microseconds**. System load and frequency can shift medians between runs.
+Single unified release run on `main` (`edfc918`, latencies in **microseconds**):
 
-| Operation | Reference | Samples | p50 | p95 | p99 | Max |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `tier0_variant_switch` | 4.04 µs | 250 | 17.875 | 24.292 | 34.083 | 64.500 |
-| `cow_snapshot_capture` | — | 250 | 0.002 | 0.002 | 0.002 | 0.002 |
-| `cow_first_write_retained` | 5.04 µs | 250 | 9.458 | 9.791 | 11.250 | 15.916 |
-| `cow_snapshot_restore` | — | 250 | 0.542 | 1.083 | 1.209 | 1.250 |
-| `cow_snapshot_drop` | — | 250 | 0.750 | 1.000 | 1.083 | 4.500 |
-| `tier1_carve_2d_cross_seam` | — | 50 | 867.750 | 1138.959 | 1506.833 | 1506.833 |
-| `tier1_carve_3d_sloped_ramp` | — | 50 | 523.375 | 557.959 | 594.208 | 594.208 |
-| `find_path_funnel_2d` | — | 250 | 41.875 | 45.333 | 50.625 | 58.958 |
-| `find_path_funnel_moving_ship` | — | 250 | 2.417 | 2.625 | 2.708 | 3.500 |
-| `nav_raycast_and_walls` | — | 250 | 12.583 | 12.958 | 14.541 | 21.375 |
-| `nearest_surface_2048_tiles` | 1.63 µs | 250 | 1.667 | 1.958 | 2.250 | 2.500 |
-| `find_path_funnel_2048_tiles` | — | 50 | 3820.875 | 4353.208 | 4567.250 | 4567.250 |
-| `collect_wall_segments_2048_tiles` | 39.2 µs | 250 | 37.875 | 44.625 | 53.666 | 55.041 |
-| `cook_slice_and_encode_hodxbn` | — | 50 | 85.958 | 90.000 | 98.250 | 98.250 |
-| `checkpoint_export_delta_restore` | — | 50 | 413.542 | 451.125 | 462.584 | 462.584 |
-| `orca_batch_30` | 23.4 µs | 250 | 22.500 | 30.792 | 35.417 | 41.375 |
-| `orca_batch_200` | — | 250 | 425.500 | 485.625 | 542.958 | 618.375 |
-| `orca_batch_1000` | 2.90 ms | 50 | 2821.833 | 3008.083 | 3095.334 | 3095.334 |
+| Operation | Samples | p50 (µs) | p95 (µs) | p99 (µs) | Max (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `tier0_variant_switch` | 250 | 5.916 | 7.125 | 8.875 | 9.750 |
+| `cow_snapshot_capture` (2,048 tiles) | 250 | 0.003 | 0.003 | 0.003 | 0.003 |
+| `cow_first_write_retained` (2,048 tiles) | 250 | 6.541 | 6.750 | 8.042 | 8.958 |
+| `cow_snapshot_restore` (2,048 tiles) | 250 | 0.667 | 0.833 | 1.041 | 5.250 |
+| `cow_snapshot_drop` (2,048 tiles) | 250 | 0.583 | 0.667 | 0.834 | 1.208 |
+| `tier1_carve_2d_cross_seam` | 50 | 866.167 | 1122.917 | 1278.583 | 1278.583 |
+| `tier1_carve_3d_sloped_ramp` | 50 | 553.000 | 602.041 | 621.208 | 621.208 |
+| `find_path_funnel_2d` (8 tiles) | 250 | 38.583 | 47.084 | 53.417 | 65.042 |
+| `find_path_funnel_moving_ship` (`2^24`) | 250 | 2.250 | 2.375 | 2.417 | 3.084 |
+| `nav_raycast_and_walls` | 250 | 11.458 | 16.292 | 19.833 | 23.292 |
+| `nearest_surface_2048_tiles` | 250 | 1.500 | 2.291 | 2.541 | 2.875 |
+| `find_path_funnel_2048_tiles` | 50 | 3914.875 | 4407.958 | 4469.625 | 4469.625 |
+| `collect_wall_segments_2048_tiles` | 250 | 37.917 | 48.375 | 51.875 | 53.334 |
+| `cook_slice_and_encode_hodxbn` (32 tiles) | 50 | 76.583 | 116.750 | 147.917 | 147.917 |
+| `checkpoint_export_delta_restore` | 50 | 381.375 | 464.584 | 472.167 | 472.167 |
+| `orca_batch_30` | 250 | 21.958 | 29.333 | 32.166 | 36.375 |
+| `orca_batch_200` | 250 | 402.041 | 479.291 | 508.500 | 521.750 |
+| `orca_batch_1000` | 50 | 2696.541 | 2895.959 | 3013.750 | 3013.750 |
 
 ## What the clock includes
 

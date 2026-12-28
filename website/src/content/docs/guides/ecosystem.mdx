@@ -8,10 +8,10 @@ A host such as `nara` can integrate each library at its own update boundary. Kee
 | Owner | Hand-off |
 | --- | --- |
 | `verim` | Provides deterministic scalar and vector operations and per-thread floating-point controls. |
-| `baryx` | Supplies completed physics motion and obstacle state. The host turns these into island poses and footprints. |
-| `hodox` | Publishes surface connectivity, routes, wall fragments, link admission and directed portal changes. |
+| `baryx` | Supplies completed physics motion and obstacle state. The host snaps settled Tier 1 footprints to a dyadic grid (`1/256` m) and applies pose deadzones + gangplank hysteresis before committing island poses and links. |
+| `hodox` | Publishes surface connectivity, routes, wall fragments, link admission and directed portal changes (`NavChangeSet` + `PortalDelta`). |
 | `hodox-avoid` | Consumes one common velocity frame and proposes local velocities. |
-| `krisix` | Uses portal changes for macro planning, tactical decisions and flow fields. Sends goals back to the host. |
+| `krisix` | Consumes `hodox`'s `NavChangeSet` and `PortalDelta` stream as the single source of truth for macro planning, tactical graphs and 2.5D FlowFields, then sends goals back to the host. |
 | `prepose` | Samples compressed character poses. The host chooses the simulation or presentation clock. |
 | `afterpose` | Applies pose corrections and motion warping for contact and traversal. |
 | `reelback` | Shares ownership of history, input queues and transport with the host. Store the matching `NavSnapshot` alongside other tick state. |

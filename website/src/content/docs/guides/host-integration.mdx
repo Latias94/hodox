@@ -31,7 +31,7 @@ A ship docks while a crate blocks the approach. One passenger has already steppe
 
 1. **Collect.** At `PhysicsStep(F)`, record collider footprints, platform poses and gate decisions in stable key order. Give every deterministic worker its own `DeterministicFpGuard::enter()` for the tick.
 2. **Publish.** Use `begin_transaction_at(F)` and `world.commit(tx)`. Apply the mask changes before any agent can enter the blocked seam. If boarding has stopped, set `DrainOnly` and keep each committed passenger's progress in host state.
-3. **Rebuild.** At `NavPlan(F+1)`, call `step_tier1_carving_at` with a fixed number of tile attempts and a `CarveBudget`. Consume every publication, including on ticks when another group defers. Feed the corresponding `PortalDelta` records to later flow updates in order.
+3. **Rebuild.** At `NavPlan(F+1)`, call `step_tier1_carving_at` with a fixed number of tile attempts and a `CarveBudget`. Consume every publication, including on ticks when another group defers. Feed `NavChangeSet` and directed `PortalDelta` records in strict tick order as the **single source of truth** to downstream macro planners (such as `krisix-spatial` 2.5D FlowFields at `F+2`). Never maintain an independent passability grid that could diverge when `hodox` applies a conservative mask or clips a 3D height band.
 4. **Validate.** For every change, check `corridor.validate(&changes, &view)` against the remaining route. Preserve any earlier validation failure through later publications. Keep a valid deck-local suffix after a pose update. Replan invalid routes, and stop safely if the [search outcome](../../concepts/#read-the-result) supplies no usable path.
 5. **Steer.** Collect walls from the same committed view. Read all agents before solving. Compute displacements from the completed batch, validate them, then commit motion in stable order. Update the corridor with the actual final face.
 6. **Capture.** Store navigation and host state under the same tick label. Include the input cursor, physics state, velocities, corridor progress, goals, link commitments and any pending decisions that affect future ticks.
@@ -82,6 +82,13 @@ fn step(view: &NavView2d, filter: NavQueryFilter, start: DVec2,
 The ray checks continuous surface connectivity. The character controller still owns body sweeps, contact and final displacement. Feed the actual displacement divided by `dt` back as velocity. For an off-mesh step, the host checks entry, tracks progress and calls `complete_next_link(id)` after landing. Never raycast a passenger across open water.
 
 ## Coordinate streaming
+
+### Filter physics jitter and snap obstacle bounds
+
+When bridging a physics engine such as `baryx` into `hodox`:
+
+- **Island pose deadzone and link hysteresis.** Floating ships, lifts and settling siege towers carry tiny per-tick solver jitter. Gate `set_island_pose` behind a deterministic position and yaw deadzone to avoid needless `PoseRevision` churn, and drive `Open -> DrainOnly -> Closed` with distinct engage/release distance thresholds plus a minimum dwell tick count so waves never chatter a gangplank.
+- **Dyadic grid snapping for Tier 1 obstacles.** Snap settled rigid-body footprints to a power-of-two dyadic grid (such as `1/256` m or `1/1024` m, exact in binary floating-point) before calling `add_obstacle`. This keeps exact rational denominators compact when many obstacles overlap on one tile and stays well within `CarveBudget`.
 
 A `ProvisionalToken` controls one navigation decision. The host supplies the multi-subsystem barrier that coordinates collision, navigation and entity activation.
 
