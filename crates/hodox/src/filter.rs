@@ -8,6 +8,8 @@ pub const AREA_COUNT: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NavAreaId(u8);
 impl NavAreaId {
+    /// Default walkable area at index zero.
+    pub const DEFAULT: Self = Self(0);
     /// Stable zero-based table index.
     pub const fn index(self) -> usize {
         self.0 as usize
@@ -23,10 +25,24 @@ impl NavAreaId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NavAreaMask(pub u64);
 impl NavAreaMask {
+    /// Exclude all areas.
+    pub const EMPTY: Self = Self(0);
+    /// Include only the given area.
+    pub const fn single(id: NavAreaId) -> Self {
+        Self(1 << id.0)
+    }
+    /// Include all areas selected by either mask.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    /// Clear one area, preserving every other bit.
+    pub const fn without(self, id: NavAreaId) -> Self {
+        Self(self.0 & !Self::single(id).0)
+    }
     /// Include every defined area.
     pub const ALL: Self = Self(u64::MAX);
     /// Test one validated area index.
-    pub fn contains(self, id: NavAreaId) -> bool {
+    pub const fn contains(self, id: NavAreaId) -> bool {
         self.0 & (1 << id.0) != 0
     }
 }
@@ -43,6 +59,10 @@ pub struct NavQueryFilter {
 }
 
 impl NavQueryFilter {
+    /// Admit every area with its cooked cost for this profile.
+    pub const fn all(profile: AgentProfile) -> Self {
+        Self::new(profile, NavAreaMask::ALL)
+    }
     /// Construct a filter with the cooked costs of every selected area.
     pub const fn new(profile: AgentProfile, areas: NavAreaMask) -> Self {
         Self {

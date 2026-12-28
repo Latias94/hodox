@@ -393,6 +393,9 @@ impl RegionalGraph {
     pub fn shares_surface_hierarchy(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.portals.surface, &other.portals.surface)
     }
+    pub(super) fn external(&self) -> &BTreeMap<PortalId, RegionalPortal> {
+        &self.portals.external
+    }
     /// Directed macro edges in canonical order.
     pub fn portals(&self) -> &PortalDirectory {
         &self.portals

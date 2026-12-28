@@ -41,13 +41,8 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         d.cost_multiplier * f.effective_cost(d.area, self.tiles[&coord].cooked_costs())
     }
     fn lower_bound(&self, f: &NavQueryFilter) -> f64 {
-        let mut scale = self
-            .tiles
-            .values()
-            .filter(|t| t.profile() == f.profile)
-            .filter_map(|t| f.min_area_cost(t.cooked_costs()))
-            .fold(f64::INFINITY, f64::min);
-        for (&id, edge) in self.graph.portals() {
+        let mut scale = self.tiles.min_cost(f);
+        for (&id, edge) in self.graph.external() {
             if let PortalId::Link(link, _) = id
                 && self.admits(id, f)
             {

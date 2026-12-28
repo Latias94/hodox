@@ -51,6 +51,9 @@ enum Branch {
 pub struct Bvh<const N: usize>(Vec<Node<N>>);
 
 impl<const N: usize> Bvh<N> {
+    pub(crate) fn bounds(&self) -> Aabb<N> {
+        self.0.last().map_or(Aabb::empty(), |node| node.bounds)
+    }
     pub(crate) fn build(boxes: &[Aabb<N>]) -> Self {
         if boxes.is_empty() {
             return Self(Vec::new());

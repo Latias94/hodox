@@ -165,89 +165,93 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
 
         let mut best: Option<Anchor<V>> = None;
-        // Island-major ordering lets every tile in a run share the inverse transform.
-        let mut current = None;
-        let mut pose = IslandPose::default();
-        let mut p = input;
-        let mut extent = e;
-        let mut error = 0.;
-        for (slot, (&coord, tile)) in self.tiles.iter().enumerate() {
-            if local.is_some_and(|id| id != coord.0)
-                || filter.is_some_and(|f| f.profile != tile.profile())
-            {
-                continue;
-            }
-            if local.is_none() && current != Some(coord.0) {
-                current = Some(coord.0);
-                pose = self.frame(coord.0);
-                p = pose.world_to_local(point).xyz();
-                error = pose.roundtrip_error_bound(point);
-                extent = pose.local_extents(e) + DVec3::splat(error);
-            }
-            if !p.is_finite() || !error.is_finite() {
-                continue;
-            }
-            let (lo, hi) = (p - extent, p + extent);
-            tile.visit_candidates(V::from_xyz(lo), V::from_xyz(hi), |face| {
-                let area = tile.areas()[face as usize];
-                // Unfiltered lookups bind physical link anchors. Admission is checked later.
-                if filter.is_some_and(|f| self.masked(coord, face) || !f.areas.contains(area)) {
-                    return;
-                }
-                let tri = tile.points(face).map(V::xyz);
-                let candidate = if vertical || (e == DVec3::ZERO && error > 0.) {
-                    horizontal_foot(p, tri, error).and_then(|q| {
-                        tile.height_at(face, q.x, q.z)
-                            .map(|y| DVec3::new(q.x, y, q.z))
-                    })
-                } else if pose.yaw_rad == 0. {
-                    closest(p, tri, tile.normal(face), lo, hi)
+        self.tiles.visit(
+            local,
+            |id| {
+                let (pose, p, extent, error) = if local.is_some() {
+                    (IslandPose::default(), input, e, 0.)
                 } else {
-                    // Clip in query-aligned axes about the local query point. The
-                    // enclosing local AABB alone would admit corners outside it.
-                    let rotate = |v| pose.local_dir_to_world(V::from_xyz(v)).xyz();
-                    let n = tile.normal(face);
-                    let normal = if V::from_xyz(DVec3::Y).xyz().y == 0. {
-                        n
-                    } else {
-                        rotate(n)
-                    };
-                    let expanded = e + DVec3::splat(error);
-                    closest(
-                        DVec3::ZERO,
-                        tri.map(|x| rotate(x - p)),
-                        normal,
-                        -expanded,
-                        expanded,
+                    let pose = self.frame(id);
+                    let error = pose.roundtrip_error_bound(point);
+                    (
+                        pose,
+                        pose.world_to_local(point).xyz(),
+                        pose.local_extents(e) + DVec3::splat(error),
+                        error,
                     )
-                    .filter(|&q| contains(-expanded, expanded, q))
-                    .map(|q| p + pose.world_dir_to_local(V::from_xyz(q)).xyz())
                 };
-                let Some(q) = candidate.filter(|&q| contains(lo, hi, q)) else {
-                    return;
-                };
-                let d = (q - p).dot(q - p);
-                let cost = filter.map_or(tile.cooked_costs()[area.index()], |f| {
-                    f.effective_cost(area, tile.cooked_costs())
-                });
-                let key = self.key(coord, face);
-                if d.is_finite()
-                    && best
-                        .as_ref()
-                        .is_none_or(|b| (d, cost, key) < (b.distance_squared, b.cost, b.key))
+                (p - extent, p + extent, (pose, p, extent, error))
+            },
+            |slot, coord, tile, (pose, p, extent, error)| {
+                if filter.is_some_and(|f| f.profile != tile.profile())
+                    || !p.is_finite()
+                    || !error.is_finite()
                 {
-                    best = Some(Anchor {
-                        key,
-                        point: V::from_xyz(q),
-                        distance_squared: d,
-                        slot: slot as u32,
-                        face,
-                        area,
-                        cost,
-                    });
+                    return true;
                 }
-            });
-        }
+                let (lo, hi) = (p - extent, p + extent);
+                tile.visit_candidates(V::from_xyz(lo), V::from_xyz(hi), |face| {
+                    let area = tile.areas()[face as usize];
+                    // Unfiltered lookups bind physical link anchors. Admission is checked later.
+                    if filter.is_some_and(|f| self.masked(coord, face) || !f.areas.contains(area)) {
+                        return;
+                    }
+                    let tri = tile.points(face).map(V::xyz);
+                    let candidate = if vertical || (e == DVec3::ZERO && error > 0.) {
+                        horizontal_foot(p, tri, error).and_then(|q| {
+                            tile.height_at(face, q.x, q.z)
+                                .map(|y| DVec3::new(q.x, y, q.z))
+                        })
+                    } else if pose.yaw_rad == 0. {
+                        closest(p, tri, tile.normal(face), lo, hi)
+                    } else {
+                        // Clip in query-aligned axes about the local query point. The
+                        // enclosing local AABB alone would admit corners outside it.
+                        let rotate = |v| pose.local_dir_to_world(V::from_xyz(v)).xyz();
+                        let n = tile.normal(face);
+                        let normal = if V::from_xyz(DVec3::Y).xyz().y == 0. {
+                            n
+                        } else {
+                            rotate(n)
+                        };
+                        let expanded = e + DVec3::splat(error);
+                        closest(
+                            DVec3::ZERO,
+                            tri.map(|x| rotate(x - p)),
+                            normal,
+                            -expanded,
+                            expanded,
+                        )
+                        .filter(|&q| contains(-expanded, expanded, q))
+                        .map(|q| p + pose.world_dir_to_local(V::from_xyz(q)).xyz())
+                    };
+                    let Some(q) = candidate.filter(|&q| contains(lo, hi, q)) else {
+                        return;
+                    };
+                    let d = (q - p).dot(q - p);
+                    let cost = filter.map_or(tile.cooked_costs()[area.index()], |f| {
+                        f.effective_cost(area, tile.cooked_costs())
+                    });
+                    let key = self.key(coord, face);
+                    if d.is_finite()
+                        && best
+                            .as_ref()
+                            .is_none_or(|b| (d, cost, key) < (b.distance_squared, b.cost, b.key))
+                    {
+                        best = Some(Anchor {
+                            key,
+                            point: V::from_xyz(q),
+                            distance_squared: d,
+                            slot: slot as u32,
+                            face,
+                            area,
+                            cost,
+                        });
+                    }
+                });
+                true
+            },
+        );
         best
     }
 }

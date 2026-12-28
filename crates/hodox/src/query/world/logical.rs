@@ -5,7 +5,8 @@ use TransactionError::InvalidLogicalState;
 use alloc::{boxed::Box, collections::BTreeSet};
 
 /// One allocated slot. A dormant binding retains its old logical endpoints
-/// for rebinding and retirement even while no portal is available.
+/// for rebinding and retirement even while no portal is available. Before
+/// the first landing, both dependencies refer to the snapped departure.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogicalLink<V> {
     /// Current admission policy.
@@ -312,7 +313,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             }
             root.links.insert(id, l.policy);
             if let Some(link) = l.binding {
-                let snapped = root.snap_link(link.desc, link.anchors, None);
+                let snapped = root.snap_link(link.desc, link.anchors);
                 if l.dormant {
                     if snapped.is_some() {
                         return Err(InvalidLogicalState);

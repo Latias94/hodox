@@ -261,7 +261,7 @@ pub struct NavSnapshot<O> {
     origin: O,
     islands: PagedCowMap<IslandId, IslandRecord<O>>,
     retired: PagedCowMap<IslandId, IslandIncarnation>,
-    tiles: PagedCowMap<TileKey, Arc<NavTile<O>>>,
+    tiles: crate::cow::TileDirectory<O>,
     mounted: PagedCowMap<TileKey, LogicalTile<O>>,
     obstacles: PagedCowMap<ObstacleId, DynamicObstacle<O>>,
     masks: PagedCowMap<TileKey, Arc<[u32]>>,

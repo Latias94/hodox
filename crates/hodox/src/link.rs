@@ -26,6 +26,57 @@ pub struct OffMeshLinkDesc<V> {
     /// Maximum snap distance and permitted world displacement of a remaining cross-island anchor.
     pub max_snap_distance: f64,
 }
+impl<V> OffMeshLinkDesc<V> {
+    /// Bidirectional unit-cost traversal on the default area with a 0.25 snap radius.
+    pub const fn new(start: V, end: V) -> Self {
+        Self {
+            start,
+            end,
+            bidirectional: true,
+            cost_multiplier: 1.,
+            area: NavAreaId::DEFAULT,
+            tag: 0,
+            traversal: NavTraversalKind::OffMesh(0),
+            max_snap_distance: 0.25,
+        }
+    }
+    /// Enable or disable reverse traversal.
+    #[must_use]
+    pub const fn bidirectional(mut self, bidirectional: bool) -> Self {
+        self.bidirectional = bidirectional;
+        self
+    }
+    /// Set the positive traversal cost multiplier.
+    #[must_use]
+    pub const fn cost_multiplier(mut self, cost_multiplier: f64) -> Self {
+        self.cost_multiplier = cost_multiplier;
+        self
+    }
+    /// Select the traversal area.
+    #[must_use]
+    pub const fn area(mut self, area: NavAreaId) -> Self {
+        self.area = area;
+        self
+    }
+    /// Assign the host tag.
+    #[must_use]
+    pub const fn tag(mut self, tag: u32) -> Self {
+        self.tag = tag;
+        self
+    }
+    /// Set the host traversal implementation.
+    #[must_use]
+    pub const fn traversal(mut self, traversal: NavTraversalKind) -> Self {
+        self.traversal = traversal;
+        self
+    }
+    /// Set the maximum allowed endpoint displacement.
+    #[must_use]
+    pub const fn max_snap_distance(mut self, max_snap_distance: f64) -> Self {
+        self.max_snap_distance = max_snap_distance;
+        self
+    }
+}
 
 /// Mounted endpoint pair with logical identities for save rebinding.
 #[derive(Debug, Clone, Copy, PartialEq)]

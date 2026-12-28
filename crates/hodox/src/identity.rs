@@ -83,6 +83,15 @@ pub struct AgentProfile {
 }
 
 impl AgentProfile {
+    /// A 1.8 m humanoid with a 0.35 m radius, 0.45 m step and 45 degree slope limit.
+    pub const fn humanoid_default() -> Self {
+        Self {
+            radius: 0.35,
+            height: 1.8,
+            max_climb: 0.45,
+            max_slope_rad: core::f64::consts::FRAC_PI_4,
+        }
+    }
     /// Accept finite, strictly positive dimensions and slope in radians.
     pub fn new(radius: f64, height: f64, max_climb: f64, max_slope_rad: f64) -> Option<Self> {
         [radius, height, max_climb, max_slope_rad]

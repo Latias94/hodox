@@ -66,13 +66,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         let s = sqrt_f64(rng.unit());
         let t = rng.unit();
         let point = V::from_xyz(a * (1. - s) + b * (s * (1. - t)) + c * (s * t));
-        let slot = self
-            .0
-            .root
-            .tiles
-            .keys()
-            .position(|&k| k == key.tile_key())
-            .unwrap();
+        let slot = self.0.root.tiles.rank(&key.tile_key()).unwrap();
         Ok(Some(SurfaceProjection {
             key,
             poly: self.0.bind(slot as u32, face),

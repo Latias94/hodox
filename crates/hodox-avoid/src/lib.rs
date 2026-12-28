@@ -11,6 +11,7 @@ mod spatial_hash;
 use alloc::vec::Vec;
 pub use frame::{platform_local_velocity, platform_world_velocity};
 use lp::Line;
+pub use verim;
 use verim::Vec2;
 
 /// Radius convention inherited from the wall producer.
@@ -70,6 +71,83 @@ pub struct WallSegment {
 pub struct AvoidParams {
     /// Positive prediction window in seconds.
     pub horizon: f32,
+}
+impl AvoidParams {
+    /// Predict collisions over the given number of seconds.
+    pub const fn new(horizon: f32) -> Self {
+        Self { horizon }
+    }
+}
+impl AvoidAgentInput {
+    /// A stationary disc spanning heights 0 through 1.8, with no requested motion.
+    pub const fn new(id: AvoidAgentId, position: Vec2, radius: f32, max_speed: f32) -> Self {
+        Self {
+            id,
+            position,
+            radius,
+            max_speed,
+            velocity: Vec2::ZERO,
+            preferred_velocity: Vec2::ZERO,
+            height_span: [0., 1.8],
+        }
+    }
+    /// Set the current velocity.
+    #[must_use]
+    pub const fn velocity(mut self, velocity: Vec2) -> Self {
+        self.velocity = velocity;
+        self
+    }
+    /// Set the desired velocity.
+    #[must_use]
+    pub const fn preferred_velocity(mut self, preferred_velocity: Vec2) -> Self {
+        self.preferred_velocity = preferred_velocity;
+        self
+    }
+    /// Set the closed vertical interval.
+    #[must_use]
+    pub const fn height_span(mut self, height_span: [f32; 2]) -> Self {
+        self.height_span = height_span;
+        self
+    }
+}
+impl PassiveObstacle {
+    /// A stationary obstacle spanning heights 0 through 1.8.
+    pub const fn new(position: Vec2, radius: f32) -> Self {
+        Self {
+            position,
+            radius,
+            velocity: Vec2::ZERO,
+            height_span: [0., 1.8],
+        }
+    }
+    /// Set the current velocity.
+    #[must_use]
+    pub const fn velocity(mut self, velocity: Vec2) -> Self {
+        self.velocity = velocity;
+        self
+    }
+    /// Set the closed vertical interval.
+    #[must_use]
+    pub const fn height_span(mut self, height_span: [f32; 2]) -> Self {
+        self.height_span = height_span;
+        self
+    }
+}
+impl WallSegment {
+    /// A directed boundary spanning heights 0 through 1.8.
+    pub const fn new(ends: [Vec2; 2], clearance: WallClearanceConvention) -> Self {
+        Self {
+            ends,
+            clearance,
+            height_span: [0., 1.8],
+        }
+    }
+    /// Set the closed vertical interval.
+    #[must_use]
+    pub const fn height_span(mut self, height_span: [f32; 2]) -> Self {
+        self.height_span = height_span;
+        self
+    }
 }
 /// Optional ORCA controls. The legacy API uses these defaults.
 #[derive(Debug, Clone, Copy)]
