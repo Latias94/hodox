@@ -229,19 +229,14 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     let reuse = previous.filter(|_| !explicit && !structural);
                     let link = match self.bind_link(desc, anchors, reuse) {
                         Some(Binding::Active(link)) => Some(link),
-                        Some(Binding::WaitingForDestination(link))
-                            if explicit && prior.is_none() =>
-                        {
-                            self.dormant.insert(id, link);
-                            result.topology = true;
-                            changed = true;
-                            None
-                        }
-                        Some(Binding::WaitingForDestination(link))
-                            if old.dormant.get(&id).is_some_and(|d| {
-                                d.desc == link.desc && d.anchors == link.anchors
-                            }) =>
-                        {
+                        Some(Binding::WaitingForDestination(link)) => {
+                            // Even while the landing is missing, a replacement can
+                            // change the departure's logical face or snapped point.
+                            if old.dormant.get(&id) != Some(&link) {
+                                self.dormant.insert(id, link);
+                                result.topology |= explicit;
+                                changed = true;
+                            }
                             None
                         }
                         _ if explicit => return Err(TransactionError::InvalidLink),
@@ -259,7 +254,9 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                         if let Some(link) = link {
                             self.dormant.remove(&id);
                             self.resolved.insert(id, link);
-                        } else if let Some(prior) = self.resolved.remove(&id) {
+                        } else if let Some(prior) = self.resolved.remove(&id)
+                            && !self.dormant.contains_key(&id)
+                        {
                             self.dormant.insert(id, prior);
                         }
                     }

@@ -202,10 +202,12 @@ fn directed_seams_require_provenance() {
             if allowed {
                 assert_eq!((hit.outcome, hit.position, hit.t), (Clear, to, 1.));
             } else {
-                assert_eq!(
-                    (hit.outcome, hit.position, hit.t),
-                    (Hit, P::new(1., 0.5), 0.5)
-                );
+                assert_eq!((hit.outcome, hit.t), (Hit, 0.5));
+                // The higher-key side must remain distinguishable on re-entry.
+                let x = if from == a { 1. } else { 1_f64.next_up() };
+                assert_eq!(hit.position.x, x);
+                assert!((hit.position.y - 0.5).abs() <= f64::EPSILON);
+                assert_eq!(q.nav_raycast(hit.position, from, filter()).outcome, Clear);
             }
         }
         let mut walls = [NavWallSegment2d::default(); 8];

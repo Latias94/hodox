@@ -113,34 +113,47 @@ pub(crate) fn prepare(
     {
         return Err(BakeError::InvalidSettings);
     }
-    let mut mesh = TriMesh::default();
+    let mut faces = Vec::with_capacity(n);
     for (i, tri) in input.triangles.iter().enumerate() {
         if !tri.iter().flatten().all(|v| v.is_finite()) {
             return Err(BakeError::InvalidSurface);
         }
         let mut tri = tri.map(|p| p.map(|x| if x == 0. { 0. } else { x }));
-        // Recast's cross product uses upward Y, opposite to positive XZ area.
-        if orient_2d(tri.map(|[x, _, z]| [x.into(), z.into()])) > 0. {
-            tri.swap(1, 2)
+        // Give two-sided faces a canonical first vertex and winding, even
+        // for vertical walls where the XZ determinant is zero.
+        tri.sort_unstable_by_key(|v| v.map(f32::to_bits));
+        let [a, b, c] = tri.map(|v| hodox_cook::DVec3::from_array(v.map(f64::from)));
+        let normal = (b - a).cross(c - a);
+        if normal == hodox_cook::DVec3::ZERO {
+            continue;
         }
-        let base = (3 * i) as u32;
-        for p in tri {
-            mesh.vertices.push(p.into())
+        if normal.y < 0. {
+            tri.swap(1, 2);
+        }
+        // A binary32 cosine can round to one even for a positive slope limit.
+        let area = if !walkable_3d(tri.map(|v| v.map(f64::from)), p) {
+            AreaType::NOT_WALKABLE
+        } else if let Some(areas) = &input.areas {
+            AreaType(1 + areas[i].index() as u8)
+        } else {
+            AreaType::DEFAULT_WALKABLE
+        };
+        faces.push((tri, area));
+    }
+    if !faces.iter().any(|(_, area)| area.is_walkable()) {
+        return Err(BakeError::EmptySurface);
+    }
+    // Overlapping spans merge in insertion order. Both rasterizers must
+    // receive the same sequence, including coincident faces with area tags.
+    faces.sort_unstable_by_key(|(tri, area)| (tri.map(|v| v.map(f32::to_bits)), area.0));
+    let mut mesh = TriMesh::default();
+    for (tri, area) in faces {
+        let base = mesh.vertices.len() as u32;
+        for v in tri {
+            mesh.vertices.push(v.into());
         }
         mesh.indices.push([base, base + 1, base + 2].into());
-        // Classify before rasterization. A binary32 cosine rounds to one
-        // for small positive slopes, excluding even horizontal triangles.
-        mesh.area_types
-            .push(if !walkable_3d(tri.map(|v| v.map(f64::from)), p) {
-                AreaType::NOT_WALKABLE
-            } else if let Some(areas) = &input.areas {
-                AreaType(1 + areas[i].index() as u8)
-            } else {
-                AreaType::DEFAULT_WALKABLE
-            });
-    }
-    if !mesh.area_types.iter().any(AreaType::is_walkable) {
-        return Err(BakeError::EmptySurface);
+        mesh.area_types.push(area);
     }
     b.aabb = mesh.compute_aabb().ok_or(BakeError::EmptySurface)?;
     if (b.aabb.max.y - b.aabb.min.y) / ch > 65000. {
