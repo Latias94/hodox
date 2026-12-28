@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes to `hodox`, `hodox-avoid`, `hodox-cook`, and `hodox-bake` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-28
+
+### Added
+
+- `hodox`: Added `#![no_std]` + `alloc` (`#![forbid(unsafe_code)]`, MSRV `1.88`) deterministic 2D and 2.5D/3D walkable-surface navigation (`NavWorld2d`, `NavWorld3d`, `NavView`, `NavTile`, `NavTransaction`) with additive `2d` and `3d` features sharing the same `verim` 0.4 scalar types and `DeterministicFpGuard` execution contract.
+- `hodox`: Added provenance-checked inter-tile seams (`CanonicalSeam`, `SeamBinding`, `SeamProvenance`, `SeamHeightProfile`) with profile-aware directed vertical interval admission and per-edge `WallClearanceConvention` (`SolidBoundary` vs. `ErodedAgentCenter`) so touching walls stay closed and local avoidance applies agent radius exactly once.
+- `hodox`: Added hierarchical Tile-Portal A\* search, funnel pulling, retained `SurfaceLocation` / `SurfaceKey` handles (`find_path_from`, `nav_raycast_from`, `resolve_face`, `validate_location`), `PathCorridor` incremental invalidation (`NavChangeSet`, `PortalDelta`), `O(log N)` tile AABB culling, and zero-allocation hot-path queries with caller-owned `QueryScratch` and `PathOutput`.
+- `hodox`: Added rigid moving `NavIsland` support (`IslandPose`, `PoseRevision`, world/local frame rebasing up to `2^24`), typed anchored off-mesh links (`LinkAnchor`, `OffMeshLinkPolicy::{Open, DrainOnly, Closed}`, dormant link rebinding), and transactional streaming (`publish_provisional`, `provisional_view`, `finalize_provisional`, `cancel_provisional`, generation-checked `TileOwner` retirement).
+- `hodox`: Added 32-way persistent paged copy-on-write snapshots (`NavSnapshot2d`, `NavSnapshot3d`, `capture`, `capture_with_digest`, `restore`, `digest`) with incremental hierarchy updates, branch-local publication authority regeneration on restore, and clean-slate exact-rational Tier 1 dynamic obstacle carving (`DynamicObstacle`, `CarveBudget`, `step_tier1_carving_at`) with immediate cross-seam conservative masking and coupled joint tile publication.
+- `hodox-avoid`: Added standalone `#![no_std]` + `alloc` (`verim`-only, `#![forbid(unsafe_code)]`) stateless 3-tier ORCA/RVO local velocity coordination (`solve_orca_batch`, `solve_orca_batch_with_options`, `AvoidScratch`, `AvoidOutcome::{Feasible, Infeasible}`, `PassiveObstacle`, `WallSegment`) with exact fixed-width swept wall-clearance checks, priority responsibility weighting, moving-platform velocity frame transforms (`platform_world_velocity`, `platform_local_velocity`), and zero-allocation steady-state batches.
+- `hodox-cook`: Added `#![no_std]` + `alloc` provenance-preserving 2D/3D tile slicing (`RawMesh2d`, `RawMesh3d`, `TileGridSpec`, `TileGridSpec2d`), canonical bounded HODX Wire v1 codecs (`HODXBN v1` `CookedBundle`, `HODXCP v1` `PortableCheckpoint`, `HODXDL v1` `SparseDelta`, cumulative `BinaryBudget`/`BinaryLimits`), structural checkpoint differencing (`diff::diff_checkpoints`), and the `NavWorld` mount/export/restore bridge (`mount_bundle_{2d,3d}`, `export_checkpoint_{2d,3d}`, `restore_checkpoint_{2d,3d}`).
+- `hodox-bake`: Added offline `std` surface baking for 2D contours/holes and solid tilemaps (`bake_2d_contours`, `Tilemap2d` via `spade`, `2d` feature) and 3D triangle soups, tiled voxel worlds, and heightfields (`bake_3d_mesh`, `TiledVoxelBaker`, `Heightfield3d` via `rerecast = "=1.0.0"`, `3d-rerecast` feature) with translation-invariant and triangle-permutation-invariant canonical bundle output.
+- Tooling, Verification & Docs: Added `hodox-oracle` (`BigRational` exact geometry and exhaustive Dijkstra oracles, `ddmin` failure minimizer, counting-allocator zero-allocation gates, and 5-target cross-ISA `parity_runner` matching BLAKE3 digest `b5764cc2525fe970123b8a7d441b8acec3bb229bb4a5f84e46c5a6fb8b613809` across `aarch64-macos+neon`, `x86_64-windows+sse2`, `x86_64-windows+avx2`, `wasm32-wasi+scalar`, and `wasm32-wasi+simd128`), 8 runnable examples, host integration guide, 18-operation release percentile benchmark harness (`bench/`), 5 fuzz drivers (`fuzz/`), interactive WASM32 sandbox (`sandbox/`), Astro Starlight documentation site (`website/`), and verified ADR-0006 Gate B host migration in `nara`.
