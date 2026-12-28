@@ -18,7 +18,8 @@ BANNED = {'rerecast', 'spade', 'rstar', 'glam', 'baryx', 'krisix', 'nara',
 
 
 def cargo(*args):
-    return subprocess.check_output(['cargo', *args], cwd=ROOT, text=True)
+    env = {**os.environ, 'CARGO_TERM_COLOR': 'never'}
+    return subprocess.check_output(['cargo', *args], cwd=ROOT, env=env, text=True)
 
 
 def check_workspace():
