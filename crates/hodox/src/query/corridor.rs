@@ -267,7 +267,9 @@ impl<V> PathOutput<V> {
 }
 /// Planar path output.
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub type PathOutput2d = PathOutput<verim::DVec2>;
 /// Spatial path output.
 #[cfg(feature = "3d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type PathOutput3d = PathOutput<verim::DVec3>;

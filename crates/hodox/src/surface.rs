@@ -77,9 +77,11 @@ impl SurfacePoint for DVec3 {
 
 /// Planar walkable mesh in XY.
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub type NavTile2d = NavTile<DVec2>;
 /// Walkable sheets in XZ with Y elevation.
 #[cfg(feature = "3d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type NavTile3d = NavTile<DVec3>;
 
 /// A validated immutable surface, with derived connectivity and spatial index.

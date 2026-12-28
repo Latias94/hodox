@@ -7,7 +7,7 @@ members = [
     "crates/hodox-bake",
     "crates/hodox-oracle",
 ]
-exclude = ["bench", "shootout", "fuzz", "sandbox"]
+exclude = ["bench", "fuzz", "sandbox"]
 
 [workspace.package]
 version = "0.1.0"

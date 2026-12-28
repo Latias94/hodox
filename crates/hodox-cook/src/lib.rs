@@ -1,5 +1,8 @@
 //! Compile indexed walkable surfaces into tiled assets and exchange portable navigation state.
 //!
+//! [Website](https://frankorz.com/hodox/) · [Interactive sandbox](https://frankorz.com/hodox/sandbox/) ·
+//! [Source](https://github.com/Latias94/hodox) · [Host integration](https://github.com/Latias94/hodox/blob/main/docs/host-integration.md)
+//!
 //! [`RawMesh2d::compile`] and [`RawMesh3d::compile`] work with no default features.
 //! Enable `2d` or `3d` to mount bundles and export or restore runtime worlds. The
 //! compiler and codecs use `no_std` with `alloc`, so a host can cook procedural
@@ -61,6 +64,11 @@
 
 #![forbid(unsafe_code)]
 #![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/Latias94/hodox/main/docs/images/brand/hodox-mark-512.png",
+    html_favicon_url = "https://raw.githubusercontent.com/Latias94/hodox/main/docs/images/brand/hodox-mark.svg"
+)]
 
 extern crate alloc;
 
@@ -69,8 +77,10 @@ use hodox::wire::{EnvelopeHeader, WireError, WireProtocol};
 
 pub use hodox::wire::{BinaryBudget, BinaryLimits};
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub mod bridge;
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub use bridge::*;
 pub mod bundle;
 pub mod checkpoint;
@@ -112,6 +122,7 @@ pub enum CookError {
     BundleDigestMismatch,
     /// The bound logical state violates a runtime invariant.
     #[cfg(any(feature = "2d", feature = "3d"))]
+    #[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
     World(hodox::TransactionError),
     /// Compact output would change a protected property.
     QuantizationLoss(QuantizationLoss),

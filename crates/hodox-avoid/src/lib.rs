@@ -1,5 +1,8 @@
 //! Stateless ORCA velocity coordination for crowds in one planar frame.
 //!
+//! [Website](https://frankorz.com/hodox/) · [Interactive sandbox](https://frankorz.com/hodox/sandbox/) ·
+//! [Source](https://github.com/Latias94/hodox) · [Host integration](https://github.com/Latias94/hodox/blob/main/docs/host-integration.md)
+//!
 //! Supply discs, prescribed obstacles and two-sided walls to [`solve_orca_batch`].
 //! The solver uses `no_std` with `alloc` and depends only on [`verim`]. It needs
 //! no navigation world. The host traces the resulting displacement against its
@@ -54,6 +57,11 @@
 
 #![forbid(unsafe_code)]
 #![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/Latias94/hodox/main/docs/images/brand/hodox-mark-512.png",
+    html_favicon_url = "https://raw.githubusercontent.com/Latias94/hodox/main/docs/images/brand/hodox-mark.svg"
+)]
 extern crate alloc;
 
 mod frame;
@@ -203,7 +211,7 @@ impl WallSegment {
         self
     }
 }
-/// Optional ORCA controls. The legacy API uses these defaults.
+/// Optional ORCA controls. [`solve_orca_batch`] uses these defaults.
 #[derive(Debug, Clone, Copy)]
 pub struct AvoidOptions {
     /// Emergency separation interval in seconds.

@@ -85,8 +85,10 @@ fn push<T>(buf: &mut alloc::vec::Vec<T>, v: T) -> Result<(), SearchOutcome> {
 #[cfg(any(feature = "2d", feature = "3d"))]
 mod corridor;
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub use corridor::*;
 #[cfg(any(feature = "2d", feature = "3d"))]
 mod world;
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub use world::*;

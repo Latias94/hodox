@@ -1,5 +1,8 @@
 //! Bake tilemaps, contours, terrain and triangle soups into walkable surfaces offline.
 //!
+//! [Website](https://frankorz.com/hodox/) · [Interactive sandbox](https://frankorz.com/hodox/sandbox/) ·
+//! [Source](https://github.com/Latias94/hodox) · [Host integration](https://github.com/Latias94/hodox/blob/main/docs/host-integration.md)
+//!
 //! Run this crate in the editor or asset pipeline. Ship HODXBN v1 bytes to
 //! [`hodox_cook`] for validation and mounting. The offline build pins `rerecast`
 //! to `=1.0.0` so a voxelizer upgrade is an explicit asset change. Keeping it and
@@ -52,12 +55,18 @@
 //! Pass the resulting per-edge convention through to local avoidance.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/Latias94/hodox/main/docs/images/brand/hodox-mark-512.png",
+    html_favicon_url = "https://raw.githubusercontent.com/Latias94/hodox/main/docs/images/brand/hodox-mark.svg"
+)]
 
 #[cfg(feature = "2d")]
 mod bake2d;
 #[cfg(feature = "2d")]
 mod tilemap2d;
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub use {bake2d::*, spade::Point2, tilemap2d::*};
 
 #[cfg(feature = "3d-rerecast")]
@@ -67,6 +76,7 @@ mod heightfield3d;
 #[cfg(feature = "3d-rerecast")]
 mod tiled;
 #[cfg(feature = "3d-rerecast")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d-rerecast")))]
 pub use {bake3d::*, heightfield3d::*, rerecast, tiled::bake_tiled_3d_to_bundle};
 
 pub use hodox_cook::{

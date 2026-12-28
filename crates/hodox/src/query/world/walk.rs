@@ -26,9 +26,11 @@ pub struct NavRaycastResult<V> {
 }
 /// Planar trace result.
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub type NavRaycastResult2d = NavRaycastResult<verim::DVec2>;
 /// Spatial trace result.
 #[cfg(feature = "3d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type NavRaycastResult3d = NavRaycastResult<DVec3>;
 
 /// Caller storage cannot hold all matching segments.
@@ -115,9 +117,11 @@ impl<V: Default> Default for NavWallSegment<V> {
 }
 /// Planar boundary fragment.
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub type NavWallSegment2d = NavWallSegment<verim::DVec2>;
 /// Spatial boundary fragment.
 #[cfg(feature = "3d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type NavWallSegment3d = NavWallSegment<DVec3>;
 
 fn normal<V: SurfacePoint>(a: V, b: V) -> V {

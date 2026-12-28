@@ -417,12 +417,14 @@ fn restore<V: SurfacePoint, const D: usize>(
 }
 
 macro_rules! dimension {
-    ($dim:literal, $mount:ident, $export:ident, $restore:ident, $world:ty) => {
+    ($feat:literal, $dim:literal, $mount:ident, $export:ident, $restore:ident, $world:ty) => {
         /// Mount base selections, alternative packages, matching seams and authored links.
+        #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
         pub fn $mount(bundle: &CookedBundle<$dim>) -> Result<$world> {
             mount(bundle)
         }
         /// Verify every mounted product and source seam against the bundle before capture.
+        #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
         pub fn $export(world: &$world, bundle: &CookedBundle<$dim>) -> Result<PortableCheckpoint> {
             let checkpoint = export(world.logical_state(), bundle, bundle.digest()?)?;
             checkpoint.validate()?;
@@ -430,6 +432,7 @@ macro_rules! dimension {
             Ok(checkpoint)
         }
         /// Restore with fresh branch-local publication and decision authority.
+        #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
         pub fn $restore(
             checkpoint: &PortableCheckpoint,
             bundle: &CookedBundle<$dim>,
@@ -440,6 +443,7 @@ macro_rules! dimension {
 }
 #[cfg(feature = "2d")]
 dimension!(
+    "2d",
     2,
     mount_bundle_2d,
     export_checkpoint_2d,
@@ -448,6 +452,7 @@ dimension!(
 );
 #[cfg(feature = "3d")]
 dimension!(
+    "3d",
     3,
     mount_bundle_3d,
     export_checkpoint_3d,

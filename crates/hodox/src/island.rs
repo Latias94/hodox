@@ -30,9 +30,11 @@ pub struct IslandRecord<V> {
 pub type NavIsland<V> = IslandRecord<V>;
 /// Planar island pose.
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub type IslandPose2d = IslandPose<verim::DVec2>;
 /// Spatial island pose.
 #[cfg(feature = "3d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type IslandPose3d = IslandPose<DVec3>;
 
 fn wrap(yaw: f64) -> f64 {

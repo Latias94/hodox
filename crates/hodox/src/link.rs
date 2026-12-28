@@ -100,9 +100,11 @@ pub struct ResolvedLink<V> {
 
 /// Planar traversal description.
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub type OffMeshLinkDesc2d = OffMeshLinkDesc<verim::DVec2>;
 /// Spatial traversal description.
 #[cfg(feature = "3d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type OffMeshLinkDesc3d = OffMeshLinkDesc<verim::DVec3>;
 
 /// Endpoint authoring frame. Only a world anchor can change its island on motion.
@@ -128,9 +130,11 @@ impl<V: Copy> LinkAnchor<V> {
 }
 /// Planar anchor.
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub type LinkAnchor2d = LinkAnchor<verim::DVec2>;
 /// Spatial anchor.
 #[cfg(feature = "3d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type LinkAnchor3d = LinkAnchor<verim::DVec3>;
 
 impl<V: crate::SurfacePoint> ResolvedLink<V> {

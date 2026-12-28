@@ -121,15 +121,19 @@ impl<V: SurfacePoint> DynamicObstacle<V> {
 
 /// Planar product package.
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub type TilePackage2d = TilePackage<verim::DVec2>;
 /// Spatial product package.
 #[cfg(feature = "3d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type TilePackage3d = TilePackage<DVec3>;
 /// XY obstacle footprint.
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub type DynamicObstacle2d = DynamicObstacle<verim::DVec2>;
 /// XZ obstacle footprint with a Y span.
 #[cfg(feature = "3d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type DynamicObstacle3d = DynamicObstacle<DVec3>;
 
 /// Logical key for work scheduling, ordered by island then local coordinates.

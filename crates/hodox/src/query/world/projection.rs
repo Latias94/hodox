@@ -16,9 +16,11 @@ pub struct SurfaceLocation<V> {
 }
 /// Planar surface location.
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub type SurfaceLocation2d = SurfaceLocation<DVec2>;
 /// Spatial surface location.
 #[cfg(feature = "3d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type SurfaceLocation3d = SurfaceLocation<DVec3>;
 
 /// Closest admitted point in absolute world coordinates.
@@ -37,9 +39,11 @@ pub struct SurfaceProjection<V> {
 }
 /// Planar surface projection.
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub type SurfaceProjection2d = SurfaceProjection<DVec2>;
 /// Spatial surface projection.
 #[cfg(feature = "3d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type SurfaceProjection3d = SurfaceProjection<DVec3>;
 
 pub(super) struct Anchor<V> {

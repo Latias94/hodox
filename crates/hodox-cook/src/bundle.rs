@@ -103,7 +103,8 @@ impl<const D: usize> Wire for CookedTile<D> {
 }
 #[cfg(any(feature = "2d", feature = "3d"))]
 macro_rules! convert_tile {
-    ($d:literal,$nav:ty) => {
+    ($feat:literal, $d:literal, $nav:ty) => {
+        #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
         impl CookedTile<$d> {
             /// Construct an immutable runtime tile with global sheet and face names.
             /// This direct conversion normalizes winding. Bundle mounting and
@@ -115,9 +116,9 @@ macro_rules! convert_tile {
     };
 }
 #[cfg(feature = "2d")]
-convert_tile!(2, hodox::NavTile2d);
+convert_tile!("2d", 2, hodox::NavTile2d);
 #[cfg(feature = "3d")]
-convert_tile!(3, hodox::NavTile3d);
+convert_tile!("3d", 3, hodox::NavTile3d);
 
 /// Single owner record in A's directed parameterization.
 #[derive(Clone, Debug, PartialEq)]

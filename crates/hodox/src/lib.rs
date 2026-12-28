@@ -123,17 +123,26 @@
 )]
 #![forbid(unsafe_code)]
 #![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/Latias94/hodox/main/docs/images/brand/hodox-mark-512.png",
+    html_favicon_url = "https://raw.githubusercontent.com/Latias94/hodox/main/docs/images/brand/hodox-mark.svg"
+)]
 
 extern crate alloc;
 
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub mod carve;
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub use carve::*;
 pub mod cow;
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub mod dynamic;
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub use dynamic::*;
 pub mod filter;
 pub mod hash;
@@ -146,14 +155,19 @@ pub mod wire;
 pub use query::*;
 
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub mod island;
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub mod link;
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub mod spatial;
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub mod surface;
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub use {island::*, link::*, surface::*};
 
 /// Math types and floating-point controls used by this build.
@@ -191,6 +205,7 @@ pub mod prelude {
 /// Planar navigation in XY. Import [`d2::prelude`] for [`NavWorld2d`] and
 /// `DVec2`. Positive yaw carries the X axis toward Y.
 #[cfg(feature = "2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
 pub mod d2 {
     /// Host types for XY surfaces.
     pub mod prelude {
@@ -202,6 +217,7 @@ pub mod d2 {
 /// Walkable sheets in XZ with elevation along +Y. Import [`d3::prelude`]
 /// for [`NavWorld3d`] and `DVec3`. Bound vertical searches to the intended floor.
 #[cfg(feature = "3d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub mod d3 {
     /// Host types for XZ surfaces with Y elevation.
     pub mod prelude {

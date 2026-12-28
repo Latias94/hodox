@@ -423,15 +423,20 @@ impl<O: Clone> NavWorld<O> {
 }
 
 macro_rules! dimension {
-    ($world:ident,$view:ident,$query:ident,$snapshot:ident,$vec:ty,$domain:literal) => {
+    ($feat:literal,$world:ident,$view:ident,$query:ident,$snapshot:ident,$vec:ty,$domain:literal) => {
         /// Mutable owner of dimension-specific surface state.
+        #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
         pub type $world = NavWorld<$vec>;
         /// Immutable dimension-specific read epoch.
+        #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
         pub type $view = NavView<$vec>;
         /// Query bound to a dimension-specific read epoch.
+        #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
         pub type $query<'a> = NavQuery<'a, $vec>;
         /// Shared immutable copy-on-write snapshot root.
+        #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
         pub type $snapshot = NavSnapshot<$vec>;
+        #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
         impl NavWorld<$vec> {
             /// Set an absolute binary64 origin. Reject invalid or exhausted updates atomically.
             pub fn shift_origin(&mut self, origin: $vec) -> bool {
@@ -474,6 +479,7 @@ macro_rules! dimension {
 
 #[cfg(feature = "2d")]
 dimension!(
+    "2d",
     NavWorld2d,
     NavView2d,
     NavQuery2d,
@@ -483,6 +489,7 @@ dimension!(
 );
 #[cfg(feature = "3d")]
 dimension!(
+    "3d",
     NavWorld3d,
     NavView3d,
     NavQuery3d,
