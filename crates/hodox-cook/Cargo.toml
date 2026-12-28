@@ -8,9 +8,10 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/hodox-cook"
 readme = "../../README.md"
 keywords = ["navmesh", "navigation", "serialization", "deterministic", "gamedev"]
-categories = ["game-development", "encoding", "simulation", "no-std"]
+categories = ["game-development", "encoding", "simulation", "wasm", "no-std"]
 
 [lints]
 workspace = true

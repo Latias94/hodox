@@ -8,9 +8,10 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/hodox-avoid"
 readme = "../../README.md"
 keywords = ["orca", "rvo", "avoidance", "deterministic", "gamedev"]
-categories = ["game-development", "algorithms", "simulation", "no-std"]
+categories = ["game-development", "algorithms", "simulation", "wasm", "no-std"]
 
 [lints]
 workspace = true

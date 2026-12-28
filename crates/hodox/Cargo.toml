@@ -8,9 +8,10 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/hodox"
 readme = "../../README.md"
 keywords = ["navmesh", "pathfinding", "navigation", "deterministic", "gamedev"]
-categories = ["game-development", "algorithms", "simulation", "no-std"]
+categories = ["game-development", "algorithms", "simulation", "wasm", "no-std"]
 
 [lints]
 workspace = true

@@ -8,6 +8,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/hodox-bake"
 readme = "../../README.md"
 keywords = ["navmesh", "recast", "triangulation", "navigation", "gamedev"]
 categories = ["game-development", "algorithms", "simulation"]
