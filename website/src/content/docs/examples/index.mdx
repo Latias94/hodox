@@ -1,0 +1,91 @@
+---
+title: Example gallery
+description: Eight runnable Rust programs covering surface queries, dynamic edits, streaming, baking, avoidance and replay.
+---
+import ExampleGallery from '../../../components/ExampleGallery.astro';
+
+Run each command from the workspace root with `CARGO_TARGET_DIR` outside the checkout. Each program checks its result with assertions. The command supplies all required features.
+
+<ExampleGallery />
+
+## hello_2d
+
+**01 · Planar query** · Cross the diagonal of a four-meter room. Advance the corridor using the ray's final face, then pull the remaining funnel. Two faces become one while the goal stays fixed.
+
+```sh
+cargo run -p hodox --features 2d --example hello_2d
+```
+
+[View source](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/hello_2d.rs)
+
+## hello_3d
+
+**02 · Layered query** · Project the same XZ point onto the lobby and bridge. The route must climb the connecting ramp. Pulling the retained corridor again reproduces the lifted corners.
+
+```sh
+cargo run -p hodox --features 3d --example hello_3d
+```
+
+[View source](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/hello_3d.rs)
+
+## moving_ship_boarding
+
+**03 · Moving island** · Board near `2^24`, drain and close the gangplank, then rotate the deck by 90° and rebase. The landed corridor stays valid and the cabin ends at `(6, 0, -3)` relative to port.
+
+```sh
+cargo run -p hodox --features 3d --example moving_ship_boarding
+```
+
+[View source](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/moving_ship_boarding.rs)
+
+## dynamic_carve_and_rollback
+
+**04 · Coupled replacement** · Mask two tiles at tick 40. Force a budget failure, then stage one tile per tick. Both publish at tick 43. Restore the masked snapshot and compare all three replay digests.
+
+```sh
+cargo run -p hodox --features 2d --example dynamic_carve_and_rollback
+```
+
+[View source](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/dynamic_carve_and_rollback.rs)
+
+## provisional_streaming
+
+**05 · Streaming barrier** · Stage an eight-meter room while readers retain the four-meter room. Apply a safety edit to both. Restore, reject a stale activation token and cancel the candidate without removing the mask.
+
+```sh
+cargo run -p hodox --features 2d --example provisional_streaming
+```
+
+[View source](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/provisional_streaming.rs)
+
+## orca_doorway
+
+**06 · Independent solver, no features required** · Send 30 agents through a one-meter opening in opposing lanes. Both `SolidBoundary` and `ErodedAgentCenter` runs check pair separation, jamb clearance and 30 successful crossings.
+
+```sh
+cargo run -p hodox-avoid --example orca_doorway
+```
+
+[View source](https://github.com/Latias94/hodox/blob/main/crates/hodox-avoid/examples/orca_doorway.rs)
+
+## bake_cook_mount
+
+**07 · Offline producers** · Bake a partially blocked 3 × 2 grid and a voxelized ramp. Carry only HODXBN bytes across the boundary. Decode, mount and project the endpoints before checking that both routes cross tiles.
+
+```sh
+cargo run -p hodox-bake --features 2d,3d-rerecast --example bake_cook_mount
+```
+
+[View source](https://github.com/Latias94/hodox/blob/main/crates/hodox-bake/examples/bake_cook_mount.rs)
+
+## host_full_stack
+
+**08 · Integration, no feature flags required** · Run four fixed ticks at a large world offset. Only the nearby edit invalidates the route. Rebase walls, solve velocity, clamp motion, restore the walker and verify a portable checkpoint plus delta against direct capture.
+
+```sh
+cargo run -p hodox-oracle --example host_full_stack
+```
+
+[View source](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/examples/host_full_stack.rs)
+
+[Read the host integration guide](../guides/host-integration/) or [try the browser scenarios](../sandbox/).

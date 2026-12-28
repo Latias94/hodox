@@ -1,0 +1,32 @@
+---
+title: Copy-on-write and carving
+description: Update local geometry without losing rollback state or exposing half a seam.
+---
+
+## Retain the previous world
+
+`capture()` retains a shared root. A write detaches changed pages in a persistent 32-way `PagedCowMap`. Unchanged pages stay shared with snapshots and views. The incremental `SurfaceHierarchy` updates affected regions and directed portals. A single-tile variant switch can leave most of a 2,048-tile world untouched.
+
+Tile AABB culling prunes distant subtrees before per-tile triangle tests. For a localized lookup with well-separated bounds, the descent costs `O(log N)` plus candidate work. Overlapping boxes and wide queries can visit many leaves. This bound does not describe a full route across the map. [Compare the measured workloads](../../benchmarks/benchmarks/).
+
+## Choose the edit
+
+| Tier | Example | Operation |
+| --- | --- | --- |
+| 0 | Breach a known wall | `set_tile_variant` selects a prebaked `TileVariantId`. Zero selects the base. Repeating the selection is idempotent. |
+| 1 | Place a crate anywhere | `upsert_obstacle` masks affected faces, then `step_tier1_carving_at` spends a fixed tile allowance. |
+| 2 | Load a harbor region | Mount validated packages and islands through a transaction or [streaming barrier](../../guides/host-integration/#coordinate-streaming). |
+
+## Rebuild from the selected base
+
+For each parent triangle, gather the current obstacle set in logical order. Use exact rational intersections to subtract the union of blocked regions. Reconcile shared cuts in one edge parameterization. Children retain the parent sheet, area and height plane. Removing all obstacles recovers the selected immutable geometry without accumulated clipping drift.
+
+For a 3D ramp with floor height `h(x,z)` and agent height `H`, intersect the footprint with both half-planes `h <= y_max` and `h + H >= y_min`. A low beam may block only the high end. Sampling the triangle center loses that boundary.
+
+## Publish both sides together
+
+1. At the edit tick, mask both sides of a cross-seam obstacle. The mask already applies with zero rebuild budget.
+2. With a one-tile budget, keep the first replacement private. Queue age and stable keys determine the next attempt.
+3. Validate both tiles and the shared border, publish them together and clear the resolved masks. Arithmetic or work limits leave the region blocked. A superseding edit invalidates stale work.
+
+Capture between steps two and three. `restore` must recover private progress, queue ordering and masks while refreshing publication authority. Replay with the same budgets and compare the publication tick and digest. Try [dynamic carving](../../examples/#dynamic_carve_and_rollback).

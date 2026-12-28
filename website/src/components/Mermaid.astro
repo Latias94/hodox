@@ -1,0 +1,25 @@
+---
+import { render } from 'mermaid';
+
+interface Props {
+  source: string;
+  label: string;
+  id: string;
+  wide?: boolean;
+}
+const { source, label, id, wide = false } = Astro.props;
+// Mermaid 13 emits themeable SVG in Node. Fail the build on invalid source.
+const diagram = (name: string, width: number) => render(name, source.trim(), {
+  config: { securityLevel: 'strict', flowchart: { htmlLabels: false } },
+  availableWidth: width,
+});
+const { svg } = await diagram(id, wide ? 1100 : 620);
+const compact = wide && await diagram(`${id}-compact`, 340);
+---
+<figure class="diagram">
+  <div class="flow" role="region" tabindex="0" aria-label={label}>
+    <Fragment set:html={svg} />
+    {compact && <Fragment set:html={compact.svg} />}
+  </div>
+  <figcaption>{label}</figcaption>
+</figure>

@@ -1,0 +1,57 @@
+---
+title: Release benchmarks
+description: Single-worker Apple Silicon measurements for 18 navigation, rollback, wire and crowd workloads.
+---
+
+## Benchmark conditions
+
+**Measured** on `aarch64-macos` Apple Silicon, `verim` NEON, release profile, one worker. Latencies are observations on this hardware. Gate A compares output bits across targets independently of timing.
+
+The headline figures are reference **p50** measurements. The **3.42–5.04 µs** range spans two measured medians for the first write to a retained 2,048-tile world. Other runs can fall outside this range. The [earlier series](https://github.com/Latias94/hodox/blob/ffecebc/README.md) measured 3.42 µs.
+
+**0 B** covers provisioned hot queries and avoidance after setup. The oracle tests use a counting allocator. Allocating scratch, cooking, publishing edits and retaining divergent pages have separate costs.
+
+## All 18 operations
+
+This independent release run on the same platform class (14 logical CPUs, one worker, revision `844c741`) reports one complete distribution per operation. The **Reference** column gives previously measured medians where available. The p50, p95, p99 and maximum columns give this run’s latencies in **microseconds**. System load and frequency can shift medians between runs.
+
+| Operation | Reference | Samples | p50 | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tier0_variant_switch` | 4.04 µs | 250 | 17.875 | 24.292 | 34.083 | 64.500 |
+| `cow_snapshot_capture` | — | 250 | 0.002 | 0.002 | 0.002 | 0.002 |
+| `cow_first_write_retained` | 5.04 µs | 250 | 9.458 | 9.791 | 11.250 | 15.916 |
+| `cow_snapshot_restore` | — | 250 | 0.542 | 1.083 | 1.209 | 1.250 |
+| `cow_snapshot_drop` | — | 250 | 0.750 | 1.000 | 1.083 | 4.500 |
+| `tier1_carve_2d_cross_seam` | — | 50 | 867.750 | 1138.959 | 1506.833 | 1506.833 |
+| `tier1_carve_3d_sloped_ramp` | — | 50 | 523.375 | 557.959 | 594.208 | 594.208 |
+| `find_path_funnel_2d` | — | 250 | 41.875 | 45.333 | 50.625 | 58.958 |
+| `find_path_funnel_moving_ship` | — | 250 | 2.417 | 2.625 | 2.708 | 3.500 |
+| `nav_raycast_and_walls` | — | 250 | 12.583 | 12.958 | 14.541 | 21.375 |
+| `nearest_surface_2048_tiles` | 1.63 µs | 250 | 1.667 | 1.958 | 2.250 | 2.500 |
+| `find_path_funnel_2048_tiles` | — | 50 | 3820.875 | 4353.208 | 4567.250 | 4567.250 |
+| `collect_wall_segments_2048_tiles` | 39.2 µs | 250 | 37.875 | 44.625 | 53.666 | 55.041 |
+| `cook_slice_and_encode_hodxbn` | — | 50 | 85.958 | 90.000 | 98.250 | 98.250 |
+| `checkpoint_export_delta_restore` | — | 50 | 413.542 | 451.125 | 462.584 | 462.584 |
+| `orca_batch_30` | 23.4 µs | 250 | 22.500 | 30.792 | 35.417 | 41.375 |
+| `orca_batch_200` | — | 250 | 425.500 | 485.625 | 542.958 | 618.375 |
+| `orca_batch_1000` | 2.90 ms | 50 | 2821.833 | 3008.083 | 3095.334 | 3095.334 |
+
+## What the clock includes
+
+The harness warms up once per workload and records 250 samples, or 50 for heavy operations. It enters the FP guard and prepares inputs before the timer. Returned values are dropped after timing. Sorted durations use nearest rank, so p99 equals the maximum for 50 samples.
+
+- **Snapshots.** Capture averages 128 retained roots per timed batch. The first write changes one tile while a saved root remains live. Restore starts from a divergent branch. Drop releases its last divergent root. The standalone Tier 0 switch uses one tile.
+- **Carving.** Each sample commits a box and steps Tier 1 with a two-tile allowance. The planar box crosses a seam. The spatial box clips a sloped ramp.
+- **Queries.** The small strip spans eight tiles. The ship rotates near `2^24` before timing. On the 64 × 32 grid, nearest lookup uses half-unit extents, the wall box spans 4 × 4 at the southern edge and the long route includes a second explicit funnel pull across at least 64 tiles.
+- **Wire.** Cooking slices 32 tiles and includes encode and decode. The checkpoint test exports a pending carve, computes a delta, round-trips both frames, applies the patch and restores a world.
+- **ORCA.** One batch, two solid walls, no passive obstacles and a one-second horizon. Timings cover all agents together.
+
+## Reproduce
+
+Run the [standalone harness](https://github.com/Latias94/hodox/blob/main/bench/src/main.rs) from the workspace root with an external build directory. The first command produces the full table. The second runs an 8/3-sample smoke pass.
+
+```sh
+: "${CARGO_TARGET_DIR:?Set an external build directory first}"
+cargo run --release --locked --manifest-path bench/Cargo.toml
+cargo run --release --locked --manifest-path bench/Cargo.toml -- --quick
+```

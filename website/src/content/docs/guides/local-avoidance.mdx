@@ -1,0 +1,44 @@
+---
+title: Local avoidance
+description: Build a reusable ORCA batch with explicit velocities, walls and recovery policy.
+---
+
+`hodox-avoid` depends only on `verim`. The host supplies unique IDs, positions, current and preferred velocities, maximum speeds, radii and closed height spans. A spatial hash finds relevant neighbors. Disjoint height spans keep traffic above a bridge separate from traffic below it.
+
+## Size one batch
+
+```rust
+use hodox_avoid::*;
+use hodox_avoid::verim::{Vec2, fp_guard::DeterministicFpGuard};
+
+fn main() {
+    let mut scratch = AvoidScratch::with_batch_capacities(2, 0, 0);
+    let mut out = [AvoidOutcome::Feasible(Vec2::ZERO); 2];
+    let _fp = DeterministicFpGuard::enter();
+    let agents = [
+        AvoidAgentInput::new(AvoidAgentId(1), -Vec2::X, 0.2, 1.)
+            .preferred_velocity(Vec2::X),
+        AvoidAgentInput::new(AvoidAgentId(2), Vec2::X, 0.2, 1.)
+            .preferred_velocity(-Vec2::X),
+    ];
+    solve_orca_batch(&agents, &[], &[], AvoidParams::new(1.),
+        &mut scratch, &mut out).unwrap();
+    println!("{out:?}");
+}
+```
+
+Allocate `AvoidScratch::with_batch_capacities(agents, passive_obstacles, walls)` and one output slot per agent before stepping. A 30-agent doorway with two wall segments needs `(30, 0, 2)`. Reuse the buffers for zero-allocation solves. `AvoidError::ScratchTooSmall` and `InvalidInput` leave output untouched. Discard that batch's stale values.
+
+## Understand the decision
+
+The solver intersects permitted velocity half-planes with a speed disc. LP1 solves along a constraint line. LP2 incrementally finds the closest feasible velocity to the preference. LP3 balances deficits in the first failing tier while preserving higher priorities. Wall constraints come first, then passive obstacles, then reciprocal agents.
+
+`Feasible(v)` passes binary32 verification. `AvoidOutcome::Infeasible { fallback, violation }` supplies a best effort and the maximum positive distance deficit. The host may hold, slow or replan. A crowded box can make all choices unsafe. Check motion against the [connected surface](../host-integration/#convert-walls-and-check-the-step).
+
+## Doorways and head-on ties
+
+Forward wall clearance unchanged. Use a stable right-hand preference for two lanes and a consistent agent ID for exact ties. `AvoidOptions.responsibility` assigns a share to the lower ID and the complement to the other agent. A passive disc takes no reciprocal action. Set `time_step` to the host interval through `solve_orca_batch_with_options` when it differs from the default 1/60 s. Test the same batch in reverse order and compare by ID.
+
+## Moving decks
+
+`platform_world_velocity(v_island, omega_y, lever_arm, yaw_rad, v_local)` adds translation, angular velocity crossed with the world-space lever arm and the rotated local velocity. Project the result into the common batch plane. A `WallSegment` is stationary in that frame. For a deck-only batch, use `collect_wall_segments_on_island` and `nav_raycast_on_island` to keep the walls and agents in local axes. Apply `platform_local_velocity` when returning to a moving frame. Adding the deck velocity again would double the motion.

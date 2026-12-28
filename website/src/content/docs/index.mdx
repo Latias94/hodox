@@ -1,0 +1,41 @@
+---
+title: Deterministic navigation for Rust
+description: A deterministic Rust navigation microkernel for 2D and 3D walkable surfaces, moving platforms, rollback and local avoidance.
+template: splash
+tableOfContents: false
+hero:
+  title: hodox
+---
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+import Mermaid from '../../components/Mermaid.astro';
+import GateA from '../../components/GateA.astro';
+
+## From a mesh to a move
+
+<Mermaid id="pipeline" wide source={`flowchart LR
+  A[hodox-bake] --> B[hodox-cook]
+  B -->|HODXBN| C[hodox]
+  C -->|Corridor| D[Host]
+  D -->|Walls and agents| E[hodox-avoid]
+  E -->|Velocities| D`} label="Bake geometry offline. Query one published view per tick, then let the host commit motion." />
+
+<CardGrid>
+  <LinkCard title="Find a route" description="Mount a tiled XY room or climb a ramp on a 3D sheet. Pull corners from the resulting corridor." href="./getting-started/quickstart/" />
+  <LinkCard title="Keep walls closed" description="Trace each portal to its source and charge the agent radius exactly once." href="./concepts/seams-and-clearance/" />
+  <LinkCard title="Carve across tiles" description="Mask a blocked seam immediately and publish both replacements together." href="./concepts/cow-and-carving/" />
+  <LinkCard title="Board a moving ship" description="Anchor the gangplank to the deck. Drain existing crossings as the ship leaves." href="./concepts/moving-islands/" />
+  <LinkCard title="Steer a crowd" description="Solve a batch of local velocities with caller-owned buffers and explicit fallback decisions." href="./guides/local-avoidance/" />
+  <LinkCard title="Replay a tick" description="Pair host history with shared navigation snapshots and locate divergent checkpoint fields." href="./guides/host-integration/" />
+</CardGrid>
+
+## Measured on Apple Silicon
+
+On a 64 × 32 grid, a local projection took **1.63 µs** at p50 and a 4 × 4 wall query took **39.2 µs**. A two-wall ORCA batch took **23.4 µs** for 30 agents and **2.90 ms** for 1,000. [See all 18 workloads and sampling conditions](./benchmarks/benchmarks/).
+
+## Gate A · Five matching targets
+
+The same four scenario traces produced identical combined digests under `parity_runner`. Host migration has its own Gate B.
+
+<GateA />
+
+[Review qualification evidence](./benchmarks/qualification/) · [Browse eight examples](./examples/) · [Run the navigation lab](./sandbox/)

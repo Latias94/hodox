@@ -1,0 +1,28 @@
+---
+title: Seams and clearance
+description: Decide which parts of a shared edge can be crossed and how avoidance should treat the rest.
+---
+
+A tile cut through a road and two touching walls can produce identical coordinates. **Touching walls stay walls.** A crossing needs source connectivity and a walkable interval for the selected profile.
+
+## One record for both directions
+
+Register one `SeamBinding` for the pair. Its `CanonicalSeam` records the border, interval, sheet, `SeamProvenance` and the outgoing and incoming height profiles. Reverse traversal exchanges their roles. Registering an independently rounded reverse copy risks two incompatible answers.
+
+| Provenance | Meaning |
+| --- | --- |
+| `SharedSourceEdge` | The input faces share an indexed source edge. |
+| `ContinuousSourceFace` | The slicer cut through one face. |
+| `ExplicitBorderContract` | The producer explicitly connects authored edges. |
+| `None` | There is no evidence of a connection. |
+
+`AgentProfile::humanoid_default()` has a 0.35 m radius, 1.8 m height, 0.45 m climb and 45° slope limit. Select compatible products on both sides, intersect their spans and evaluate height differences across every piecewise segment. If the step rises from zero to 0.6 m in the middle and falls back to zero, testing only the endpoints would open an illegal crossing.
+
+## Charge the radius once
+
+| Wall convention | Producer supplies | Solver adds |
+| --- | --- | --- |
+| `SolidBoundary` | Physical boundary | One agent radius |
+| `ErodedAgentCenter` | Permitted center boundary for this profile | Zero additional radius |
+
+For a 1.4 m doorway and a 0.35 m radius, the center has 0.7 m of lateral freedom. Eroding the jambs again would consume all of it. Carry `NavWallSegment.clearance` through the host conversion. The [ORCA lab](../../sandbox/) lets you switch conventions while watching opposing crowds.

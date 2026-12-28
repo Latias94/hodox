@@ -1,0 +1,29 @@
+---
+title: Determinism and precision
+description: Preserve small features at large coordinates and replay identical decisions on different targets.
+---
+
+Bit-exact replay assumes identical inputs, logical state, work budgets and tick order. `verim 0.4` supplies deterministic arithmetic. The host sets the floating-point environment for **each worker on each tick**.
+
+```rust
+use hodox::verim::fp_guard::DeterministicFpGuard;
+
+fn worker_tick(run: impl FnOnce()) {
+    let _fp = DeterministicFpGuard::enter();
+    run();
+}
+```
+
+Keep the guard alive through queries, avoidance and authoritative integration on that thread. A guard on a dispatcher cannot configure a different worker. Sort equal-cost arrivals and simultaneous edits by stable logical keys. Never use pointer order or completion time as a tie-breaker.
+
+## Preserve local distances
+
+Use `f64` for local geometry, including intersections and height samples. Precision fixtures exercise legal triangles at the `1e-20` scale. An absolute welding epsilon can erase a valid connection. Optional compact export checks winding, connectivity and protected passages and can return `QuantizationLoss`.
+
+At `2^24` (16,777,216), adjacent positive `f32` values above that origin are two units apart. Casting the endpoints of a one-meter wall first can change its length. Subtract the origin in binary64, then narrow the offsets. For example, `16_777_216.25 - 16_777_216.0` leaves exactly `0.25`.
+
+Use `shift_origin` to change the world reference while retaining island-local geometry and keys. For a local avoidance batch, [convert wall endpoints and heights together](../../guides/host-integration/#convert-walls-and-check-the-step). Keep rendering offsets out of the simulation.
+
+## Compare runs
+
+`capture_with_digest` pairs a retained root with a canonical BLAKE3 digest. Compare matching ticks before and after restore. The [five-target Gate A run](../../benchmarks/qualification/) covers NEON, two x86-64 builds and two executed WASI builds. A browser build of `wasm32-unknown-unknown` is a separate integration check.

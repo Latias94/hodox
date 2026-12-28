@@ -1,0 +1,34 @@
+---
+title: Baking and cooking
+description: Produce indexed surfaces offline, preserve their connectivity and ship HODXBN v1 bundles.
+---
+
+Enable `hodox-bake/2d` or `hodox-bake/3d-rerecast` in an offline tool. If the editor already exports indexed walkable triangles, start with `RawMesh2d::new` or `RawMesh3d::new` in `hodox-cook`.
+
+## Planar contours and cells
+
+`bake_surface_2d` takes a `RawSurface2d`. Supply a valid outer contour, holes and area overrides. The producer validates constraints before inserting them into the `spade` constrained triangulation. Reject self-intersections, incompatible touching rings and holes outside the contour. Test an almost-touching hole by checking both area and reachability.
+
+`Tilemap2d::from_bool_grid` takes row-major cells, lower-left origin, with `true` for area zero. `bake_tilemap_2d` emits two CCW triangles per walkable cell. Orthogonal neighbors share an edge. Checkerboard corners get separate indices so agents cannot slip through a point contact. The suite enumerates **all 512 masks of a 3 × 3 grid**, including `EmptySurface` for the empty mask.
+
+Planar producers preserve the declared footprint. For `ErodedAgentCenter`, supply boundaries already inset for the chosen profile. [Run the tilemap quickstart](../../getting-started/quickstart/#bake-cook-and-mount).
+
+## Spatial producers
+
+The workspace pins `rerecast = "=1.0.0"` for offline voxelization. Keep triangle soup close to a local origin before converting to binary32. Thin features below raster resolution can disappear.
+
+| Input | API | Decision |
+| --- | --- | --- |
+| One triangle soup | `bake_trimesh_3d_to_bundle` | Voxelize once and slice the resulting detail mesh. Check sampled heights on ramps. |
+| Independently rasterized tiles | `bake_tiled_3d_to_bundle` | Pad each tile, share a vertical datum and resolution, then reconcile reciprocal spans. Ambiguous matches stay closed. |
+| Regular XZ height samples | `bake_heightfield_3d_to_bundle` | Keep binary64 elevations, bypass voxelization and test each triangle's slope independently. |
+
+Voxel builds erode by radius for an agent-center product. Direct heightfields preserve the supplied footprint. In a stacked scene, keep full XYZ identity when deduplicating vertices. Shared XZ coordinates can belong to different floors.
+
+## Ship the cooked asset
+
+1. Choose the profile, area costs and wall convention. Compile the indexed surface with `TileGridSpec::origin_zero(size)` or set an explicit horizontal origin. The `_to_bundle` helpers include this step.
+2. Encode the `CookedBundle2d` or `CookedBundle3d` as `HODXBN v1`. Decode it again and compare the canonical bytes. Test a path through a real seam and a blocked ray into a hole.
+3. Ship the bytes. Decode with limits in the loader and call `mount_bundle_2d` or `mount_bundle_3d`. For custom streaming, register a shared cooked seam once when mounting both endpoints.
+
+[Compare both pipelines in one example](../../examples/#bake_cook_mount) and [review the wire contract](../../concepts/hodx-wire-formats/).

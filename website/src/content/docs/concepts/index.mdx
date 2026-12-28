@@ -1,0 +1,46 @@
+---
+title: Architecture
+description: Follow one navigation update from a tile package to a committed movement.
+---
+import Mermaid from '../../../components/Mermaid.astro';
+
+A courier on the road below a bridge needs a route to its deck. Both points have the same horizontal coordinates. A path requires a connected ramp or an admitted traversal between the sheets.
+
+<Mermaid id="architecture" source={`flowchart TD
+  A[Cooked tiles] --> T[NavTransaction]
+  B[Pose, gates, obstacles] --> T
+  T --> W[NavWorld]
+  W --> V[NavView]
+  W --> S[NavSnapshot]
+  W --> D[PortalDelta]
+  V --> Q[Tile portals and triangle A*]
+  Q --> F[PathCorridor and funnel]
+  V --> R[Walls and raycasts]
+  F --> H[Host motion]
+  R --> H`} label="One writer publishes a root. Readers keep a consistent view while the host retains history and updates downstream planners." />
+
+## Publish a world
+
+`hodox-bake` turns authoring geometry into indexed surfaces. `hodox-cook` slices those surfaces, retaining the evidence needed to reconnect cuts. The host mounts packages and applies edits through `NavTransaction`. Each commit returns a `NavChangeSet` for remaining corridor dependencies and a `PortalDelta` for the directed regional graph.
+
+A `NavView` retains the state visible when it was created. Acquire another view after committing an obstacle mask. A reader holding the old view can finish its work, but the host must revalidate the result before using it.
+
+## Plan and refine
+
+The regional graph uses island, tile and sheet. A weak component can prove separation. A shared component still needs directed search. Refinement distinguishes arrivals at different portal intervals and charges the final leg to the goal. Discounted links can make a straight-line estimate too expensive.
+
+`find_path` shares a work budget across planning, triangle A\* and the linear double-deque funnel. The funnel pulls each continuous run tight, restores slope creases and keeps off-mesh traversals explicit. `pull_funnel` can regenerate corners from a valid corridor.
+
+## Read the result
+
+| `SearchOutcome` | Host action |
+| --- | --- |
+| `Complete` | Follow the verified route to the goal. |
+| `Partial` | Stop at the verified intermediate destination. Opt in with `QueryBudget(n).with_partial()`. |
+| `Unreachable` | Choose another goal or wait for connectivity to change. |
+| `Unknown` | Resolve missing connectivity before drawing conclusions. |
+| `BudgetExhausted` | Schedule another request with a larger work allowance. |
+| `ScratchTooSmall` | Increase storage before retrying. |
+| `Invalidated` | Acquire a fresh view and replan affected work. |
+
+Use [local avoidance](../guides/local-avoidance/) to propose motion and a surface raycast to check it. The [host guide](../guides/host-integration/) puts these steps in tick order.

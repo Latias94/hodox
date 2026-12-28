@@ -1,0 +1,62 @@
+---
+title: Qualification
+description: Cross-ISA digest results, fuzz smoke coverage, regression fixtures and host release gates.
+---
+import GateA from '../../../components/GateA.astro';
+
+## Gate A execution evidence
+
+`parity_runner` combines four deterministic scenarios under `DeterministicFpGuard`.
+
+1. Siege breach with a portable checkpoint and sparse delta.
+2. Cross-seam carving and a sloped 3D ramp with rollback replay.
+3. Boarding a moving ship near `2^24` and shifting the origin.
+4. Two-way doorway traffic with 30 and 200 agents.
+
+<GateA />
+
+These are the five recorded executions. The SSE2 baseline reports automatic AVX2 detection. Both Wasm runs used Node WASI. A browser-target compilation alone supplies no execution digest. To compare the current native build, run
+
+```sh
+cargo run --release --locked -p hodox-oracle --bin parity_runner
+```
+
+## Fuzz smoke and independent checks
+
+Each of `hodxbn_decode`, `hodxcp_decode`, `hodxdl_decode`, `tier1_carve` and `rollback_state_machine` receives its seeds plus 1,024 distinct SplitMix64 mutations. That makes **5,120 mutated inputs**, plus seeds and a downhill height-boundary regression. A rollback program exercises up to 64 instructions. The stable smoke suite and longer coverage-guided fuzz runs answer different questions.
+
+```sh
+cargo test --release --locked --manifest-path fuzz/Cargo.toml
+cargo nextest run -p hodox-oracle --all-features
+cargo nextest run -p hodox-bake --all-features
+```
+
+Independent `BigRational` geometry, exhaustive Dijkstra and velocity checks catch errors that a repeatable implementation could reproduce on every target. Use `ddmin` to shrink the failing sequence while retaining the same predicate. [Trace a checkpoint divergence](../../guides/host-integration/#isolate-a-divergence).
+
+## Competitor issue stress-test matrix
+
+These labels identify regression scenarios in the hodox tests. They describe what hodox checks, without making claims about current upstream releases.
+
+| Issue or case | Stress input | Required observation |
+| --- | --- | --- |
+| Recast #793 | Stacked tile edges at 0.9× and 1.5× maximum climb | Only the smaller step admits a path and ray. Unconnected upper floors remain separate. |
+| Recast #416, Polyanya #66 | Three floors at a seam vertex | Nearest projection selects the expected height, sheet and tile. |
+| Recast #73 | Partial and carved portals | Short rays advance the remaining corridor across legal openings. |
+| Recast #477, #235, #116 and Landmass #192 | Destination streams in after its link | Dormant links rebind with direction and cost intact across checkpoint recovery. |
+| Rerecast #64 | Pillar and exposed faces around a hole | Excluded ground stays blocked and the funnel detours. |
+| Rerecast #29 | Degenerate, nonfinite, subcell and large-coordinate soups | Validate raster inputs and keep coordinates local. |
+| Landmass, Polyanya and Spade | Vertex fan with a thin wedge | Route costs match Dijkstra and rays respect the missing quadrant. |
+| Spade contour cases | Near-collinearity, almost-touching holes, invalid rings | Preserve valid area and reject incompatible constraints. |
+| Vleue #69 and Godot #124766 | Point and back-to-back obstacle edits | Dirty marks survive replacement and the latest footprint wins. |
+| RVO2 and dodgy | Symmetric head-on pass over 60 ticks | Swapping input order preserves ID-matched decisions and separation. |
+| Godot #60354 and #64220 | Passive moving disc | The steering agent takes full responsibility. |
+| Godot #82598 | Overcrowded box | An infeasible decision reports positive wall violation. |
+| Recast #429 | Two doorway clearance conventions | Apply the radius exactly once. |
+| Recast #826 and A\* | Extreme spatial hash cells and coincident agents | Decisions remain finite. |
+| A\* moving platform | Ship at `2^24` | Rebase before narrowing and preserve one-meter walls. |
+
+Inspect the [runtime fixtures](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/tests/contracts/m8_competitor_stress.rs), [avoidance cases](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/tests/contracts/m8_competitor_stress/avoidance.rs), [planar baking](https://github.com/Latias94/hodox/blob/main/crates/hodox-bake/tests/planar/stress.rs) and [spatial baking](https://github.com/Latias94/hodox/blob/main/crates/hodox-bake/tests/spatial/stress.rs).
+
+## Gate B host migration
+
+Release `v0.1.0` requires separate evidence on the same candidate. A consumer such as `nara` must replay real inputs for a 2D map with holes, a layered 3D level with boarding, streaming cancellation and retirement, and rollback during pending work. Check host motion, traversal progress and subsequent flow-field updates alongside navigation digests. The five-target table covers the library only.

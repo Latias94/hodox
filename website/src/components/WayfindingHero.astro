@@ -1,0 +1,64 @@
+---
+// Two rows of three diamonds. Neighboring triangles share the same projected corners.
+const tiles = Array.from({ length: 6 }, (_, i) => ({
+  x: 18 + 87 * (i % 3) + 80 * Math.floor(i / 3),
+  y: 221 - 43 * (i % 3) + 44 * Math.floor(i / 3),
+}));
+---
+<svg class="wayfinding" viewBox="0 0 600 362" role="img" aria-labelledby="map-title map-desc" xmlns="http://www.w3.org/2000/svg">
+  <title id="map-title">A path from the pier to a moving ship</title>
+  <desc id="map-desc">The funnel leads around an amber carve across six triangulated tiles, then crosses a dashed gangplank link to the deck.</desc>
+  <defs>
+    <pattern id="sea-grid" width="84" height="44" patternUnits="userSpaceOnUse">
+      <path d="M0 0 84 44M0 44 84 0" stroke="currentColor" stroke-width=".7" opacity=".29"/>
+    </pattern>
+    <radialGradient id="fade"><stop stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+    <mask id="coast"><rect width="600" height="362" fill="url(#fade)"/></mask>
+    <linearGradient id="water" x2="1" y2="1"><stop stop-color="#11525c"/><stop offset="1" stop-color="#11293d"/></linearGradient>
+    <pattern id="cut" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(40)"><rect width="7" height="7" fill="#342c24"/><path d="M0 0V7" stroke="#f59e0b" stroke-width="2"/></pattern>
+  </defs>
+  <rect width="600" height="362" fill="url(#sea-grid)" mask="url(#coast)"/>
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <path d="M18 221v15l160 88 261-129v-15L178 309Z" stroke="#327088" fill="#102a3d"/>
+    <path d="M98 265v15m80 29v15m87-58v15m87-58v15" stroke="#327088"/>
+    {tiles.map(({ x, y }, i) => (
+      <g transform={`translate(${x} ${y})`} stroke="#409798" stroke-width="1.3">
+        <path d="M0 0 87-43 167 1 80 44Z" fill="url(#water)"/>
+        <path d={i % 2 ? 'M0 0 87-43 167 1Z' : 'M0 0 87-43 80 44Z'} fill="#2dd4bf" fill-opacity=".1"/>
+      </g>
+    ))}
+    <path d="M18 221 279 92 439 180 178 309Z" fill="none" stroke="#2dd4bf" stroke-width="2"/>
+    <path d="M97 228 185 222 265 266 272 179 359 136 352 223 265 266 178 309Z" fill="#2dd4bf" opacity=".15"/>
+    <path d="M185 222 178 309M265 266 272 179M272 179 352 223" stroke="#70ddd8" stroke-dasharray="3 5"/>
+    <path d="m148 190 66-33 65 36-66 33Z" fill="url(#cut)" stroke="#f59e0b" stroke-width="2"/>
+    <g stroke="#ffbd56" stroke-width="1.5">
+      <path d="m170 189 43 23 45-22v-48l-88-1Z" fill="#744117"/>
+      <path d="m170 141 43 23v48l-43-23Z" fill="#a76117"/>
+      <path d="m170 141 45-22 43 23-45 22Z" fill="#f59e0b"/>
+    </g>
+    <g transform="translate(0 6)">
+      <path d="m391 79 106-53 63 1 20 40-115 57-74-39Z" fill="#0e2944" stroke="#3589bc" stroke-width="2"/>
+      <path d="m387 67 109-54 65 4 23 37-118 59Z" fill="#16476c" stroke="#38bdf8" stroke-width="2.5"/>
+      <path d="m397 67 102-49 57 4 20 30-110 54Zm102-49-1 71L397 67l179-15-77-34 77 34m-110 54 1-73" stroke="#60b8ec" opacity=".6" fill="none"/>
+      <path d="m410 90-24 12m11-23-43 21m78 2-13 7" stroke="var(--cyan)" opacity=".65" stroke-width="2"/>
+      <path d="m559 101 30-15-11-2m11 2-6 10" stroke="var(--cyan)" stroke-width="2.5" fill="none"/>
+    </g>
+    <path d="m343 128 80-39 30 15-80 41Z" fill="#413222" stroke="#f59e0b" stroke-width="2"/>
+    <path d="m97 228 116 10 79-40 67-62 79-39 79-40" stroke="#091b22" stroke-width="9" fill="none"/>
+    <path d="m97 228 116 10 79-40 67-62M438 97l79-40" fill="none" stroke="#6dffe4" stroke-width="4.5"/>
+    <path d="m359 136 79-39" stroke="#ffc563" stroke-width="4" stroke-dasharray="6 7"/>
+    {[[97,228],[213,238],[292,198],[359,136],[438,97],[517,57]].map(([cx,cy],i) => (
+      <circle cx={cx} cy={cy} r={i === 0 || i === 5 ? 8 : 5} stroke={i === 3 || i === 4 ? '#ffc563' : '#7dffe8'} fill="#0a2133" stroke-width="3"/>
+    ))}
+    <circle cx="517" cy="57" r="15" fill="none" stroke="#7dffe8" stroke-width="1.5"/>
+    <g stroke="currentColor" stroke-width="1.2" fill="none">
+      <path d="M191 120 145 74H46M466 131l25 25h89M408 129l65 90h107M304 215l54 63h112"/>
+    </g>
+    <g font-family="var(--sl-font-mono)" font-weight="600" font-size="14" letter-spacing="1.2">
+      <text x="46" y="65" fill="var(--amber)">CARVE</text>
+      <text x="580" y="146" text-anchor="end" fill="var(--cyan)">SHIP</text>
+      <text x="580" y="209" text-anchor="end" fill="var(--amber)">GANGPLANK</text>
+      <text x="470" y="268" text-anchor="end" fill="var(--teal)">FUNNEL PATH</text>
+    </g>
+  </g>
+</svg>
