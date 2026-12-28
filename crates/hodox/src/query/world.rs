@@ -36,8 +36,10 @@ pub use logical::*;
 pub use projection::*;
 pub use provisional::ProvisionalToken;
 pub use rebuild::DirtyPublication;
+pub(crate) use rebuild::{intrudes, overlaps};
 pub use scratch::QueryScratch;
 pub use transaction::*;
+pub(crate) use validation::check_clearance;
 pub use walk::*;
 
 fn static_key(coord: TileCoord) -> TileKey {

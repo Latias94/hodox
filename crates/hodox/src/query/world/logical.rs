@@ -61,6 +61,7 @@ impl<V: SurfacePoint> NavWorldLogicalState<V> {
         if after.topology < self.topology
             || after.pose < self.pose
             || after.admission < self.admission
+            || after.next_group < self.next_group
         {
             return false;
         }
@@ -85,10 +86,13 @@ impl<V: SurfacePoint> NavWorldLogicalState<V> {
             if policy(a) != policy(b) && after.admission == self.admission {
                 return false;
             }
-            // A pose change alone can re-snap or suspend an existing link.
+            // Moving any island can change the nearest face for a world
+            // anchor. Only edits to authored fields require topology here.
             let authored = |l: &LogicalLink<V>| l.binding.map(|b| (b.desc, b.anchors));
             structural |= a.map(authored) != b.map(authored);
         }
+        // Obstacle inputs may change without touching a mounted product.
+        // The masks and pending work below determine the topology impact.
         after.topology > self.topology
             || (!structural
                 && self.retired_islands == after.retired_islands

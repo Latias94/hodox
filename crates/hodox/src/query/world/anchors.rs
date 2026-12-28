@@ -1,6 +1,9 @@
 //! Resolve the final set of link descriptions only after every mount and pose.
 use super::*;
-use crate::{filter::NavTraversalKind, math::canonicalize_f64};
+use crate::{
+    filter::NavTraversalKind,
+    math::{canonicalize_f64, distance_cmp},
+};
 use alloc::collections::BTreeSet;
 
 impl<V> NavTransaction<V> {
@@ -83,6 +86,7 @@ impl<V: Copy> LinkEdits<V> {
 enum Binding<V> {
     Active(ResolvedLink<V>),
     WaitingForDestination(ResolvedLink<V>),
+    Suspended(ResolvedLink<V>),
 }
 impl<V: SurfacePoint> NavSnapshot<V> {
     pub(super) fn snap_link(
@@ -90,9 +94,9 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         desc: OffMeshLinkDesc<V>,
         anchors: [LinkAnchor<V>; 2],
     ) -> Option<ResolvedLink<V>> {
-        match self.bind_link(desc, anchors, None)? {
+        match self.bind_link(desc, anchors, None, None)? {
             Binding::Active(link) => Some(link),
-            Binding::WaitingForDestination(_) => None,
+            Binding::WaitingForDestination(_) | Binding::Suspended(_) => None,
         }
     }
     fn bind_link(
@@ -100,6 +104,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         mut desc: OffMeshLinkDesc<V>,
         anchors: [LinkAnchor<V>; 2],
         reuse: Option<&ResolvedLink<V>>,
+        retained: Option<&ResolvedLink<V>>,
     ) -> Option<Binding<V>> {
         let anchors = anchors.map(|a| match a {
             LinkAnchor::World(p) => LinkAnchor::World(canonical_point(p)),
@@ -113,6 +118,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         let radius = desc.max_snap_distance;
         if !radius.is_finite()
             || radius < 0.
+            || !desc.start.xyz().is_finite()
             || !desc.end.xyz().is_finite()
             || !desc.cost_multiplier.is_finite()
             || desc.cost_multiplier <= 0.
@@ -125,23 +131,39 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             if local.is_some()
                 && let Some(old) = reuse
             {
-                return Some((old.faces[i], old.local_points[i], 0.));
+                return Some((old.faces[i], old.local_points[i], true));
             }
             let hit = self.nearest(p, V::from_xyz(DVec3::splat(radius)), None, false, local)?;
-            Some((hit.key, canonical_point(hit.point), hit.distance_squared))
+            let within = distance_cmp(hit.offset, DVec3::new(radius, 0., 0.)).is_le();
+            Some((hit.key, canonical_point(hit.point), within))
         };
-        let (a, p, start_distance) = snap(0)?;
-        if start_distance > radius * radius {
-            return None;
+        // Resolve independently. Losing the departure must not freeze a
+        // pinned landing on a tile which no longer owns it.
+        let hits = [snap(0), snap(1)];
+        if let [Some((a, p, true)), Some((b, q, true))] = hits
+            && self.tiles[&a.tile_key()].profile() == self.tiles[&b.tile_key()].profile()
+        {
+            let points = [
+                self.frame(a.island).local_to_world(p),
+                self.frame(b.island).local_to_world(q),
+            ];
+            return points
+                .iter()
+                .all(|v| v.xyz().is_finite())
+                .then_some(Binding::Active(ResolvedLink {
+                    desc,
+                    anchors,
+                    points,
+                    faces: [a, b],
+                    local_points: [p, q],
+                }));
         }
-        let Some((b, q, end_distance)) = snap(1) else {
-            if !matches!(anchors[1], LinkAnchor::World(_)) {
-                return None;
-            }
+        if let [Some((a, p, true)), None] = hits
+            && matches!(anchors[1], LinkAnchor::World(_))
+        {
+            // HODXCP v1 represents a pending world landing by repeating the
+            // departure. Re-evaluate both authored anchors before activation.
             let start = self.frame(a.island).local_to_world(p);
-            // HODXCP v1 retains a pair even before the first landing. Only
-            // the departure has ever bound, so repeat that dependency. Both
-            // authored anchors are snapped afresh before publishing a portal.
             return start
                 .xyz()
                 .is_finite()
@@ -152,26 +174,42 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     faces: [a; 2],
                     local_points: [p; 2],
                 }));
-        };
-        if end_distance > radius * radius
-            || self.tiles[&a.tile_key()].profile() != self.tiles[&b.tile_key()].profile()
-        {
-            return None;
         }
-        let points = [
-            self.frame(a.island).local_to_world(p),
-            self.frame(b.island).local_to_world(q),
-        ];
-        points
-            .iter()
-            .all(|v| v.xyz().is_finite())
-            .then_some(Binding::Active(ResolvedLink {
-                desc,
-                anchors,
-                points,
-                faces: [a, b],
-                local_points: [p, q],
-            }))
+        let mut pending = *retained?;
+        for (i, hit) in hits.into_iter().enumerate() {
+            if let Some((key, p, true)) = hit {
+                let world = self.frame(key.island).local_to_world(p);
+                if world.xyz().is_finite() {
+                    pending.faces[i] = key;
+                    pending.local_points[i] = p;
+                    pending.points[i] = world;
+                }
+            }
+        }
+        Some(Binding::Suspended(pending))
+    }
+
+    pub(super) fn link_dependencies(
+        &self,
+        old: &Self,
+        id: OffMeshLinkId,
+        tiles: &mut BTreeSet<TileKey>,
+    ) {
+        // Rigid motion alone changes world positions, not tile dependencies.
+        // A changed portal price is reported by the graph diff separately.
+        let dependency =
+            |link: &ResolvedLink<V>| (link.desc, link.anchors, link.faces, link.local_points);
+        if self.links.get(&id) == old.links.get(&id)
+            && self.resolved.get(&id).map(dependency) == old.resolved.get(&id).map(dependency)
+            && self.dormant.get(&id).map(dependency) == old.dormant.get(&id).map(dependency)
+        {
+            return;
+        }
+        for root in [old, self] {
+            if let Some(link) = root.resolved.get(&id).or_else(|| root.dormant.get(&id)) {
+                tiles.extend(link.faces.map(SurfaceKey::tile_key));
+            }
+        }
     }
     pub(super) fn resolve_links(
         &mut self,
@@ -191,20 +229,56 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             return Err(TransactionError::UnknownLink);
         }
         for (&id, &before) in old.links.iter() {
-            let prior = old.resolved.get(&id).or_else(|| old.dormant.get(&id));
+            let previous = old.resolved.get(&id);
+            let dormant = old.dormant.get(&id);
+            let prior = previous.or(dormant);
             let edit = edits.descriptions.get(&id);
             let explicit = edit.is_some() || edits.anchors.contains_key(&id);
-            // A pinned endpoint belongs to its occupant. A world anchor can
-            // acquire a different occupant in the very same publication.
-            let retired = prior.is_some_and(|l| {
-                l.faces.iter().zip(l.anchors).any(|(key, anchor)| {
-                    matches!(anchor, LinkAnchor::IslandLocal { .. })
-                        && (!self.tiles.contains_key(&key.tile_key())
-                            || self.islands[&key.island].incarnation != key.incarnation)
-                })
-            });
+            let desc = edit.copied().unwrap_or_else(|| prior.map(|l| l.desc));
+            let refresh = explicit || structural || self.pose != old.pose;
+            let binding = if let Some(desc) = desc.filter(|_| refresh) {
+                let anchors = edits.anchors_for(id, desc, prior);
+                let replay = dormant.is_some_and(|d| d.desc == desc && d.anchors == anchors);
+                let reuse = previous.filter(|_| !explicit && !structural);
+                let retained = prior.filter(|_| !explicit || replay);
+                let next = self.bind_link(desc, anchors, reuse, retained);
+                // Only initial registration and identical dormant replays
+                // may publish an explicit edit without a live landing.
+                if explicit
+                    && !matches!(next, Some(Binding::Active(_)))
+                    && (next.is_none() || (prior.is_some() && !replay))
+                {
+                    return Err(TransactionError::InvalidLink);
+                }
+                next
+            } else {
+                None
+            };
+            // A pinned anchor may change tiles on the same occupant. Check
+            // its refreshed tile before retiring the old dependency.
+            let retired = !explicit
+                && structural
+                && prior.is_some_and(|old| {
+                    let current = match &binding {
+                        Some(
+                            Binding::Active(link)
+                            | Binding::Suspended(link)
+                            | Binding::WaitingForDestination(link),
+                        ) => link,
+                        None => old,
+                    };
+                    old.anchors.iter().enumerate().any(|(i, anchor)| {
+                        let key = old.faces[i];
+                        matches!(anchor, LinkAnchor::IslandLocal { .. })
+                            && (self
+                                .islands
+                                .get(&key.island)
+                                .is_none_or(|island| island.incarnation != key.incarnation)
+                                || !self.tiles.contains_key(&current.faces[i].tile_key()))
+                    })
+                });
             let mut changed = false;
-            if edit.is_some_and(Option::is_none) || (!explicit && retired) {
+            if edit.is_some_and(Option::is_none) || retired {
                 if edits.policies.contains_key(&id) || edits.anchors.contains_key(&id) {
                     return Err(TransactionError::UnknownLink);
                 }
@@ -217,19 +291,13 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     result.policies.push((id, OffMeshLinkPolicy::Closed));
                 }
             } else {
-                let desc = edit.copied().flatten().or_else(|| prior.map(|l| l.desc));
                 if explicit && desc.is_none() {
                     return Err(TransactionError::InvalidLink);
                 }
-                if (explicit || structural || self.pose != old.pose)
-                    && let Some(desc) = desc
-                {
-                    let anchors = edits.anchors_for(id, desc, prior);
-                    let previous = old.resolved.get(&id);
-                    let reuse = previous.filter(|_| !explicit && !structural);
-                    let link = match self.bind_link(desc, anchors, reuse) {
+                if refresh && desc.is_some() {
+                    let link = match binding {
                         Some(Binding::Active(link)) => Some(link),
-                        Some(Binding::WaitingForDestination(link)) => {
+                        Some(Binding::WaitingForDestination(link) | Binding::Suspended(link)) => {
                             // Even while the landing is missing, a replacement can
                             // change the departure's logical face or snapped point.
                             if old.dormant.get(&id) != Some(&link) {
@@ -239,8 +307,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                             }
                             None
                         }
-                        _ if explicit => return Err(TransactionError::InvalidLink),
-                        _ => None,
+                        None => None,
                     };
                     if link.as_ref() != previous {
                         changed = true;
@@ -271,16 +338,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             }
             if changed {
                 result.changed.push(id);
-                if structural || explicit || edits.policies.contains_key(&id) {
-                    for link in old
-                        .resolved
-                        .get(&id)
-                        .into_iter()
-                        .chain(self.resolved.get(&id))
-                    {
-                        tiles.extend(link.faces.map(SurfaceKey::tile_key));
-                    }
-                }
+                self.link_dependencies(old, id, tiles);
             }
         }
         Ok(result)

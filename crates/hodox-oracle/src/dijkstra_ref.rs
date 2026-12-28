@@ -106,6 +106,9 @@ pub fn solve_dijkstra(
                 continue;
             }
             let next_cost = cost + edge.cost;
+            if !next_cost.is_finite() {
+                continue;
+            }
             let old = distance.get(&edge.to).copied();
             if old.is_none_or(|value| next_cost < value) {
                 distance.insert(edge.to, next_cost);

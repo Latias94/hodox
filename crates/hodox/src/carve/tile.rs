@@ -268,7 +268,7 @@ impl<V: SurfacePoint> Output<V> {
             .with_epoch(base.epoch()),
         );
         scene.validate(&tile)?;
-        base.validate_carve_clearance(&mut tile, &plans.keys().copied().collect())
+        crate::query::check_clearance(base, &mut tile, &plans.keys().copied().collect())
             .map_err(|_| CarveError::PrecisionLoss)?;
         self.seams.sort_unstable_by(|a, b| {
             a.border

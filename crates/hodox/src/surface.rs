@@ -7,7 +7,7 @@
 use crate::{
     filter::{AREA_COUNT, NavAreaId},
     identity::*,
-    math::{canonicalize_f64, orient, sqrt_f64},
+    math::{canonicalize_f64, determinant_pair, exceeds_slope, orient},
     spatial::{Aabb, Bvh},
 };
 use alloc::{collections::BTreeMap, vec, vec::Vec};
@@ -42,6 +42,8 @@ pub enum SurfaceError {
 
 /// Conversion between facade coordinates and the common horizontal plane.
 pub trait SurfacePoint: Copy + Default + PartialEq + core::fmt::Debug {
+    /// Whether the facade represents vertical coordinates.
+    const HAS_ELEVATION: bool;
     /// Embed XY as XZ at zero elevation, or keep XYZ unchanged.
     fn xyz(self) -> DVec3;
     /// Construct the facade representation.
@@ -54,6 +56,7 @@ pub trait SurfacePoint: Copy + Default + PartialEq + core::fmt::Debug {
 }
 #[cfg(feature = "2d")]
 impl SurfacePoint for DVec2 {
+    const HAS_ELEVATION: bool = false;
     fn xyz(self) -> DVec3 {
         DVec3::new(self.x, 0., self.y)
     }
@@ -63,6 +66,7 @@ impl SurfacePoint for DVec2 {
 }
 #[cfg(feature = "3d")]
 impl SurfacePoint for DVec3 {
+    const HAS_ELEVATION: bool = true;
     fn xyz(self) -> DVec3 {
         self
     }
@@ -110,51 +114,40 @@ fn face_normal(points: [DVec3; 3]) -> DVec3 {
     n / n.x.abs().max(n.y.abs()).max(n.z.abs())
 }
 
-// verim's trigonometry is binary32. Resolve close comparisons in binary64
-// using the smaller angle, so near-horizontal slopes retain their sine.
-fn exceeds_slope(n: DVec3, limit: f64, min_cos: f64) -> bool {
-    use core::f64::consts::{FRAC_PI_2, FRAC_PI_4};
-    if limit >= FRAC_PI_2 {
-        return false;
-    }
-    let length = sqrt_f64(n.dot(n));
-    let cos = n.y.abs() / length;
-    if (cos - min_cos).abs() > 8. * f64::from(f32::EPSILON) {
-        return cos < min_cos;
-    }
-    // On [0, pi/4] the omitted degree-21 term is below 2e-22.
-    let sine = |x: f64| {
-        let mut sum = 1.;
-        for i in (1..=9).rev() {
-            sum = 1. - x * x * sum / f64::from(2 * i * (2 * i + 1));
-        }
-        x * sum
-    };
-    if limit <= FRAC_PI_4 {
-        let scale = n.x.abs().max(n.z.abs());
-        if scale == 0. {
-            return false;
-        }
-        let (x, z) = (n.x / scale, n.z / scale);
-        scale * sqrt_f64(x * x + z * z) / length > sine(limit)
-    } else {
-        // Low part of pi/2 after subtracting the binary64 constant.
-        cos < sine((FRAC_PI_2 - limit) + 6.123233995736766e-17)
-    }
-}
-
 pub(crate) fn elevation([a, b, c]: [DVec3; 3], p: DVec2) -> f64 {
     if a.y == b.y && a.y == c.y {
         return a.y;
     }
     let [u, v, w] = [a, b, c].map(|q| DVec2::new(q.x, q.z));
-    let area = orient(u, v, w);
-    // Independent weights avoid losing a thin triangle's third coordinate.
-    canonicalize_f64(
-        a.y * (orient(p, v, w) / area)
-            + b.y * (orient(u, p, w) / area)
-            + c.y * (orient(u, v, p) / area),
-    )
+    if p == u {
+        return a.y;
+    }
+    if p == v {
+        return b.y;
+    }
+    if p == w {
+        return c.y;
+    }
+    // Each numerator shares its denominator's scale even when the true
+    // double area lies below the smallest representable binary64 value.
+    let weight = |t| {
+        let [num, den] = determinant_pair(t, [u, v, w]);
+        num / den
+    };
+    let wb = weight([u, p, w]);
+    let wc = weight([u, v, p]);
+    let relative = |scale| {
+        let y = a.y * scale;
+        y + (b.y * scale - y) * wb + (c.y * scale - y) * wc
+    };
+    let mut y = relative(1.);
+    if !y.is_finite() {
+        y = relative(0.25) * 4.;
+    }
+    if wb >= 0. && wc >= 0. && orient(v, w, p) >= 0. {
+        y = y.clamp(a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y));
+    }
+    canonicalize_f64(y)
 }
 
 fn adjacency(triangles: &[[u32; 3]]) -> Result<Vec<[Option<u32>; 3]>, SurfaceError> {
@@ -205,6 +198,12 @@ fn components(edges: &[[Option<u32>; 3]]) -> Vec<SurfaceSheetId> {
 }
 
 impl<V: SurfacePoint> NavTile<V> {
+    pub(crate) fn contacts_bounds(&self, lo: DVec3, hi: DVec3) -> bool {
+        let mut hit = false;
+        self.visit_candidates(V::from_xyz(lo), V::from_xyz(hi), |_| hit = true);
+        hit
+    }
+
     pub(crate) fn indexed_bounds(&self) -> Aabb<3> {
         self.bvh.bounds()
     }
@@ -381,12 +380,20 @@ impl<V: SurfacePoint> NavTile<V> {
     pub fn logical_faces(&self) -> &[LogicalFaceId] {
         &self.faces
     }
-    pub(crate) fn index(&self, key: SurfaceKey) -> u32 {
-        if self.indices.is_empty() {
-            key.face.0 as u32
+    /// Resolve the sheet and logical face within this tile. The world owns
+    /// validation of the tile coordinate and island incarnation.
+    pub fn resolve_face(&self, key: SurfaceKey) -> Option<u32> {
+        let face = if self.indices.is_empty() {
+            u32::try_from(key.face.0).ok()?
         } else {
-            self.indices[&(key.sheet, key.face)]
-        }
+            *self.indices.get(&(key.sheet, key.face))?
+        };
+        (self.sheets.get(face as usize)? == &key.sheet
+            && self.faces.get(face as usize)? == &key.face)
+            .then_some(face)
+    }
+    pub(crate) fn index(&self, key: SurfaceKey) -> u32 {
+        self.resolve_face(key).expect("validated surface key")
     }
     pub(crate) fn normal(&self, face: u32) -> DVec3 {
         self.normals[face as usize]

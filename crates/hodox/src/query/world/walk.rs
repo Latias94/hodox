@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     hash::CanonicalHasher,
-    math::{orient, sqrt_f64},
+    math::{
+        compare_intersection_parameter, determinant_pair, flat, interpolate, orient,
+        project_segment, safe_normal, safe_ratio,
+    },
     query::NavRaycastOutcome,
 };
 use core::borrow::Borrow;
@@ -32,10 +35,21 @@ pub type NavRaycastResult3d = NavRaycastResult<DVec3>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryCapacityError;
 
+/// Checked avoidance input in the batch's local binary32 frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RebasedWall {
+    /// Distinct horizontal endpoints in the original winding.
+    pub ends: [verim::Vec2; 2],
+    /// Ordered vertical bounds relative to the batch origin.
+    pub height_span: [f32; 2],
+    /// Clearance convention inherited from the source wall.
+    pub clearance: WallClearanceConvention,
+}
+
 /// Directed wall with traversable space on the left in XY or XZ.
 ///
-/// Keep [`Self::clearance`] with each fragment. For a local avoidance batch,
-/// pair [`Self::rebased_ends_f32`] with [`Self::rebased_height_span_f32`].
+/// Use [`Self::try_rebase_f32`] to keep [`Self::clearance`] with each
+/// fragment when converting to a local avoidance batch.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NavWallSegment<V> {
     /// Stable identity of this boundary fragment.
@@ -55,6 +69,21 @@ pub struct NavWallSegment<V> {
     fragment: usize,
 }
 impl<V: SurfacePoint> NavWallSegment<V> {
+    /// Reject overflow, invalid spans and segments collapsed by narrowing.
+    pub fn try_rebase_f32(&self, batch_origin: V) -> Option<RebasedWall> {
+        let ends = self.rebased_ends_f32(batch_origin);
+        let height_span = self.rebased_height_span_f32(batch_origin.xyz().y);
+        (ends.iter().all(|p| p.is_finite())
+            && ends[0] != ends[1]
+            && height_span.iter().all(|v| v.is_finite())
+            && height_span[0] <= height_span[1]
+            && self.height_span[0] <= self.height_span[1])
+            .then_some(RebasedWall {
+                ends,
+                height_span,
+                clearance: self.clearance,
+            })
+    }
     /// Subtract the avoidance batch origin in binary64 before narrowing XY or XZ.
     pub fn rebased_ends_f32(&self, batch_origin: V) -> [verim::Vec2; 2] {
         let origin = batch_origin.plane();
@@ -92,24 +121,29 @@ pub type NavWallSegment2d = NavWallSegment<verim::DVec2>;
 pub type NavWallSegment3d = NavWallSegment<DVec3>;
 
 fn normal<V: SurfacePoint>(a: V, b: V) -> V {
-    let d = b.plane() - a.plane();
-    let n = DVec3::new(d.y, 0., -d.x) / d.x.abs().max(d.y.abs());
-    V::from_xyz(n / sqrt_f64(n.dot(n)))
+    V::from_xyz(safe_normal(a.plane(), b.plane()))
 }
 
 fn intersects(a: DVec3, b: DVec3, min: DVec3, max: DVec3) -> bool {
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
     for i in 0..3 {
         let p = a.to_array()[i];
-        let d = b.to_array()[i] - p;
+        let q = b.to_array()[i];
         let (l, h) = (min.to_array()[i], max.to_array()[i]);
-        if d == 0. {
+        if p == q {
             if p < l || p > h {
                 return false;
             }
         } else {
-            let u = (l - p) / d;
-            let v = (h - p) / d;
+            let parameter = |x: f64| {
+                if (q - p).is_finite() && (x - p).is_finite() {
+                    (x - p) / (q - p)
+                } else {
+                    (x * 0.5 - p * 0.5) / (q * 0.5 - p * 0.5)
+                }
+            };
+            let u = parameter(l);
+            let v = parameter(h);
             lo = lo.max(u.min(v));
             hi = hi.min(u.max(v));
         }
@@ -140,8 +174,15 @@ impl Portal<'_> {
         if self.reverse {
             core::mem::swap(&mut a, &mut b);
         }
-        let d = b - a;
-        self.contains((p - a).dot(d) / d.dot(d))
+        self.contains(project_segment(flat(p), flat(a), flat(b)))
+    }
+    fn admits_crossing(&self, from: DVec2, to: DVec2, a: DVec2, b: DVec2) -> bool {
+        let (a, b) = if self.reverse { (b, a) } else { (a, b) };
+        let cmp = |threshold| compare_intersection_parameter(from, to, a, b, threshold);
+        let i = self.intervals.partition_point(|span| cmp(span[1]).is_gt());
+        self.intervals
+            .get(i)
+            .is_some_and(|span| cmp(span[0]).is_ge())
     }
 }
 
@@ -237,14 +278,74 @@ impl<V: SurfacePoint> NavSnapshot<V> {
 // Project onto the supporting line beyond the segment. Both endpoints
 // must already be within the pose's round-trip error of that line.
 fn aligned_end(a: DVec2, b: DVec2, from: DVec2, to: DVec2, error: f64) -> Option<DVec2> {
-    let edge = b - a;
-    let bound = error * (edge.x.abs() + edge.y.abs());
-    if orient(a, b, to).abs() > bound || orient(a, b, from).abs() > bound {
+    let foot = |p| {
+        let t = project_segment(flat(p), flat(a), flat(b));
+        let q = interpolate(flat(a), flat(b), t);
+        DVec2::new(q.x, q.z)
+    };
+    let start = foot(from);
+    if !start.is_finite() || (start - from).abs().to_array().iter().any(|&x| x > error) {
         return None;
     }
-    let q = a + edge * ((to - a).dot(edge) / edge.dot(edge));
+    let q = foot(to);
     let delta = (q - to).abs();
     (q.is_finite() && delta.x.max(delta.y) <= error && orient(a, b, q) >= 0.).then_some(q)
+}
+
+// A one-ULP face can have no representable interior. Bisect along the
+// original segment, retaining only candidates that bind to this component.
+fn retreat<V: SurfacePoint>(
+    from: DVec2,
+    p: DVec2,
+    tri: [DVec2; 3],
+    lift: impl Fn(DVec2) -> V,
+    stays: impl Fn(V) -> bool,
+) -> Option<V> {
+    let candidate = |q| {
+        projection::horizontal_foot(q, tri, 0.)
+            .map(&lift)
+            .filter(|&v| stays(v))
+    };
+    let mut best = candidate(from);
+    // Positive binary64 bit patterns are monotone. Search representable
+    // fractions directly, including the subnormal range next to the start.
+    let (mut low, mut high) = (0, 1f64.to_bits());
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        let q = interpolate(flat(from), flat(p), f64::from_bits(mid));
+        let q = DVec2::new(q.x, q.z);
+        if let Some(q) = projection::horizontal_foot(q, tri, 0.) {
+            let v = lift(q);
+            if !stays(v) {
+                high = mid;
+                continue;
+            }
+            best = Some(v);
+        }
+        // The ray may enter this face after leaving the origin face.
+        low = mid;
+    }
+    if best.is_some() {
+        return best;
+    }
+    // Rounding both coordinates together can skip a usable neighbor.
+    let near = |x: f64, toward: f64| {
+        if x < toward {
+            x.next_up()
+        } else if x > toward {
+            x.next_down()
+        } else {
+            x
+        }
+    };
+    let adjacent = DVec2::new(near(p.x, from.x), near(p.y, from.y));
+    [
+        DVec2::new(adjacent.x, p.y),
+        DVec2::new(p.x, adjacent.y),
+        adjacent,
+    ]
+    .into_iter()
+    .find_map(candidate)
 }
 
 // Horizontal trace in the owner frame. Lift only the final point and use
@@ -319,7 +420,11 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                     let extent = pose.local_extents(max * 0.5 - min * 0.5);
                     (V::from_xyz(center - extent), V::from_xyz(center + extent))
                 };
-                (lo.xyz(), hi.xyz(), (pose, lo, hi))
+                let error = pose
+                    .roundtrip_extents(bounds_min)
+                    .max(pose.roundtrip_extents(bounds_max));
+                let (lo, hi) = (lo.xyz() - error, hi.xyz() + error);
+                (lo, hi, (pose, V::from_xyz(lo), V::from_xyz(hi)))
             },
             |_, coord, tile, (pose, lo, hi)| {
                 if tile.profile() != f.profile {
@@ -396,15 +501,17 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
 
     /// Follow the projected segment on the start sheet. Only continuous portals can change faces.
     /// The start must be vertically within `max_climb`. The end elevation follows the surface.
-    /// At coincident walls, `position` can be rounded inward to keep a follow-up
-    /// trace on the same side. `t` still measures the original intersection.
+    /// At coincident walls or overlapping sheets, `position` may retreat to
+    /// keep a follow-up trace on the same component. `t` still measures the
+    /// original intersection. Use [`Self::nav_raycast_from`] for exact contact
+    /// with an explicit face identity.
     pub fn nav_raycast(
         &self,
         start: V,
         end: V,
         filter: impl Borrow<NavQueryFilter>,
     ) -> NavRaycastResult<V> {
-        self.ray(None, start, end, filter.borrow())
+        self.ray(None, None, start, end, filter.borrow())
     }
     /// Trace a local segment on one island, returning local position and normal.
     pub fn nav_raycast_on_island(
@@ -414,11 +521,38 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         end: V,
         filter: impl Borrow<NavQueryFilter>,
     ) -> NavRaycastResult<V> {
-        self.ray(Some(island), start, end, filter.borrow())
+        self.ray(Some(island), None, start, end, filter.borrow())
+    }
+    /// Trace from a validated logical face in world space. The returned
+    /// `last` identifies the contact even when multiple faces coincide.
+    pub fn nav_raycast_from(
+        &self,
+        start: SurfaceLocation<V>,
+        end: V,
+        filter: impl Borrow<NavQueryFilter>,
+    ) -> NavRaycastResult<V> {
+        self.ray(None, Some(start.key), start.point, end, filter.borrow())
+    }
+    /// Trace from an explicit face on one island in island-local coordinates.
+    pub fn nav_raycast_from_on_island(
+        &self,
+        island: IslandId,
+        start: SurfaceLocation<V>,
+        end: V,
+        filter: impl Borrow<NavQueryFilter>,
+    ) -> NavRaycastResult<V> {
+        self.ray(
+            Some(island),
+            Some(start.key),
+            start.point,
+            end,
+            filter.borrow(),
+        )
     }
     fn ray(
         &self,
         local: Option<IslandId>,
+        requested: Option<SurfaceKey>,
         start: V,
         end: V,
         f: &NavQueryFilter,
@@ -436,7 +570,16 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         if !end.xyz().is_finite() {
             return result;
         }
-        let Some(anchor) = root.nearest(start, extents, Some(f), true, local) else {
+        let origin = match requested {
+            Some(key) => self.local_location(SurfaceLocation { key, point: start }, local, f),
+            None => root
+                .nearest(start, extents, Some(f), true, local)
+                .map(|a| SurfaceLocation {
+                    key: a.key,
+                    point: a.point,
+                }),
+        };
+        let Some(anchor) = origin else {
             return result;
         };
         let pose = if local.is_some() {
@@ -446,20 +589,46 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         };
         let from = anchor.point.plane();
         let to = pose.world_to_local(end).plane();
-        let error = pose.roundtrip_error_bound(end);
-        let mut trace = self.trace(anchor.key, from, to, error, f);
+        if !to.is_finite() {
+            return result;
+        }
+        let (error, _) = pose.roundtrip_error_bound(end);
+        let mut trace = self.trace(anchor.key, from, to, f);
         // A transformed collinear ray can round out through the wall before
-        // reaching the next face. Retry once from the original start so all
+        // reaching the next face. Retry from the original start so all
         // intervening portals are checked against one consistent segment.
-        if error > 0.
-            && let Some(i) = trace.wall
-        {
+        // A collinear correction may finish just beyond the last vertex.
+        // Allow a second pass to recover that endpoint on the reached face.
+        for _ in 0..2 {
+            let Some(i) = trace.wall else {
+                break;
+            };
+            if error == 0. || !error.is_finite() {
+                break;
+            }
             let owner = &root.tiles[&trace.key.tile_key()];
             let points = owner.points(owner.index(trace.key)).map(V::plane);
             let (a, b) = (points[i], points[(i + 1) % 3]);
-            if let Some(end) = aligned_end(a, b, from, to, error) {
-                trace = self.trace(anchor.key, from, end, error, f);
-            }
+            let matches = |q: &DVec2| {
+                let world = pose.local_to_world(V::from_xyz(flat(*q))).plane();
+                // With no rotation a corrected endpoint must reproduce the
+                // input exactly. A rotated foot also rounds in both axes.
+                let local_error = 8. * f64::EPSILON * q.x.abs().max(q.y.abs());
+                world == end.plane()
+                    || (pose.yaw_rad != 0.
+                        && world
+                            .to_array()
+                            .into_iter()
+                            .zip(end.plane().to_array())
+                            .all(|(x, y)| (x - y).abs() <= local_error + f64::EPSILON * y.abs()))
+            };
+            let corrected = projection::horizontal_foot(to, points, error)
+                .filter(matches)
+                .or_else(|| aligned_end(a, b, from, to, error).filter(matches));
+            let Some(q) = corrected else {
+                break;
+            };
+            trace = self.trace(anchor.key, from, q, f);
         }
         let TraceEnd {
             key,
@@ -474,44 +643,37 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         let lift = |p: DVec2| {
             let y = tile
                 .height_at(face, p.x, p.y)
-                .unwrap_or(anchor.point.xyz().y);
+                .expect("finite height on a validated face");
             pose.local_to_world(V::from_xyz(DVec3::new(p.x, y, p.y)))
         };
         let mut position = lift(p);
-        // A position-only continuation would otherwise break ties by key
-        // and could switch sides of an unlinked, coincident wall. Only probe
-        // on a boundary or within the transform's rounding envelope.
-        let error = pose.roundtrip_error_bound(position);
-        let boundary = (0..3).any(|i| {
-            let (a, b) = (tri[i], tri[(i + 1) % 3]);
-            let d = (b - a).abs();
-            orient(a, b, p) <= error * (d.x + d.y)
-        });
-        if boundary {
-            let stays = |q| {
+        // Even a strictly interior point can coincide with another sheet.
+        // Only coordinate-based callers need a continuation that rebinds.
+        if requested.is_none() {
+            let stays = |q: V| {
                 let Some(next) = root.nearest(q, extents, Some(f), true, local) else {
                     return false;
                 };
-                // A nearby face may share just a closed part of a seam.
                 next.key == key
                     || (0..3).any(|i| {
                         wall != Some(i)
                             && root.portal(key, i as u8, f).is_some_and(|portal| {
                                 portal.dest == next.key
-                                    && portal.admits_point(tri[i], tri[(i + 1) % 3], p)
+                                    && portal.admits_point(
+                                        tri[i],
+                                        tri[(i + 1) % 3],
+                                        next.point.plane(),
+                                    )
                             })
                     })
             };
             if !stays(position) {
-                let mut previous = position;
-                for q in projection::inward(p, tri) {
-                    let candidate = lift(q);
-                    if candidate != previous && stays(candidate) {
-                        position = candidate;
-                        break;
-                    }
-                    previous = candidate;
-                }
+                let inward = projection::inward(p, tri)
+                    .map(lift)
+                    .find(|&q| q != position && stays(q));
+                position = inward
+                    .or_else(|| retreat(from, p, tri, lift, stays))
+                    .unwrap_or(start);
             }
         }
         let normal = wall.map_or_else(V::default, |i| {
@@ -526,14 +688,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             last: Some(key),
         }
     }
-    fn trace(
-        &self,
-        mut key: SurfaceKey,
-        from: DVec2,
-        to: DVec2,
-        error: f64,
-        f: &NavQueryFilter,
-    ) -> TraceEnd {
+    fn trace(&self, mut key: SurfaceKey, from: DVec2, to: DVec2, f: &NavQueryFilter) -> TraceEnd {
         let root = &self.0.root;
         let mut entry = 0.;
         // Convex faces have a single ray interval. Vertex fans may consume several
@@ -542,16 +697,6 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         loop {
             let tile = &root.tiles[&key.tile_key()];
             let points = tile.points(tile.index(key)).map(V::plane);
-            if error > 0.
-                && let Some(point) = projection::horizontal_foot(to, points, error)
-            {
-                return TraceEnd {
-                    key,
-                    point,
-                    wall: None,
-                    t: 1.,
-                };
-            }
             let mut exit = None;
             for side in 0..3 {
                 let a = points[side];
@@ -565,8 +710,8 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                 if left > 0. || right < 0. || left == right {
                     continue;
                 }
-                let initial = orient(a, b, from);
-                let t = (initial / (initial - finish)).clamp(entry, 1.);
+                let [initial, finish] = determinant_pair([a, b, from], [a, b, to]);
+                let t = safe_ratio(initial, finish).clamp(entry, 1.);
                 let next = if left == 0. || right == 0. {
                     let vertex = if left == 0. { a } else { b };
                     match root.vertex_exit(key, vertex, to, f) {
@@ -583,8 +728,9 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                 } else {
                     root.portal(key, side as u8, f).and_then(|portal| {
                         // Measure directly from A, even when B's local parameter rounds to 1.
-                        let t_canon = if portal.reverse { right } else { -left } / (right - left);
-                        portal.contains(t_canon).then_some(portal.dest)
+                        portal
+                            .admits_crossing(from, to, a, b)
+                            .then_some(portal.dest)
                     })
                 };
                 exit = Some((t, side, next));
@@ -608,7 +754,10 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             }
             return TraceEnd {
                 key,
-                point: from + (to - from) * t,
+                point: {
+                    let q = interpolate(flat(from), flat(to), t);
+                    DVec2::new(q.x, q.z)
+                },
                 wall: Some(side),
                 t,
             };

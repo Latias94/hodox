@@ -265,3 +265,109 @@ fn recast_635_637_tight_buffers_leave_no_prefix() {
         assert!(steps.is_empty());
     }
 }
+
+#[test]
+fn reference_dijkstra_rejects_accumulated_infinity() {
+    let via = Link {
+        link: 7,
+        direction: 0,
+    };
+    let graph = BTreeMap::from([
+        (
+            Start,
+            vec![ReferenceEdge {
+                to: via,
+                cost: f64::MAX,
+            }],
+        ),
+        (
+            via,
+            vec![ReferenceEdge {
+                to: Goal,
+                cost: f64::MAX,
+            }],
+        ),
+    ]);
+    assert!(solve_dijkstra(&graph, Start).is_none());
+}
+
+#[test]
+fn seeded_samples_are_reusable_on_slivers_oblique_planes_and_tiny_faces() {
+    let _guard = DeterministicFpGuard::enter();
+    let l = 2f64.powi(-550);
+    let mut scratch = QueryScratch::with_capacity(16, 8);
+    for (points, seed) in [
+        (
+            [DVec3::ZERO, DVec3::X * 2., DVec3::Z * 1e-20],
+            0xc3910c8d016b07d6,
+        ),
+        (
+            [
+                DVec3::ZERO,
+                DVec3::new(5., 1.1, 0.),
+                DVec3::new(0., 0.7, 3.),
+            ],
+            4,
+        ),
+        (
+            [DVec3::ZERO, DVec3::X * l, DVec3::Z * l],
+            0xc3910c8d016b07d6,
+        ),
+    ] {
+        let w = world(&points, &[[0, 1, 2]]);
+        let v = w.view();
+        let q = v.query();
+        let stats = allocation_counter::measure(|| {
+            let sample = q
+                .sample_reachable(points[0], FILTER, seed, WORK, &mut scratch)
+                .unwrap()
+                .unwrap();
+            let location = SurfaceLocation {
+                key: sample.key,
+                point: sample.point,
+            };
+            assert_eq!(q.validate_location(location, FILTER), Some(location));
+            assert_eq!(
+                q.nearest_surface(sample.point, DVec3::ZERO, FILTER)
+                    .unwrap()
+                    .point,
+                sample.point
+            );
+        });
+        assert_eq!(stats.count_total, 0);
+    }
+}
+
+#[test]
+fn oblique_funnel_crease_is_lifted_by_its_owner() {
+    let _guard = DeterministicFpGuard::enter();
+    let w = world(
+        &[
+            DVec3::ZERO,
+            DVec3::new(4., 1.1, 0.),
+            DVec3::new(0., 0.7, 3.),
+            DVec3::new(4., 0., 3.),
+        ],
+        &[[0, 1, 2], [1, 3, 2]],
+    );
+    let v = w.view();
+    let q = v.query();
+    let (status, mut out) = path(&v, DVec3::new(0.1, 0., 0.5), DVec3::new(3.8, 0., 2.75));
+    assert_eq!(status, Complete);
+    assert_eq!(
+        q.pull_funnel(
+            &out.corridor,
+            WORK,
+            &mut QueryScratch::with_capacity(32, 16),
+            &mut out.steps
+        ),
+        Complete
+    );
+    assert_eq!(out.steps.len(), 3);
+    for step in out.steps {
+        let Surface(p) = step else {
+            panic!("unexpected link");
+        };
+        assert_eq!(q.nearest_surface(p, DVec3::ZERO, FILTER).unwrap().point, p);
+    }
+}

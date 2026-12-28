@@ -123,7 +123,9 @@ impl<V: SurfacePoint> NavWorld<V> {
                 prior.topology
             };
             let mut after = after;
-            Arc::make_mut(&mut after).topology = topology;
+            let candidate = Arc::make_mut(&mut after);
+            candidate.topology = topology;
+            candidate.next_group = candidate.next_group.max(prior.next_group);
             self.install_candidate(Candidate { prior, after });
         }
         Ok(result)
@@ -184,17 +186,7 @@ impl<V: SurfacePoint> Candidate<V> {
                 || a.dormant.get(&id) != b.dormant.get(&id)
             {
                 links.push(id);
-                for link in [
-                    a.resolved.get(&id),
-                    b.resolved.get(&id),
-                    a.dormant.get(&id),
-                    b.dormant.get(&id),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    tiles.extend(link.faces.map(SurfaceKey::tile_key));
-                }
+                b.link_dependencies(a, id, &mut tiles);
             }
         }
         let portals = b.graph.diff(&a.graph);

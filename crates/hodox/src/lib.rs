@@ -162,18 +162,20 @@ pub use verim;
 /// Common host types and all enabled surface facades.
 pub mod prelude {
     #[cfg(any(feature = "2d", feature = "3d"))]
-    pub use crate::{CarveBudget, NavPathStep, PathCorridor, QueryScratch};
+    pub use crate::{
+        CarveBudget, NavPathStep, PathCorridor, QueryScratch, RebasedWall, SurfaceLocation,
+    };
     #[cfg(feature = "2d")]
     pub use crate::{
         DynamicObstacle2d, IslandPose2d, LinkAnchor2d, NavRaycastResult2d, NavTile2d,
-        NavWallSegment2d, NavWorld2d, OffMeshLinkDesc2d, PathOutput2d, SurfaceProjection2d,
-        TilePackage2d,
+        NavWallSegment2d, NavWorld2d, OffMeshLinkDesc2d, PathOutput2d, SurfaceLocation2d,
+        SurfaceProjection2d, TilePackage2d,
     };
     #[cfg(feature = "3d")]
     pub use crate::{
         DynamicObstacle3d, IslandPose3d, LinkAnchor3d, NavRaycastResult3d, NavTile3d,
-        NavWallSegment3d, NavWorld3d, OffMeshLinkDesc3d, PathOutput3d, SurfaceProjection3d,
-        TilePackage3d,
+        NavWallSegment3d, NavWorld3d, OffMeshLinkDesc3d, PathOutput3d, SurfaceLocation3d,
+        SurfaceProjection3d, TilePackage3d,
     };
     pub use crate::{
         NavRaycastOutcome, PathRequest, QueryBudget, SearchOutcome,

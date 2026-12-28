@@ -42,7 +42,7 @@ fn parameter([a, b]: [DVec2; 2], p: DVec2) -> Option<f64> {
 
 // A child wall inherits physical clearance only when the entire segment is
 // on an original wall of that sheet. All new cuts bound agent centers.
-pub(super) fn check_clearance<V: SurfacePoint>(
+pub(crate) fn check_clearance<V: SurfacePoint>(
     base: &NavTile<V>,
     tile: &mut Arc<NavTile<V>>,
     seams: &BTreeSet<Edge>,

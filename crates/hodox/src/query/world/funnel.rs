@@ -2,7 +2,7 @@
 //! at most once, either as an obsolete tail or as a forced corner at the head.
 use super::scratch::{Corner, Hulls};
 use super::*;
-use crate::math::orient;
+use crate::math::{determinant_pair, orient, safe_ratio};
 use SearchOutcome::*;
 use verim::DVec2;
 
@@ -106,8 +106,7 @@ impl Hulls {
 // Measure each endpoint weight independently. Subtracting a rounded weight
 // from one can move a crossing all the way to a narrow portal's endpoint.
 fn intersect(from: DVec2, to: DVec2, [a, b]: [DVec2; 2]) -> Result<[f64; 2], SearchOutcome> {
-    let x = orient(from, to, a);
-    let y = orient(from, to, b);
+    let [x, y] = determinant_pair([from, to, a], [from, to, b]);
     if x == 0. && y == 0. {
         // Collinear run. Take the first shared point in travel order.
         let edge = b - a;
@@ -124,13 +123,13 @@ fn intersect(from: DVec2, to: DVec2, [a, b]: [DVec2; 2]) -> Result<[f64; 2], Sea
     if x.signum() == y.signum() && x != 0. && y != 0. {
         return Err(Invalidated);
     }
-    Ok([-y / (x - y), x / (x - y)])
+    Ok([safe_ratio(y, x), safe_ratio(x, y)])
 }
 fn at([a, b]: [DVec3; 2], [u, v]: [f64; 2]) -> DVec3 {
     a * u + b * v
 }
 fn run<V: SurfacePoint>(
-    pose: IslandPose<V>,
+    root: &NavSnapshot<V>,
     start: DVec3,
     visits: &[Visit],
     goal: DVec3,
@@ -138,6 +137,12 @@ fn run<V: SurfacePoint>(
     hulls: &mut Hulls,
     out: &mut Vec<NavPathStep<V>>,
 ) -> Work {
+    let (origin, visits) = visits.split_first().ok_or(Invalidated)?;
+    let pose = root.frame(origin.key.island);
+    let lift = |key: SurfaceKey, p: DVec3| {
+        let tile = &root.tiles[&key.tile_key()];
+        projection::lift(tile, tile.index(key), plane(p))
+    };
     let begin = out.len();
     surface(out, start)?;
     hulls.string(start, visits, goal, budget)?;
@@ -169,8 +174,15 @@ fn run<V: SurfacePoint>(
                 intersect(from, corner.point, outgoing.map(plane))?
             };
             if crease || outgoing != incoming || i == corner.index {
-                surface(out, at(outgoing, weights))?;
-                surface(out, at(incoming, weights))?;
+                let owner = if i == 0 {
+                    origin.key
+                } else {
+                    visits[i - 1].key
+                };
+                surface(out, lift(owner, at(outgoing, weights)))?;
+                if outgoing != incoming {
+                    surface(out, lift(visit.key, at(incoming, weights)))?;
+                }
             }
         }
         first = last;
@@ -195,7 +207,6 @@ pub(super) fn pull<V: SurfacePoint>(
     if corridor.visits.len() > hulls.corners.capacity() {
         return Err(ScratchTooSmall);
     }
-    let mut pose = root.frame(first.key.island);
     let mut start = first.entry;
     let mut begin = 0;
     for (i, v) in rest.iter().enumerate() {
@@ -209,26 +220,35 @@ pub(super) fn pull<V: SurfacePoint>(
         }) = v.crossing
         {
             budget.charge()?;
-            run(pose, start, &rest[begin..i], a, budget, hulls, out)?;
+            run(
+                root,
+                start,
+                &corridor.visits[begin..=i],
+                a,
+                budget,
+                hulls,
+                out,
+            )?;
             push(
                 out,
                 NavPathStep::OffMeshLink {
                     id,
-                    start: pose.local_to_world(V::from_xyz(a)),
+                    start: root
+                        .frame(corridor.visits[i].key.island)
+                        .local_to_world(V::from_xyz(a)),
                     end: root.frame(v.key.island).local_to_world(V::from_xyz(b)),
                     traversal,
                     tag,
                 },
             )?;
-            pose = root.frame(v.key.island);
             start = b;
             begin = i + 1;
         }
     }
     run(
-        pose,
+        root,
         start,
-        &rest[begin..],
+        &corridor.visits[begin..],
         corridor.goal,
         budget,
         hulls,
