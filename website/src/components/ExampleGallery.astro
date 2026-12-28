@@ -1,0 +1,84 @@
+---
+const examples = [
+  ['hello_2d', 'Cross a room', '2D · Corridor'],
+  ['hello_3d', 'Climb to the bridge', '3D · Stacked floors'],
+  ['moving_ship_boarding', 'Board a ship', '3D · Moving islands'],
+  ['dynamic_carve_and_rollback', 'Block a seam', '2D · Carving and replay'],
+  ['provisional_streaming', 'Stage a region', '2D · Streaming'],
+  ['orca_doorway', 'Share a doorway', 'ORCA · 30 agents'],
+  ['bake_cook_mount', 'Bake a level', '2D + 3D · HODXBN'],
+  ['host_full_stack', 'Replay four ticks', 'Host · Checkpoint and delta'],
+];
+---
+<nav class="gallery not-content" aria-label="Browse examples">
+  {examples.map(([id, title, subtitle], index) => (
+    <a href={`#${id}`}>
+      <svg viewBox="0 0 240 94" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+        <rect width="240" height="94" fill="#0d2030" />
+        <g fill="#144251" stroke="#39a8b1" stroke-width="1.5" stroke-linejoin="round">
+          {index === 0 && <>
+            <path d="M49 15H191V79H49ZM49 79 191 15"/>
+            <path d="M73 32 167 62" stroke="#77ffe4" stroke-width="3"/>
+            <circle cx="73" cy="32" r="5" fill="#77ffe4"/><circle cx="167" cy="62" r="5" fill="#f59e0b"/>
+          </>}
+          {index === 1 && <>
+            <path d="M31 63 89 35 145 63 87 89Z M31 33 89 5 145 33 87 59Z"/>
+            <path d="M89 35 142 9 201 37 145 63Z" fill="#22466a"/>
+            <path d="M89 66 141 40 174 24" fill="none" stroke="#77ffe4" stroke-width="3"/>
+          </>}
+          {index === 2 && <>
+            <path d="M13 24H85V74H13ZM145 22H198L225 44 198 67H145Z"/>
+            <path d="M71 53 158 42" stroke="#ffb34e" stroke-width="8"/>
+            <path d="M167 35H199M167 54H199" stroke="#38bdf8"/>
+          </>}
+          {index === 3 && <>
+            <path d="M27 12H213V82H27ZM120 12V82"/>
+            <path d="M105 32H135V62H105Z" stroke="#f59e0b" fill="#784816"/>
+            <path d="M42 47 99 25H141L198 47" stroke="#77ffe4" fill="none" stroke-width="3"/>
+          </>}
+          {index === 4 && <>
+            <path d="M41 18H199V76H41Z" stroke-dasharray="5 5" fill="#19364b"/>
+            <path d="M41 18H120V76H41Z"/><path d="M90 48H158L148 38M158 48 148 58" stroke="#77ffe4" stroke-width="3" fill="none"/>
+          </>}
+          {index === 5 && <>
+            <path d="M120 0V29M120 65V94" stroke="#ffb34e" stroke-width="4"/>
+            {Array.from({length:30}, (_, k) => <circle cx={k < 15 ? 98 - k%5*16 : 142 + k%5*16} cy={24+Math.floor(k/5)%3*16+(k<15 ? 14 : 0)} r="5" fill={k<15 ? '#2dd4bf' : '#38bdf8'}/>)}
+          </>}
+          {index === 6 && <>
+            <path d="M35 19H63V47H91V19H119V75H35ZM35 47H119M63 47V75M91 47V75"/>
+            <path d="M136 45H152L145 38M152 45 145 52" stroke="#f59e0b" fill="none"/>
+            <path d="M168 66V45L208 21V66Z M168 45 208 66" fill="#22466a"/>
+          </>}
+          {index === 7 && <>
+            <path d="M39 57H201" stroke="#38bdf8"/>
+            {[39,93,147,201].map(x=><circle cx={x} cy="57" r="8" fill="#2dd4bf"/>)}
+            <path d="M201 39Q147-5 93 39L106 38M93 39 95 26" stroke="#f59e0b" fill="none" stroke-width="3"/>
+          </>}
+        </g>
+      </svg>
+      <strong>{title} <span aria-hidden="true">↘</span></strong>
+      <small>{subtitle}</small>
+    </a>
+  ))}
+</nav>
+<style>
+  .gallery {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+    gap: 1rem;
+  }
+  .gallery a {
+    display: grid;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 0.8rem;
+    overflow: hidden;
+    color: var(--sl-color-white);
+    text-decoration: none;
+  }
+  .gallery a:hover { border-color: var(--teal); }
+  svg { width: 100%; }
+  strong { padding: 0.65rem 1rem 0; }
+  span { float: right; color: var(--teal); }
+  small { padding: 0 1rem 0.8rem; color: var(--muted); }
+</style>

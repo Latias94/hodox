@@ -1,0 +1,16 @@
+---
+title: Integration guides
+description: Choose a workflow for simulation, geometry production or local steering.
+---
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Start with the component you own. Each guide identifies the data to pass across its boundary and the failure cases to test.
+
+<CardGrid>
+  <LinkCard title="Host integration" description="Schedule a tick, validate movement, stream regions and replay a rollback." href="./host-integration/" />
+  <LinkCard title="Baking and cooking" description="Turn contours, grids or ramps into portable, profile-specific assets." href="./baking-and-cooking/" />
+  <LinkCard title="Local avoidance" description="Prepare one velocity frame and handle infeasible crowd decisions." href="./local-avoidance/" />
+  <LinkCard title="Ecosystem" description="Assign physics, routing, flow fields, animation and transport to their owners." href="./ecosystem/" />
+</CardGrid>
+
+For a runnable integration, follow [host_full_stack](../examples/#host_full_stack) from the first transaction to a restored checkpoint.

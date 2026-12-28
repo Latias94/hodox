@@ -1,0 +1,59 @@
+---
+import { Icon } from '@astrojs/starlight/components';
+import Hero from '@astrojs/starlight/components/Hero.astro';
+import WayfindingHero from './WayfindingHero.astro';
+const { id } = Astro.locals.starlightRoute.entry;
+---
+
+{id === '404' ? (
+  <Hero />
+) : (
+  <>
+    <div class="landing">
+      <div>
+        <div class="edition">
+          <span>v0.1.0</span> Rust 1.88+ <b>·</b> MIT OR Apache-2.0
+        </div>
+        <h1 id="_top" data-page-title>
+          hodox
+        </h1>
+        <p class="lead">Deterministic navigation for Rust.</p>
+        <p>
+          Plan across tiled surfaces, carve around obstacles and board moving platforms.
+          Replay the same inputs bit for bit in 2D and 3D.
+        </p>
+        <div class="launch">
+          <a class="start" href="/hodox/getting-started/installation/">
+            Get started <Icon name="right-arrow" />
+          </a>
+          <a href="/hodox/sandbox/">
+            <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+              <path d="M2 1v12l11-6Z" fill="currentColor" />
+            </svg>
+            Open WASM sandbox
+          </a>
+        </div>
+      </div>
+      <WayfindingHero />
+    </div>
+    <div class="numbers">
+      {[
+        '1.63 µs|Nearest surface (2,048 tiles)',
+        '3.42–5.04 µs|CoW single-tile write (2,048 tiles)',
+        '23.4 µs|ORCA crowd (30 agents)',
+        '0 B|Hot-path allocation',
+      ].map((item) => {
+        const [value, label] = item.split('|');
+        return (
+          <div>
+            <strong>{value}</strong>
+            {label}
+          </div>
+        );
+      })}
+    </div>
+    <a class="conditions" href="/hodox/benchmarks/benchmarks/">
+      Apple Silicon · 5-target Gate A bit-exact · See benchmark conditions →
+    </a>
+  </>
+)}

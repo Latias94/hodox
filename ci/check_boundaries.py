@@ -117,7 +117,7 @@ def check_hygiene():
     networks = [ipaddress.ip_network((base, size)) for base, size in
                 [(0x0A000000, 8), (0xAC100000, 12), (0xC0A80000, 16)]]
     for parent, dirs, files in os.walk(ROOT):
-        dirs[:] = [d for d in dirs if d != '.git']
+        dirs[:] = [d for d in dirs if d not in {'.git', 'node_modules', 'dist', '.astro'}]
         if 'target' in dirs:
             yield f'{Path(parent).relative_to(ROOT)}: keep target directories outside the repository'
             dirs.remove('target')

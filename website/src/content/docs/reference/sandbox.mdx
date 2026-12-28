@@ -1,0 +1,63 @@
+---
+title: WASM sandbox
+description: Run the navigation lab and embed its four Rust simulations in a browser.
+---
+
+[Open the live navigation lab](/hodox/sandbox/). Rust advances at 30 fixed ticks per second. Canvas draws a horizontal projection in a 16 × 8 meter frame.
+
+| ID | Scenario | Try this |
+| --- | --- | --- |
+| 0 | Moving ship | Drain during a crossing. Close to return unfinished travelers to the pier. Reopen for the queue. |
+| 1 | Dynamic carving | Place a box on the center seam. Step through masking, staging and publication. Click again to remove it. Up to 12 boxes can be active. |
+| 2 | Siege breach | Capture, switch the left tile variant, inspect both directed portals and roll back. Compare the BLAKE3 digests. |
+| 3 | ORCA crowd | Switch between physical and eroded jambs. Inspect crossings and current-tick fallbacks. |
+
+**Capture** replaces the saved tick. **Rollback** restores it and pauses. **Step** advances once and stays paused. Resetting or changing scenarios starts new history. ORCA is stateless, so the crowd scene restores host positions and velocities and omits the world digest.
+
+## Build the standalone lab
+
+Use stable Rust and Python 3. Set `CARGO_TARGET_DIR` to an absolute directory outside the checkout. Match the CLI to `sandbox/Cargo.lock`. From the repository root run
+
+```sh
+: "${CARGO_TARGET_DIR:?Set an external build directory first}"
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+cargo test --locked --manifest-path sandbox/Cargo.toml
+cargo build --release --locked --target wasm32-unknown-unknown \
+  --manifest-path sandbox/Cargo.toml
+site="$CARGO_TARGET_DIR/web"
+mkdir -p "$site"
+wasm-bindgen "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/hodox_sandbox.wasm" \
+  --target web --out-dir "$site/pkg"
+cp sandbox/index.html sandbox/app.js "$site/"
+python3 -m http.server 8000 --bind localhost --directory "$site"
+```
+
+Open `http://localhost:8000/`. The [documentation build](../contributing/#build-the-site) stages the same lab under `/hodox/sandbox/`.
+
+## Embed the simulation
+
+For the full controls, embed the page on the same site.
+
+```html
+<iframe title="hodox navigation lab" src="/hodox/sandbox/"
+        width="100%" height="900" loading="lazy"></iframe>
+```
+
+For a custom renderer, serve an ES module alongside `pkg/` and advance the simulation from the host's fixed clock.
+
+```js
+import init, { SandboxSim } from './pkg/hodox_sandbox.js';
+await init();
+const sim = new SandboxSim();
+sim.set_scenario(2);
+sim.capture_snapshot();
+sim.toggle_breach();
+sim.step();
+const frame = JSON.parse(sim.render_state_json());
+console.log(frame.tick, frame.digest, frame.savedDigest);
+sim.restore_snapshot();
+sim.free();
+```
+
+The other controls are `toggle_gate()`, `toggle_obstacle(x, y)` and `toggle_clearance()`. Box coordinates start at the upper left. Treat the JSON as a display frame and use snapshot methods for recovery.

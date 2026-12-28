@@ -1,0 +1,49 @@
+---
+title: Contributing
+description: Check workspace boundaries, evolve a decision and build the documentation and lab.
+---
+
+## Change a contract
+
+Read the [architecture map](https://github.com/Latias94/hodox/blob/main/ARCHITECTURE.md) and [decision index](https://github.com/Latias94/hodox/blob/main/docs/adr/README.md). For a replacement, create the next `ADR-NNNN-slug.md`, name the predecessor in `Supersedes` and document trade-offs and verification. Update the earlier record's status with a link back. Refresh the index and architecture map as needed.
+
+Keep `hodox-avoid` independent, both runtime features additive and offline producers outside the shipping dependency graph. Retain minimized failures as tests against an independent oracle.
+
+## Verify the workspace
+
+Use the repository root and set `CARGO_TARGET_DIR` to an absolute directory outside the checkout. Install Clippy, rustfmt, cargo-nextest and the browser target. The boundary checker validates dependency direction, runtime features, documentation and public-file hygiene.
+
+```sh
+rustup component add clippy rustfmt
+rustup target add wasm32-unknown-unknown
+cargo install cargo-nextest --locked
+```
+
+```sh
+python3 ci/check_boundaries.py
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --workspace --all-features
+cargo check -p hodox --no-default-features --features 2d
+cargo check -p hodox --no-default-features --features 3d
+cargo check -p hodox --no-default-features --features 2d,3d
+cargo check -p hodox-avoid --no-default-features
+cargo check -p hodox --target wasm32-unknown-unknown --no-default-features --features 2d
+cargo check -p hodox --target wasm32-unknown-unknown --no-default-features --features 3d
+cargo check -p hodox-avoid --target wasm32-unknown-unknown --no-default-features
+```
+
+For runtime changes, [run the qualification fixtures](../../benchmarks/qualification/) and record the relevant host evidence.
+
+## Build the site
+
+Use Node 22.23.4 or newer, npm and the [sandbox prerequisites](../sandbox/#build-the-standalone-lab), including `wasm-bindgen-cli 0.2.130`. Keep the external Cargo target directory set. From the workspace root run
+
+```sh
+cd website
+npm ci
+npm run build
+npm run preview
+```
+
+Open `/hodox/` on the preview server. `npm run dev` also builds the lab on startup. Restart it after changing the Rust module or `sandbox/app.js`. Deploy the contents of `dist/` under `/hodox/` with `application/wasm` for Wasm binaries.

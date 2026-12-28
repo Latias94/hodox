@@ -1,0 +1,10 @@
+---
+import { readFileSync } from 'node:fs';
+
+// Preserve the lab's own DOM, canvas styles and module-relative Wasm imports.
+const lab = readFileSync('../sandbox/index.html', 'utf8')
+  .replace('<head>', '<head><link rel="icon" href="/hodox/hodox-mark.svg">')
+  .replace('<strong>hodox</strong>', '<a href="/hodox/" style="color:inherit;text-decoration:none"><strong>hodox</strong></a>')
+  .replace('<span>Navigation lab</span>', '<span><a style="color:inherit" href="/hodox/reference/sandbox/">Lab guide</a></span>');
+---
+<Fragment set:html={lab} />

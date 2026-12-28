@@ -1,0 +1,22 @@
+---
+title: Crates and MSRV
+description: Rust version, dependency graph, runtime portability and licensing.
+---
+
+The workspace targets **Rust 1.88**, Edition 2024, resolver 3 and **MIT OR Apache-2.0**. The release line is `0.1.0`. [Qualification](../../benchmarks/qualification/) distinguishes library replay from consumer migration.
+
+| Crate | Direct normal dependencies | Environment |
+| --- | --- | --- |
+| `hodox` | `verim 0.4`, `blake3 1.8` with `pure` | `no_std` + `alloc` |
+| `hodox-avoid` | `verim 0.4` alone | `no_std` + `alloc` |
+| `hodox-cook` | `hodox`, `verim`, `blake3` | `no_std` + `alloc` |
+| `hodox-bake` | `hodox-cook`, optional `spade 2.15` and `rerecast =1.0.0` | Offline `std` |
+| `hodox-oracle` | `hodox`, `hodox-avoid`, `hodox-cook`, `verim` with `std` | Unpublished test and replay tooling |
+
+`allocation-counter` and `hodox-bake` are oracle development dependencies. The standalone `bench`, `fuzz` and `sandbox` packages use their own manifests. The runtime crates forbid unsafe Rust in their own code and use an allocator. Provision scratch and output storage ahead of hot loops.
+
+## WebAssembly coverage
+
+The [verification matrix](../contributing/) compiles the `2d` and `3d` runtime facades individually and the independent solver for `wasm32-unknown-unknown`. The browser lab combines both dimensions with cooking and avoidance through `wasm-bindgen`. Executed WASI Scalar4 and SIMD128 parity results are recorded separately.
+
+[Feature forwarding](../../getting-started/feature-flags/) · [Workspace sources](https://github.com/Latias94/hodox/tree/main/crates)

@@ -1,0 +1,26 @@
+---
+title: Installation
+description: Select the Rust crates for surface queries, offline assets and local steering.
+---
+
+Use **Rust 1.88 or newer** with Edition 2024. For a local build, put your application next to a checkout named `hodox`. These paths are relative to the application's `Cargo.toml`.
+
+```toml
+[dependencies]
+hodox = { path = "../hodox/crates/hodox", features = ["2d", "3d"] }
+hodox-cook = { path = "../hodox/crates/hodox-cook", features = ["2d", "3d"] }
+```
+
+Enable only `2d` for XY maps, only `3d` for walkable XZ surfaces with Y elevation, or both for a mixed simulation. Both facades use the same scalar types. All default feature sets are empty.
+
+| Add this crate | When you need it |
+| --- | --- |
+| `hodox` | Publish navigation worlds, query paths and retain snapshots. |
+| `hodox-cook` | Slice indexed surfaces, load HODX bundles or transfer logical state. |
+| `hodox-avoid` | Choose local velocities independently of pathfinding. |
+| `hodox-bake` | Generate indexed surfaces from authoring data in an offline tool. |
+| `hodox-oracle` | Verify the workspace against exact geometry and reference search. This crate is unpublished. |
+
+The first three crates use `#![no_std]` with `alloc`. Supply an allocator in a bare-metal host. `hodox::verim` and `hodox_avoid::verim` expose the math types that match each crate. The dimension preludes also import `DeterministicFpGuard` and `DVec2` or `DVec3`.
+
+Run `cargo check` in the application, then [mount your first surface](../quickstart/). For browser builds, install `rustup target add wasm32-unknown-unknown` and see the [sandbox build](../../reference/sandbox/).

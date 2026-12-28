@@ -1,0 +1,36 @@
+---
+title: HODX wire formats
+description: Choose an asset, portable checkpoint, sparse delta or process-local snapshot.
+---
+
+| Representation | Producer | Consumer contract |
+| --- | --- | --- |
+| `HODXBN v1` | `CookedBundle2d` or `CookedBundle3d` | Validate geometry, profiles, links and seam evidence before mounting. |
+| `HODXCP v1` | `PortableCheckpoint` | Resolve against the matching asset. Restore logical state, pending work and its order. |
+| `HODXDL v1` | `compute_delta` | Check the base digest, apply changed sections and verify the target digest. |
+| `NavSnapshot` | `world.capture()` | Share in-process pages and restore fresh branch authority. |
+
+A snapshot retains memory references meaningful in this process. For portable recovery, use `export_checkpoint_2d` or `export_checkpoint_3d` and the matching restore bridge. The runtime `PortalDelta` describes graph changes for planners. It cannot reconstruct a checkpoint.
+
+## Read a bounded frame
+
+The 16-byte envelope identifies the protocol and version. A `u8` count precedes a sorted directory of `(u8 tag, u64 byte_length)` pairs. Bodies follow in order. Integers and binary64 bits are little-endian. Maps require strictly increasing logical keys. Accepted bytes must re-encode identically.
+
+`decode` starts a fresh `BinaryBudget` with default limits. For concatenated frames, pass each exact frame to `decode_with_budget` with one shared counter. Bytes, decoded collections and topology validation storage all count. Check lengths before allocating and reject malformed references before publication.
+
+## Verify sparse recovery
+
+```rust
+use hodox_cook::{PortableCheckpoint, SparseDelta, compute_delta, apply_delta};
+use hodox_cook::diff::diff_checkpoints;
+
+fn check_patch(base: &PortableCheckpoint, target: &PortableCheckpoint) {
+    let bytes = compute_delta(base, target).encode().unwrap();
+    let patch = SparseDelta::decode(&bytes).unwrap();
+    let restored = apply_delta(base, &patch).unwrap();
+    assert!(diff_checkpoints(&restored, target).0.is_empty());
+    assert_eq!(restored.encode().unwrap(), target.encode().unwrap());
+}
+```
+
+The structural diff compares logical keys, so insertion of one record cannot shift every subsequent field. For a divergent tick, follow the [host forensics procedure](../../guides/host-integration/#isolate-a-divergence).
