@@ -8,6 +8,7 @@ mod m2_dynamic;
 mod m3_islands;
 mod m4_carve;
 mod m7_gate_a;
+mod m8_competitor_stress;
 mod simulation;
 mod velocity;
 mod wire;

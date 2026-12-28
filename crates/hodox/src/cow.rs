@@ -2,6 +2,17 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::ops::{Bound, Index, Range, RangeBounds};
 
+#[cfg(any(feature = "2d", feature = "3d"))]
+mod tiles;
+#[cfg(any(feature = "2d", feature = "3d"))]
+use tiles::Summary;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub(crate) use tiles::TileDirectory;
+#[cfg(not(any(feature = "2d", feature = "3d")))]
+type Summary = ();
+
+type Summarize<K, V> = fn(&Node<K, V>) -> Option<Arc<Summary>>;
+
 const CAPACITY: usize = 32;
 const MIN: usize = CAPACITY / 2;
 
@@ -14,13 +25,15 @@ enum Node<K, V> {
 struct Child<K, V> {
     first: K,
     size: usize,
+    summary: Option<Arc<Summary>>,
     node: Arc<Node<K, V>>,
 }
 impl<K: Clone, V> Child<K, V> {
-    fn new(node: Arc<Node<K, V>>) -> Self {
+    fn new(node: Arc<Node<K, V>>, summarize: Summarize<K, V>) -> Self {
         Self {
             first: node.first().clone(),
             size: node.size(),
+            summary: summarize(&node),
             node,
         }
     }
@@ -112,7 +125,7 @@ impl<K: Ord + Clone, V: Clone> Node<K, V> {
             }
         }
     }
-    fn insert(&mut self, key: K, value: V) -> Option<V> {
+    fn insert(&mut self, key: K, value: V, summarize: Summarize<K, V>) -> Option<V> {
         match self {
             Self::Leaf(v) => match v.binary_search_by(|e| e.0.cmp(&key)) {
                 Ok(i) => return Some(core::mem::replace(&mut v[i].1, value)),
@@ -121,19 +134,23 @@ impl<K: Ord + Clone, V: Clone> Node<K, V> {
             Self::Branch(v) => {
                 let i = Self::index(v, &key);
                 let node = Arc::make_mut(&mut v[i].node);
-                if let Some(previous) = node.insert(key, value) {
+                if let Some(previous) = node.insert(key, value, summarize) {
+                    // Replacement can change bounds without changing the rank.
+                    if v[i].summary.is_some() {
+                        v[i].summary = summarize(&v[i].node);
+                    }
                     return Some(previous);
                 }
                 if node.width() > CAPACITY {
-                    let right = Child::new(Arc::new(node.split()));
+                    let right = Child::new(Arc::new(node.split()), summarize);
                     v.insert(i + 1, right);
                 }
-                v[i] = Child::new(v[i].node.clone());
+                v[i] = Child::new(v[i].node.clone(), summarize);
             }
         }
         None
     }
-    fn remove(&mut self, key: &K) -> V {
+    fn remove(&mut self, key: &K, summarize: Summarize<K, V>) -> V {
         match self {
             Self::Leaf(v) => {
                 let i = v.binary_search_by(|e| e.0.cmp(key)).unwrap();
@@ -141,7 +158,7 @@ impl<K: Ord + Clone, V: Clone> Node<K, V> {
             }
             Self::Branch(v) => {
                 let i = Self::index(v, key);
-                let value = Arc::make_mut(&mut v[i].node).remove(key);
+                let value = Arc::make_mut(&mut v[i].node).remove(key, summarize);
                 if v[i].node.width() < MIN {
                     // Merge equal-height siblings, redistributing if one page is too small.
                     let left = i.saturating_sub(1);
@@ -153,12 +170,12 @@ impl<K: Ord + Clone, V: Clone> Node<K, V> {
                         _ => unreachable!("balanced tree"),
                     }
                     if node.width() > CAPACITY {
-                        let right = Child::new(Arc::new(node.split()));
+                        let right = Child::new(Arc::new(node.split()), summarize);
                         v.insert(left + 1, right);
                     }
-                    v[left] = Child::new(v[left].node.clone());
+                    v[left] = Child::new(v[left].node.clone(), summarize);
                 } else {
-                    v[i] = Child::new(v[i].node.clone());
+                    v[i] = Child::new(v[i].node.clone(), summarize);
                 }
                 value
             }
@@ -323,22 +340,28 @@ impl<K: Ord + Clone, V: Clone> PagedCowMap<K, V> {
     }
     /// Insert or replace a value.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        self.insert_with(key, value, |_| None)
+    }
+    fn insert_with(&mut self, key: K, value: V, summarize: Summarize<K, V>) -> Option<V> {
         let root = Arc::make_mut(&mut self.root);
-        let old = root.insert(key, value);
+        let old = root.insert(key, value, summarize);
         if old.is_none() {
             self.len += 1;
         }
         if root.width() > CAPACITY {
-            let right = Child::new(Arc::new(root.split()));
-            let left = Child::new(self.root.clone());
+            let right = Child::new(Arc::new(root.split()), summarize);
+            let left = Child::new(self.root.clone(), summarize);
             self.root = Arc::new(Node::Branch(vec![left, right]));
         }
         old
     }
     /// Remove an entry and rebalance underfilled nodes.
     pub fn remove(&mut self, key: &K) -> Option<V> {
+        self.remove_with(key, |_| None)
+    }
+    fn remove_with(&mut self, key: &K, summarize: Summarize<K, V>) -> Option<V> {
         self.get(key)?;
-        let value = Arc::make_mut(&mut self.root).remove(key);
+        let value = Arc::make_mut(&mut self.root).remove(key, summarize);
         if let Node::Branch(v) = &*self.root
             && v.len() == 1
         {

@@ -204,7 +204,10 @@ impl<V> NavTransaction<V> {
         self.seams.remove(&border_id);
         self.removed_seams.insert(border_id);
     }
-    /// Attach a typed description to a world-allocated link.
+    /// Attach a typed description to a world-allocated link. A new link with
+    /// a snapped departure and no surface in the world destination's snap box
+    /// stays dormant until a subsequent mount or motion resolves both ends.
+    /// Replacing an existing binding requires both endpoints to snap.
     pub fn upsert_link(
         &mut self,
         id: OffMeshLinkId,

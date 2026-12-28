@@ -86,6 +86,7 @@ pub struct NavTile<V> {
     areas: Vec<NavAreaId>,
     costs: [f64; AREA_COUNT],
     triangle_areas: Vec<f64>,
+    pub(crate) unit_costs: bool,
     profile: AgentProfile,
     clearance: WallClearanceConvention,
     edge_clearance: BTreeMap<(u32, u8), WallClearanceConvention>,
@@ -199,6 +200,18 @@ fn components(edges: &[[Option<u32>; 3]]) -> Vec<SurfaceSheetId> {
 }
 
 impl<V: SurfacePoint> NavTile<V> {
+    pub(crate) fn indexed_bounds(&self) -> Aabb<3> {
+        self.bvh.bounds()
+    }
+    /// Inclusive local bounds of the indexed faces. Fully blocked products
+    /// have inverted infinite bounds on each represented axis.
+    pub fn bounds(&self) -> (V, V) {
+        let b = self.indexed_bounds();
+        (
+            V::from_xyz(DVec3::from_array(b.min)),
+            V::from_xyz(DVec3::from_array(b.max)),
+        )
+    }
     /// Build with unit area costs. Side i runs from vertex i to (i + 1) modulo 3 after normalization.
     pub fn new(
         vertices: impl Into<Vec<V>>,
@@ -300,6 +313,7 @@ impl<V: SurfacePoint> NavTile<V> {
             areas,
             costs,
             triangle_areas,
+            unit_costs: costs.iter().all(|&v| v == 1.),
             profile,
             clearance,
             edge_clearance: BTreeMap::new(),
@@ -414,6 +428,7 @@ impl<V: SurfacePoint> NavTile<V> {
             normals: Vec::new(),
             areas: Vec::new(),
             costs: self.costs,
+            unit_costs: self.unit_costs,
             triangle_areas: Vec::new(),
             profile: self.profile,
             clearance: self.clearance,

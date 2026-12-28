@@ -68,6 +68,22 @@ pub struct PathCorridor {
     pub(super) goal: DVec3,
 }
 impl PathCorridor {
+    /// Whether no visits remain.
+    pub fn is_empty(&self) -> bool {
+        self.visits.is_empty()
+    }
+    /// Number of remaining visits, including the current face and revisits.
+    pub fn len(&self) -> usize {
+        self.visits.len()
+    }
+    /// Logical identity of the current face.
+    pub fn current_surface(&self) -> Option<SurfaceKey> {
+        self.visits.first().map(|v| v.key)
+    }
+    /// First pending traversal and its required admission policy.
+    pub fn next_link(&self) -> Option<(OffMeshLinkId, OffMeshLinkPolicy)> {
+        self.links().next()
+    }
     /// Remaining faces, including the current face.
     pub fn surfaces(&self) -> impl ExactSizeIterator<Item = SurfaceKey> + '_ {
         self.visits.iter().map(|v| v.key)

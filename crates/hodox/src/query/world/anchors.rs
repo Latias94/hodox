@@ -80,13 +80,27 @@ impl<V: Copy> LinkEdits<V> {
         [LinkAnchor::World(desc.start), LinkAnchor::World(desc.end)]
     }
 }
+enum Binding<V> {
+    Active(ResolvedLink<V>),
+    WaitingForDestination(ResolvedLink<V>),
+}
 impl<V: SurfacePoint> NavSnapshot<V> {
     pub(super) fn snap_link(
+        &self,
+        desc: OffMeshLinkDesc<V>,
+        anchors: [LinkAnchor<V>; 2],
+    ) -> Option<ResolvedLink<V>> {
+        match self.bind_link(desc, anchors, None)? {
+            Binding::Active(link) => Some(link),
+            Binding::WaitingForDestination(_) => None,
+        }
+    }
+    fn bind_link(
         &self,
         mut desc: OffMeshLinkDesc<V>,
         anchors: [LinkAnchor<V>; 2],
         reuse: Option<&ResolvedLink<V>>,
-    ) -> Option<ResolvedLink<V>> {
+    ) -> Option<Binding<V>> {
         let anchors = anchors.map(|a| match a {
             LinkAnchor::World(p) => LinkAnchor::World(canonical_point(p)),
             LinkAnchor::IslandLocal { island, point } => LinkAnchor::IslandLocal {
@@ -99,6 +113,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         let radius = desc.max_snap_distance;
         if !radius.is_finite()
             || radius < 0.
+            || !desc.end.xyz().is_finite()
             || !desc.cost_multiplier.is_finite()
             || desc.cost_multiplier <= 0.
             || !matches!(desc.traversal, NavTraversalKind::OffMesh(_))
@@ -110,15 +125,37 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             if local.is_some()
                 && let Some(old) = reuse
             {
-                return Some((old.faces[i], old.local_points[i]));
+                return Some((old.faces[i], old.local_points[i], 0.));
             }
             let hit = self.nearest(p, V::from_xyz(DVec3::splat(radius)), None, false, local)?;
-            (hit.distance_squared <= radius * radius)
-                .then_some((hit.key, canonical_point(hit.point)))
+            Some((hit.key, canonical_point(hit.point), hit.distance_squared))
         };
-        let (a, p) = snap(0)?;
-        let (b, q) = snap(1)?;
-        if self.tiles[&a.tile_key()].profile() != self.tiles[&b.tile_key()].profile() {
+        let (a, p, start_distance) = snap(0)?;
+        if start_distance > radius * radius {
+            return None;
+        }
+        let Some((b, q, end_distance)) = snap(1) else {
+            if !matches!(anchors[1], LinkAnchor::World(_)) {
+                return None;
+            }
+            let start = self.frame(a.island).local_to_world(p);
+            // HODXCP v1 retains a pair even before the first landing. Only
+            // the departure has ever bound, so repeat that dependency. Both
+            // authored anchors are snapped afresh before publishing a portal.
+            return start
+                .xyz()
+                .is_finite()
+                .then_some(Binding::WaitingForDestination(ResolvedLink {
+                    desc,
+                    anchors,
+                    points: [start; 2],
+                    faces: [a; 2],
+                    local_points: [p; 2],
+                }));
+        };
+        if end_distance > radius * radius
+            || self.tiles[&a.tile_key()].profile() != self.tiles[&b.tile_key()].profile()
+        {
             return None;
         }
         let points = [
@@ -128,13 +165,13 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         points
             .iter()
             .all(|v| v.xyz().is_finite())
-            .then_some(ResolvedLink {
+            .then_some(Binding::Active(ResolvedLink {
                 desc,
                 anchors,
                 points,
                 faces: [a, b],
                 local_points: [p, q],
-            })
+            }))
     }
     pub(super) fn resolve_links(
         &mut self,
@@ -190,10 +227,26 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     let anchors = edits.anchors_for(id, desc, prior);
                     let previous = old.resolved.get(&id);
                     let reuse = previous.filter(|_| !explicit && !structural);
-                    let link = self.snap_link(desc, anchors, reuse);
-                    if link.is_none() && explicit {
-                        return Err(TransactionError::InvalidLink);
-                    }
+                    let link = match self.bind_link(desc, anchors, reuse) {
+                        Some(Binding::Active(link)) => Some(link),
+                        Some(Binding::WaitingForDestination(link))
+                            if explicit && prior.is_none() =>
+                        {
+                            self.dormant.insert(id, link);
+                            result.topology = true;
+                            changed = true;
+                            None
+                        }
+                        Some(Binding::WaitingForDestination(link))
+                            if old.dormant.get(&id).is_some_and(|d| {
+                                d.desc == link.desc && d.anchors == link.anchors
+                            }) =>
+                        {
+                            None
+                        }
+                        _ if explicit => return Err(TransactionError::InvalidLink),
+                        _ => None,
+                    };
                     if link.as_ref() != previous {
                         changed = true;
                         result.topology |= explicit;

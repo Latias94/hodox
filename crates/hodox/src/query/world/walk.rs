@@ -51,6 +51,22 @@ pub struct NavWallSegment<V> {
     pub clearance: WallClearanceConvention,
     fragment: usize,
 }
+impl<V: SurfacePoint> NavWallSegment<V> {
+    /// Subtract the avoidance batch origin in binary64 before narrowing XY or XZ.
+    pub fn rebased_ends_f32(&self, batch_origin: V) -> [verim::Vec2; 2] {
+        let origin = batch_origin.plane();
+        self.ends.map(|p| {
+            let offset = p.plane() - origin;
+            let narrow = |v: f64| crate::math::canonicalize_f32(v as f32);
+            verim::Vec2::new(narrow(offset.x), narrow(offset.y))
+        })
+    }
+    /// Rebase endpoint elevations in binary64 in the same frame as the batch.
+    pub fn rebased_height_span_f32(&self, batch_origin_y: f64) -> [f32; 2] {
+        self.height_span
+            .map(|y| crate::math::canonicalize_f32((y - batch_origin_y) as f32))
+    }
+}
 impl<V: Default> Default for NavWallSegment<V> {
     fn default() -> Self {
         Self {
@@ -250,89 +266,96 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         }
         let root = &self.0.root;
         let mut count = 0;
-        for (&coord, tile) in root.tiles.iter() {
-            if local.is_some_and(|i| i != coord.0) || tile.profile() != f.profile {
-                continue;
-            }
-            let pose = if local.is_some() {
-                IslandPose::default()
-            } else {
-                root.frame(coord.0)
-            };
-            let (lo, hi) = if pose.yaw_rad == 0. {
-                (
-                    pose.world_to_local(bounds_min),
-                    pose.world_to_local(bounds_max),
-                )
-            } else {
-                let a = pose.world_to_local(bounds_min).xyz();
-                let b = pose.world_to_local(bounds_max).xyz();
-                let center = a * 0.5 + b * 0.5;
-                let extent = pose.local_extents(max * 0.5 - min * 0.5);
-                (V::from_xyz(center - extent), V::from_xyz(center + extent))
-            };
-            tile.visit_candidates(lo, hi, |face| {
-                if count > out.len()
-                    || root.masked(coord, face)
-                    || !f.areas.contains(tile.areas()[face as usize])
-                {
-                    return;
+        let complete = root.tiles.visit(
+            local,
+            |id| {
+                let pose = if local.is_some() {
+                    IslandPose::default()
+                } else {
+                    root.frame(id)
+                };
+                let (lo, hi) = if pose.yaw_rad == 0. {
+                    (
+                        pose.world_to_local(bounds_min),
+                        pose.world_to_local(bounds_max),
+                    )
+                } else {
+                    let a = pose.world_to_local(bounds_min).xyz();
+                    let b = pose.world_to_local(bounds_max).xyz();
+                    let center = a * 0.5 + b * 0.5;
+                    let extent = pose.local_extents(max * 0.5 - min * 0.5);
+                    (V::from_xyz(center - extent), V::from_xyz(center + extent))
+                };
+                (lo.xyz(), hi.xyz(), (pose, lo, hi))
+            },
+            |_, coord, tile, (pose, lo, hi)| {
+                if tile.profile() != f.profile {
+                    return true;
                 }
-                let key = root.key(coord, face);
-                let points = tile.points(face);
-                for edge in 0..3u8 {
-                    let a = points[edge as usize];
-                    let b = points[(edge as usize + 1) % 3];
-                    let portal = root.portal(key, edge, f);
-                    let reverse = portal.is_some_and(|p| p.reverse);
-                    let spans = portal.map_or(&[][..], |p| p.intervals);
-                    let [u, v] = if reverse {
-                        [b.xyz(), a.xyz()]
-                    } else {
-                        [a.xyz(), b.xyz()]
-                    };
-                    let at = |t| u * (1. - t) + v * t;
-                    for fragment in 0..=spans.len() {
-                        let i = if reverse {
-                            spans.len() - fragment
-                        } else {
-                            fragment
-                        };
-                        let start = if i == 0 { 0. } else { spans[i - 1][1] };
-                        let end = spans.get(i).map_or(1., |s| s[0]);
-                        if start >= end {
-                            continue;
-                        }
-                        let (p, q) = if reverse {
-                            (at(end), at(start))
-                        } else {
-                            (at(start), at(end))
-                        };
-                        let [p, q] = [p, q].map(|v| pose.local_to_world(V::from_xyz(v)).xyz());
-                        if !intersects(p, q, min, max) {
-                            continue;
-                        }
-                        let Some(slot) = out.get_mut(count) else {
-                            count += 1;
-                            return;
-                        };
-                        *slot = NavWallSegment {
-                            wall_id: wall_id(key, edge, fragment),
-                            key,
-                            edge,
-                            fragment,
-                            ends: [V::from_xyz(p), V::from_xyz(q)],
-                            normal: pose.local_dir_to_world(normal(a, b)),
-                            height_span: [p.y.min(q.y), p.y.max(q.y)],
-                            clearance: tile.edge_clearance(face, edge),
-                        };
-                        count += 1;
+                tile.visit_candidates(lo, hi, |face| {
+                    if count > out.len()
+                        || root.masked(coord, face)
+                        || !f.areas.contains(tile.areas()[face as usize])
+                    {
+                        return;
                     }
-                }
-            });
-            if count > out.len() {
-                return Err(QueryCapacityError);
-            }
+                    let key = root.key(coord, face);
+                    let points = tile.points(face);
+                    for edge in 0..3u8 {
+                        let a = points[edge as usize];
+                        let b = points[(edge as usize + 1) % 3];
+                        let portal = root.portal(key, edge, f);
+                        let reverse = portal.is_some_and(|p| p.reverse);
+                        let spans = portal.map_or(&[][..], |p| p.intervals);
+                        let [u, v] = if reverse {
+                            [b.xyz(), a.xyz()]
+                        } else {
+                            [a.xyz(), b.xyz()]
+                        };
+                        let at = |t| u * (1. - t) + v * t;
+                        for fragment in 0..=spans.len() {
+                            let i = if reverse {
+                                spans.len() - fragment
+                            } else {
+                                fragment
+                            };
+                            let start = if i == 0 { 0. } else { spans[i - 1][1] };
+                            let end = spans.get(i).map_or(1., |s| s[0]);
+                            if start >= end {
+                                continue;
+                            }
+                            let (p, q) = if reverse {
+                                (at(end), at(start))
+                            } else {
+                                (at(start), at(end))
+                            };
+                            let [p, q] = [p, q].map(|v| pose.local_to_world(V::from_xyz(v)).xyz());
+                            if !intersects(p, q, min, max) {
+                                continue;
+                            }
+                            let Some(slot) = out.get_mut(count) else {
+                                count += 1;
+                                return;
+                            };
+                            *slot = NavWallSegment {
+                                wall_id: wall_id(key, edge, fragment),
+                                key,
+                                edge,
+                                fragment,
+                                ends: [V::from_xyz(p), V::from_xyz(q)],
+                                normal: pose.local_dir_to_world(normal(a, b)),
+                                height_span: [p.y.min(q.y), p.y.max(q.y)],
+                                clearance: tile.edge_clearance(face, edge),
+                            };
+                            count += 1;
+                        }
+                    }
+                });
+                count <= out.len()
+            },
+        );
+        if !complete {
+            return Err(QueryCapacityError);
         }
         out[..count].sort_unstable_by_key(|w| (w.key, w.edge, w.fragment));
         Ok(count)
