@@ -230,6 +230,8 @@ fn sanitize<const D: usize>(mesh: &mut RawMesh<D>) -> Result<Vec<SurfaceSheetId>
         .collect())
 }
 
+const MAX_OUTPUT_TILES: usize = 1 << 19;
+
 mod clip;
 use clip::{Cuts, Vertex, strips};
 
@@ -351,6 +353,10 @@ impl<const D: usize> RawMesh<D> {
     }
 
     /// Compile one island and variant (both zero), preserving source indices.
+    ///
+    /// A sweep may span at most 65,536 cells. The full build supports up to
+    /// 2,097,152 strips across both sweeps and 524,288 distinct output tiles.
+    /// Exceeding any limit returns [`CookError::InvalidGeometry`].
     pub fn compile(mut self, mut grid: TileGridSpec) -> Result<CookedBundle<D>> {
         grid.origin = grid.origin.map(zero);
         grid.validate()?;
@@ -370,7 +376,11 @@ impl<const D: usize> RawMesh<D> {
                 .collect();
             for (x, column) in strips(&self.vertices, grid, &mut cuts, poly, 0)? {
                 for (y, polygon) in strips(&self.vertices, grid, &mut cuts, column, 1)? {
-                    builders.entry(TileCoord(x, y)).or_default().fan(
+                    let coord = TileCoord(x, y);
+                    if builders.len() >= MAX_OUTPUT_TILES && !builders.contains_key(&coord) {
+                        return Err(CookError::InvalidGeometry);
+                    }
+                    builders.entry(coord).or_default().fan(
                         polygon,
                         face as u32,
                         sheets[face],

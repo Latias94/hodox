@@ -50,9 +50,21 @@ impl Default for RawSurface2d {
     }
 }
 type Point = [f64; 2];
-type Key = [u64; 2];
-fn key(p: Point) -> Key {
-    p.map(f64::to_bits)
+// Keys are constructed only after finite validation and zero normalization.
+#[derive(Clone, Copy, PartialEq)]
+struct Key(Point);
+impl Eq for Key {}
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.0[0]
+            .total_cmp(&other.0[0])
+            .then_with(|| self.0[1].total_cmp(&other.0[1]))
+    }
 }
 fn edges(ring: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
     ring.iter()
@@ -80,7 +92,7 @@ fn ring(points: &Contour2d) -> Result<Vec<Point>, BakeError> {
     if r.first() == r.last() {
         r.pop();
     }
-    if r.len() < 3 || r.iter().copied().map(key).collect::<BTreeSet<_>>().len() != r.len() {
+    if r.len() < 3 || r.iter().copied().map(Key).collect::<BTreeSet<_>>().len() != r.len() {
         return Err(BakeError::InvalidSurface);
     }
     let mut bent = false;
@@ -156,13 +168,13 @@ pub fn bake_surface_2d(input: &RawSurface2d) -> Result<RawMesh2d, BakeError> {
     let regions = outer + input.holes.len();
     validate(&rings, outer, regions)?;
     let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
-    let points: BTreeMap<_, _> = rings.iter().flatten().map(|&p| (key(p), p)).collect();
+    let points: BTreeSet<_> = rings.iter().flatten().copied().map(Key).collect();
     if points.len() > u32::MAX as usize {
         return Err(BakeError::InvalidSurface);
     }
     let mut handles = BTreeMap::new();
     let mut vertices = Vec::new();
-    for (k, p) in points {
+    for k @ Key(p) in points {
         let h = cdt
             .insert(Point2::new(p[0], p[1]))
             .map_err(|_| BakeError::InvalidSurface)?;
@@ -172,7 +184,7 @@ pub fn bake_surface_2d(input: &RawSurface2d) -> Result<RawMesh2d, BakeError> {
     let mut constraints = BTreeSet::new();
     for r in &rings {
         for (a, b) in edges(r) {
-            let mut e = [key(a), key(b)];
+            let mut e = [Key(a), Key(b)];
             e.sort_unstable();
             constraints.insert(e);
         }

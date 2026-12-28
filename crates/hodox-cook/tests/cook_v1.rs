@@ -545,3 +545,48 @@ fn mixed_exponent_normals_keep_the_slope_when_cofactors_underflow() {
         );
     }
 }
+
+#[test]
+fn preservation_uses_exact_projected_orientation() {
+    let thin = [[0., 1.], [1., 0.], [1., f64::from_bits((1023 - 60) << 52)]];
+    assert_eq!(
+        validate_quantization_2d(thin, &[], QuantizationPolicy::Preserve),
+        Ok(thin)
+    );
+    let t = f64::EPSILON / 2.;
+    let line = [t, 1., -1.].map(|x| [x, x * 3072.]);
+    assert_eq!(
+        validate_quantization_2d(line, &[], QuantizationPolicy::Preserve),
+        Err(CookError::InvalidGeometry)
+    );
+}
+
+#[test]
+fn astronomical_strip_spans_fail_before_allocating_cuts() {
+    for [w, h] in [[1e9, 1.], [1., 1e9]] {
+        let needle = mesh(vec![[0., 0.], [w, 0.], [0., h]], vec![[0, 1, 2]]);
+        assert_eq!(
+            needle.compile(grid()).unwrap_err(),
+            CookError::InvalidGeometry
+        );
+    }
+    let floor = mesh(
+        vec![[0., 0.], [64., 0.], [64., 32.], [0., 32.]],
+        vec![[0, 1, 2], [0, 2, 3]],
+    );
+    assert_eq!(floor.compile(grid()).unwrap().tiles.len(), 2048);
+}
+
+#[cfg(feature = "2d")]
+#[test]
+fn direct_tile_conversion_normalizes_but_mount_requires_canonical_winding() {
+    let mut bundle = mesh(vec![[0., 0.], [1., 0.], [0., 1.]], vec![[0, 1, 2]])
+        .compile(grid())
+        .unwrap();
+    let tile = bundle.tiles.values_mut().next().unwrap();
+    let original = tile.to_nav_tile(&bundle.profiles).unwrap();
+    tile.triangles[0].swap(1, 2);
+    let normalized = tile.to_nav_tile(&bundle.profiles).unwrap();
+    assert_eq!(normalized, original);
+    assert!(mount_bundle_2d(&bundle).is_err());
+}

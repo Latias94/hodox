@@ -7,6 +7,9 @@ pub(super) struct Vertex {
 }
 #[derive(Default)]
 pub(super) struct Cuts {
+    // Count both sweeps across the entire build, including repeated visits
+    // to an existing tile. Each strip introduces at most two intersections.
+    strips: usize,
     // A shared source edge may be visited in opposite directions and after
     // different earlier cuts. Always interpolate on the unsplit source edge.
     edges: BTreeMap<(u64, usize, i32), Vertex>,
@@ -107,8 +110,17 @@ pub(super) fn strips<const D: usize>(
         return Err(CookError::InvalidGeometry);
     }
     let mut i = grid.locate(axis, min)?;
+    // Bound the temporary polygon lists before allocating even the first
+    // cut. Compare against actual grid planes, including on-plane maxima.
+    const MAX_SPAN: i64 = 1 << 16;
+    const MAX_STRIPS: usize = 1 << 21;
+    let available = MAX_SPAN.min((MAX_STRIPS - cuts.strips) as i64);
+    if available == 0 || max > grid.plane(axis, i64::from(i) + available) {
+        return Err(CookError::InvalidGeometry);
+    }
     let mut result = Vec::new();
     loop {
+        cuts.strips += 1;
         let line = grid.plane(axis, i64::from(i) + 1);
         if !line.is_finite() || line <= grid.plane(axis, i64::from(i)) {
             return Err(CookError::InvalidGeometry);

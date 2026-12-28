@@ -54,10 +54,16 @@ pub struct RawSurface3d {
     pub areas: Option<Vec<NavAreaId>>,
 }
 
+fn compare_vertex(a: &[f32; 3], b: &[f32; 3]) -> core::cmp::Ordering {
+    a[0].total_cmp(&b[0])
+        .then_with(|| a[1].total_cmp(&b[1]))
+        .then_with(|| a[2].total_cmp(&b[2]))
+}
+
 pub(crate) fn prepare(
     input: &RawSurface3d,
     settings: &Bake3dSettings,
-) -> Result<(TriMesh, Config), BakeError> {
+) -> Result<(TriMesh, Config, f64), BakeError> {
     check_costs(&settings.area_costs)?;
     let n = input.triangles.len();
     if n == 0 {
@@ -121,17 +127,21 @@ pub(crate) fn prepare(
         let mut tri = tri.map(|p| p.map(|x| if x == 0. { 0. } else { x }));
         // Give two-sided faces a canonical first vertex and winding, even
         // for vertical walls where the XZ determinant is zero.
-        tri.sort_unstable_by_key(|v| v.map(f32::to_bits));
-        let [a, b, c] = tri.map(|v| hodox_cook::DVec3::from_array(v.map(f64::from)));
-        let normal = (b - a).cross(c - a);
-        if normal == hodox_cook::DVec3::ZERO {
+        tri.sort_unstable_by(compare_vertex);
+        let points = tri.map(|v| v.map(f64::from));
+        let xz = orient_2d(points.map(|[x, _, z]| [x, z]));
+        if xz == 0.
+            && orient_2d(points.map(|[x, y, _]| [x, y])) == 0.
+            && orient_2d(points.map(|[_, y, z]| [y, z])) == 0.
+        {
             continue;
         }
-        if normal.y < 0. {
+        // A negative XZ determinant gives Recast an upward Y normal.
+        if xz > 0. {
             tri.swap(1, 2);
         }
         // A binary32 cosine can round to one even for a positive slope limit.
-        let area = if !walkable_3d(tri.map(|v| v.map(f64::from)), p) {
+        let area = if !walkable_3d(points, p) {
             AreaType::NOT_WALKABLE
         } else if let Some(areas) = &input.areas {
             AreaType(1 + areas[i].index() as u8)
@@ -145,7 +155,15 @@ pub(crate) fn prepare(
     }
     // Overlapping spans merge in insertion order. Both rasterizers must
     // receive the same sequence, including coincident faces with area tags.
-    faces.sort_unstable_by_key(|(tri, area)| (tri.map(|v| v.map(f32::to_bits)), area.0));
+    // Equal geometry enters in ascending area order. Recast merges coincident
+    // spans with max(area), so higher navigation tags win ties.
+    faces.sort_unstable_by(|(a, left), (b, right)| {
+        compare_vertex(&a[0], &b[0])
+            .then_with(|| compare_vertex(&a[1], &b[1]))
+            .then_with(|| compare_vertex(&a[2], &b[2]))
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    faces.dedup();
     let mut mesh = TriMesh::default();
     for (tri, area) in faces {
         let base = mesh.vertices.len() as u32;
@@ -156,7 +174,26 @@ pub(crate) fn prepare(
         mesh.area_types.push(area);
     }
     b.aabb = mesh.compute_aabb().ok_or(BakeError::EmptySurface)?;
-    if (b.aabb.max.y - b.aabb.min.y) / ch > 65000. {
+    // All tiles share the same vertical voxel lattice. Subtract in binary64
+    // before rasterization so the two cell-height offsets remain representable.
+    let origin_y = f64::from(b.aabb.min.y);
+    let local_y = |y: f32| {
+        let local = (f64::from(y) - origin_y) as f32;
+        local
+            .is_finite()
+            .then_some(local)
+            .ok_or(BakeError::InvalidSettings)
+    };
+    b.aabb.min.y = 0.;
+    b.aabb.max.y = local_y(b.aabb.max.y)?;
+    for vertex in &mut mesh.vertices {
+        vertex.y = local_y(vertex.y)?;
+    }
+    for volume in &mut b.area_volumes {
+        volume.min_y = local_y(volume.min_y)?;
+        volume.max_y = local_y(volume.max_y)?;
+    }
+    if b.aabb.max.y / ch > 65000. {
         return Err(BakeError::InvalidSettings);
     }
     let mut cfg = b.build();
@@ -167,7 +204,7 @@ pub(crate) fn prepare(
     if !cfg.detail_sample_dist.is_finite() || !cfg.detail_sample_max_error.is_finite() {
         return Err(BakeError::InvalidSettings);
     }
-    Ok((mesh, cfg))
+    Ok((mesh, cfg, origin_y))
 }
 
 /// One detail triangle and the area of its parent polygon.
@@ -184,6 +221,7 @@ fn voxel(stage: &'static str) -> BakeError {
 pub(crate) fn pipeline(
     mesh: &TriMesh,
     c: &Config,
+    origin_y: f64,
 ) -> Result<(CompactHeightfield, Vec<Face>), BakeError> {
     let extent = (c.aabb.max - c.aabb.min) / c.cell_size;
     let [w, h] = [extent.x, extent.z].map(|v| (v + 0.5) as usize);
@@ -194,6 +232,26 @@ pub(crate) fn pipeline(
         || w > 32767
         || h > 32767
         || w * h > 0xff_ffff
+    {
+        return Err(BakeError::InvalidSettings);
+    }
+    // DetailNavmesh squares binary32 edge lengths before dividing by the
+    // sample spacing. An infinite length would overflow its sample count.
+    let [dx, dz] = [w, h].map(|n| n as f32 * c.cell_size);
+    let diagonal_squared = dx * dx + dz * dz;
+    let span = (w + h) as f32 * c.cell_size;
+    // Recast 1.0.0 still needs a positive distance to build the hull when
+    // sampling is disabled. A distance beyond the diagonal gives one segment.
+    let distance = if c.detail_sample_dist > 0. {
+        c.detail_sample_dist
+    } else {
+        span
+    };
+    if !span.is_normal()
+        || !diagonal_squared.is_normal()
+        || !distance.is_normal()
+        || distance <= 0.
+        || span / distance >= usize::MAX as f32
     {
         return Err(BakeError::InvalidSettings);
     }
@@ -257,16 +315,6 @@ pub(crate) fn pipeline(
     let poly = contours
         .into_polygon_mesh(c.max_vertices_per_polygon)
         .map_err(|_| voxel("polygon mesh"))?;
-    // 1.0.0 builds the hull only when sample distance is positive. For
-    // disabled sampling, a distance longer than the diagonal gives one segment.
-    let distance = if c.detail_sample_dist > 0. {
-        c.detail_sample_dist
-    } else {
-        (w + h) as f32 * c.cell_size
-    };
-    if !distance.is_normal() || distance <= 0. {
-        return Err(BakeError::InvalidSettings);
-    }
     let detail = DetailNavmesh::new(&poly, &compact, distance, c.detail_sample_max_error)
         .map_err(|_| voxel("detail mesh"))?;
     let mut faces = Vec::new();
@@ -292,7 +340,7 @@ pub(crate) fn pipeline(
                 // span. Express samples relative to the source floor again.
                 [
                     f64::from(p.x),
-                    f64::from(p.y) - 2. * f64::from(c.cell_height),
+                    origin_y + (f64::from(p.y) - 2. * f64::from(c.cell_height)),
                     f64::from(p.z),
                 ]
                 .map(zero)
@@ -362,9 +410,9 @@ pub fn bake_trimesh_3d(
     input: &RawSurface3d,
     settings: &Bake3dSettings,
 ) -> Result<RawMesh3d, BakeError> {
-    let (mesh, mut c) = prepare(input, settings)?;
+    let (mesh, mut c, origin_y) = prepare(input, settings)?;
     c.border_size = 0;
-    let (_, faces) = pipeline(&mesh, &c)?;
+    let (_, faces) = pipeline(&mesh, &c, origin_y)?;
     let mut out = SurfaceBuilder::default();
     for face in faces {
         out.add(face, settings.profile)?
@@ -378,4 +426,33 @@ pub fn bake_trimesh_3d_to_bundle(
     grid: TileGridSpec,
 ) -> Result<CookedBundle3d, BakeError> {
     Ok(bake_trimesh_3d(input, settings)?.compile(grid)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_soup_keeps_exact_winding_and_one_record_per_tag() {
+        let eps = 2f32.powi(-60);
+        let [a, b, c] = [[-0., 0., 1.], [1., 0., 0.], [1., 0., eps]];
+        let wall = [[0., 1., 0.], [1., 0., 0.], [1., eps, 0.]];
+        let soup = RawSurface3d {
+            triangles: vec![[a, b, c], [c, b, a], [a, c, b], wall],
+            areas: Some([7, 7, 1, 7].map(|id| NavAreaId::new(id).unwrap()).to_vec()),
+        };
+        let (mesh, _, _) = prepare(&soup, &Bake3dSettings::default()).unwrap();
+        assert_eq!(
+            mesh.area_types,
+            [AreaType(2), AreaType(8), AreaType::NOT_WALKABLE]
+        );
+        for tri in &mesh.indices[..2] {
+            let xz = tri.to_array().map(|i| {
+                let v = mesh.vertices[i as usize];
+                [f64::from(v.x), f64::from(v.z)]
+            });
+            assert!(orient_2d(xz) < 0.);
+            assert!(xz[0][0].is_sign_positive());
+        }
+    }
 }

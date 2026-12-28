@@ -1,5 +1,5 @@
 use crate::*;
-use hodox_cook::{CookedBundle3d, RawMesh3d, walkable_3d};
+use hodox_cook::{CookedBundle3d, RawMesh3d, orient_2d, walkable_3d};
 
 /// Regular XZ terrain. Heights are offsets from the origin's Y coordinate.
 #[derive(Debug, Clone)]
@@ -39,7 +39,7 @@ pub fn bake_heightfield_3d(h: &Heightfield3d) -> Result<RawMesh3d, BakeError> {
     let mut vertices = Vec::with_capacity(h.heights.len());
     for (i, &height) in h.heights.iter().enumerate() {
         let y = zero(h.origin[1] + height);
-        if !y.is_finite() {
+        if !height.is_finite() || !h.origin[1].is_finite() {
             return Err(BakeError::InvalidSurface);
         }
         vertices.push([xs[i % stride], y, zs[i / stride]])
@@ -50,7 +50,28 @@ pub fn bake_heightfield_3d(h: &Heightfield3d) -> Result<RawMesh3d, BakeError> {
         let a = cell + cell / h.cols;
         let d = a + stride;
         for tri in [[a, a + 1, d + 1], [a, d + 1, d]] {
-            if walkable_3d(tri.map(|i| vertices[i]), h.profile) {
+            let local = tri.map(|i| {
+                [
+                    (i % stride) as f64 * h.cell_size,
+                    h.heights[i],
+                    (i / stride) as f64 * h.cell_size,
+                ]
+            });
+            let walkable = walkable_3d(local, h.profile);
+            let world = tri.map(|i| vertices[i]);
+            // A large common height can hide a lost rise even if each sample
+            // individually survived translation to within relative tolerance.
+            if orient_2d(world.map(|[x, _, z]| [x, z])) <= 0.
+                || (0..3).any(|i| {
+                    let j = (i + 1) % 3;
+                    !faithful_delta(world[i][1] - h.origin[1], local[i][1])
+                        || !faithful_delta(world[j][1] - world[i][1], local[j][1] - local[i][1])
+                })
+                || walkable != walkable_3d(world, h.profile)
+            {
+                return Err(BakeError::InvalidSettings);
+            }
+            if walkable {
                 triangles.push(tri.map(|v| v as u32));
                 areas.push(
                     h.areas

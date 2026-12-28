@@ -1,5 +1,5 @@
 use super::*;
-use crate::AuthoredLink;
+use crate::{AuthoredLink, CookedTile, ProfileProduct};
 use alloc::vec::Vec;
 use hodox::{
     DirtyWork, DynamicObstacle, LinkAnchor, OffMeshLinkDesc, ReplacementSeam, ResolvedLink,
@@ -14,17 +14,50 @@ pub(super) fn point<V: SurfacePoint>(value: [f64; 3]) -> V {
     V::from_xyz(DVec3::from_array(value))
 }
 
-pub(super) struct TileInput<'a, V> {
-    pub vertices: Vec<V>,
-    pub triangles: &'a [[u32; 3]],
-    pub areas: &'a [NavAreaId],
-    pub costs: [f64; AREA_COUNT],
-    pub sheets: &'a [SurfaceSheetId],
-    pub faces: &'a [LogicalFaceId],
-    pub profile: AgentProfile,
-    pub clearance: WallClearanceConvention,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Winding {
+    Strict,
+    Normalize,
 }
-pub(super) fn nav_tile<V: SurfacePoint>(input: TileInput<'_, V>) -> Result<NavTile<V>> {
+
+pub(crate) fn cooked_nav_tile<V: SurfacePoint, const D: usize>(
+    tile: &CookedTile<D>,
+    profiles: &[ProfileProduct],
+    winding: Winding,
+) -> Result<NavTile<V>> {
+    let profile = profiles
+        .get(tile.profile_index as usize)
+        .ok_or(CookError::InvalidReference)?;
+    nav_tile(
+        TileInput {
+            vertices: tile
+                .vertices
+                .iter()
+                .map(|&value| point(crate::slicer::xyz(value)))
+                .collect(),
+            triangles: &tile.triangles,
+            areas: &tile.areas,
+            costs: tile.area_costs,
+            sheets: &tile.sheets,
+            faces: &tile.logical_faces,
+            profile: profile.profile,
+            clearance: profile.wall_clearance,
+        },
+        winding,
+    )
+}
+
+struct TileInput<'a, V> {
+    vertices: Vec<V>,
+    triangles: &'a [[u32; 3]],
+    areas: &'a [NavAreaId],
+    costs: [f64; AREA_COUNT],
+    sheets: &'a [SurfaceSheetId],
+    faces: &'a [LogicalFaceId],
+    profile: AgentProfile,
+    clearance: WallClearanceConvention,
+}
+fn nav_tile<V: SurfacePoint>(input: TileInput<'_, V>, winding: Winding) -> Result<NavTile<V>> {
     let tile = NavTile::new_with_costs(
         input.vertices,
         input.triangles.to_vec(),
@@ -34,7 +67,7 @@ pub(super) fn nav_tile<V: SurfacePoint>(input: TileInput<'_, V>) -> Result<NavTi
         input.clearance,
     )
     .map_err(|_| CookError::InvalidGeometry)?;
-    if tile.triangles() != input.triangles {
+    if winding == Winding::Strict && tile.triangles() != input.triangles {
         return Err(CookError::NonCanonical);
     }
     tile.with_surface_ids(Some(input.sheets.to_vec()), Some(input.faces.to_vec()))
@@ -55,16 +88,19 @@ fn export_product<V: SurfacePoint>(tile: &NavTile<V>) -> PortableNavTile {
     }
 }
 fn import_product<V: SurfacePoint>(tile: &PortableNavTile) -> Result<Arc<NavTile<V>>> {
-    let result = nav_tile(TileInput {
-        vertices: tile.vertices.iter().copied().map(point).collect(),
-        triangles: &tile.triangles,
-        areas: &tile.areas,
-        costs: tile.area_costs,
-        sheets: &tile.sheets,
-        faces: &tile.logical_faces,
-        profile: tile.profile,
-        clearance: tile.wall_clearance,
-    })?
+    let result = nav_tile(
+        TileInput {
+            vertices: tile.vertices.iter().copied().map(point).collect(),
+            triangles: &tile.triangles,
+            areas: &tile.areas,
+            costs: tile.area_costs,
+            sheets: &tile.sheets,
+            faces: &tile.logical_faces,
+            profile: tile.profile,
+            clearance: tile.wall_clearance,
+        },
+        Winding::Strict,
+    )?
     .with_epoch(tile.epoch);
     Ok(Arc::new(with_clearance(result, &tile.edge_clearance)?))
 }
