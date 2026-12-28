@@ -226,3 +226,66 @@ pub(super) fn pose_only_candidate<V: SurfacePoint, const D: usize>(
     assert!(cp.meta.pose < candidate.meta.pose);
     assert_eq!(fixture.digest(&fixture.restore(&cp)), fixture.digest(&live));
 }
+
+pub(super) fn provisional_obstacle<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>) {
+    for x in [100., 0.75] {
+        let mut live = fixture.mount();
+        let mut tx = live.begin_transaction();
+        tx.upsert_obstacle(ObstacleId(90), obstacle([x, 0.], [x + 0.5, 1.], true));
+        live.publish_provisional(tx).unwrap();
+        let cp = decoded(&fixture.export(&live));
+        let after = cp.provisional.as_ref().unwrap();
+        assert_ne!(cp.obstacles, after.obstacles);
+        if x == 100. {
+            assert_eq!(cp.meta.topology, after.meta.topology);
+            assert_eq!(cp.meta.next_group, after.meta.next_group);
+            assert!(after.dirty_queue.is_empty());
+        } else {
+            assert!(cp.meta.next_group < after.meta.next_group);
+            assert!(!after.dirty_queue.is_empty());
+        }
+        assert_eq!(fixture.export(&fixture.restore(&cp)), cp);
+    }
+}
+
+pub(super) fn third_party_motion<V: SurfacePoint, const D: usize>(mut fixture: Fixture<V, D>) {
+    let third = IslandId(3);
+    let (&source, yard) = fixture
+        .bundle
+        .tiles
+        .iter()
+        .find(|(key, _)| key.coord == YARD)
+        .unwrap();
+    let mut key = source;
+    key.island = third;
+    fixture.bundle.tiles.insert(key, yard.clone());
+    let mut live = fixture.mount();
+    let id = live.allocate_link_id().unwrap();
+    let mut tx = live.begin_transaction();
+    tx.set_island_pose(SHIP, pose(8.));
+    // The yard corner is inside the landing's snap box but outside the
+    // snap radius. It will be rejected when the ship departs.
+    tx.set_island_pose(third, IslandPose::new(point(4.35, 0.35), 0.).unwrap());
+    tx.upsert_link(
+        id,
+        link(point(0.25, 0.25), point(8.25, 0.25)),
+        OffMeshLinkPolicy::Open,
+    );
+    live.commit(tx).unwrap();
+    live.set_island_pose(SHIP, pose(12.)).unwrap();
+    let mut tx = live.begin_transaction();
+    tx.set_island_pose(third, pose(20.));
+    live.publish_provisional(tx).unwrap();
+    let cp = decoded(&fixture.export(&live));
+    let after = cp.provisional.as_ref().unwrap();
+    let endpoints = |root: &PortableCheckpoint| {
+        let link = &root.links[&id];
+        assert!(link.dormant);
+        link.binding.as_ref().unwrap().faces.map(|face| face.island)
+    };
+    assert_eq!(endpoints(&cp), [STATIC, SHIP]);
+    assert_eq!(endpoints(after), [STATIC, STATIC]);
+    assert_eq!(cp.meta.topology, after.meta.topology);
+    assert!(cp.meta.pose < after.meta.pose);
+    assert_eq!(fixture.export(&fixture.restore(&cp)), cp);
+}

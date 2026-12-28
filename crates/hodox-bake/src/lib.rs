@@ -140,10 +140,19 @@ fn check_grid(width: usize, height: usize, step: f64) -> Result<usize, BakeError
         .ok_or(BakeError::InvalidSurface)
 }
 #[cfg(any(feature = "2d", feature = "3d-rerecast"))]
+fn faithful_delta(actual: f64, expected: f64) -> bool {
+    // Leave room for rounding a long decimal grid, while bounding the
+    // relative error of each individual cell, independent of world offset.
+    actual.is_finite() && (actual - expected).abs() <= expected.abs() * 1e-9
+}
+#[cfg(any(feature = "2d", feature = "3d-rerecast"))]
 fn axis(origin: f64, step: f64, n: usize) -> Result<Vec<f64>, BakeError> {
     let coords: Vec<_> = (0..=n).map(|i| zero(origin + step * i as f64)).collect();
-    if !coords.iter().all(|x| x.is_finite()) || coords.windows(2).any(|p| p[0] >= p[1]) {
-        return Err(BakeError::InvalidSurface);
+    if coords
+        .windows(2)
+        .any(|p| p[0] >= p[1] || !faithful_delta(p[1] - p[0], step))
+    {
+        return Err(BakeError::InvalidSettings);
     }
     Ok(coords)
 }

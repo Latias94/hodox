@@ -5,6 +5,15 @@ use hodox_bake::*;
 #[cfg(any(feature = "2d", feature = "3d-rerecast"))]
 use hodox_cook::hodox::{filter::*, *};
 #[cfg(any(feature = "2d", feature = "3d-rerecast"))]
+const PERMUTATIONS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [0, 2, 1],
+    [2, 1, 0],
+    [1, 0, 2],
+];
+#[cfg(any(feature = "2d", feature = "3d-rerecast"))]
 fn area(i: u8) -> NavAreaId {
     NavAreaId::new(i).unwrap()
 }
@@ -297,6 +306,7 @@ mod planar {
 
 #[cfg(feature = "3d-rerecast")]
 mod spatial {
+    mod precision;
     mod stress;
     mod volumes;
     use super::*;

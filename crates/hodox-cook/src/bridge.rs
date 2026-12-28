@@ -12,30 +12,14 @@ use hodox::{
 
 mod conversion;
 use conversion::*;
+pub(crate) use conversion::{Winding, cooked_nav_tile};
 
 fn packages<V: SurfacePoint, const D: usize>(
     bundle: &CookedBundle<D>,
 ) -> Result<BTreeMap<TileAddress, TilePackage<V>>> {
     let mut packages: BTreeMap<_, TilePackage<V>> = BTreeMap::new();
     for (key, product) in &bundle.tiles {
-        let profile = bundle
-            .profiles
-            .get(product.profile_index as usize)
-            .ok_or(CookError::InvalidReference)?;
-        let tile = nav_tile::<V>(TileInput {
-            vertices: product
-                .vertices
-                .iter()
-                .map(|&value| point(crate::slicer::xyz(value)))
-                .collect(),
-            triangles: &product.triangles,
-            areas: &product.areas,
-            costs: product.area_costs,
-            sheets: &product.sheets,
-            faces: &product.logical_faces,
-            profile: profile.profile,
-            clearance: profile.wall_clearance,
-        })?;
+        let tile = cooked_nav_tile::<V, D>(product, &bundle.profiles, Winding::Strict)?;
         let address = (key.island, key.coord);
         if key.variant.0 == 0 {
             packages.insert(address, TilePackage::new(Arc::new(tile)));

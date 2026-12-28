@@ -515,6 +515,14 @@ macro_rules! qualify {
                 retire_remount(&fixture());
             }
             #[test]
+            fn obstacle_with_and_without_dirty_tiles() {
+                products::provisional_obstacle(&fixture());
+            }
+            #[test]
+            fn dormant_world_landing_loses_a_rejected_third_party_candidate() {
+                products::third_party_motion(fixture());
+            }
+            #[test]
             fn full_lifecycle_and_delta() {
                 lifecycle(&fixture());
             }

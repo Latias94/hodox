@@ -132,3 +132,49 @@ fn concave_and_multi_hole_rooms_keep_their_exclusions() {
         &[[2., 1., 3., 6.], [5., 2., 6., 7.]],
     );
 }
+
+#[test]
+fn monotone_but_distorted_cell_widths_are_invalid() {
+    let mut map = Tilemap2d::from_bool_grid(2, 1, 3., &[true; 2], AgentProfile::humanoid_default());
+    map.origin[0] = 2f64.powi(53);
+    assert_eq!(bake_tilemap_2d(&map), Err(BakeError::InvalidSettings));
+}
+
+#[test]
+fn cocircular_square_keeps_its_diagonal_across_zero() {
+    let bake = |offset: f64, order: [usize; 3], rotation: usize, swap: bool| {
+        let mut square = rect(offset, offset, 4., 4.);
+        square.rotate_left(rotation);
+        if swap {
+            square.reverse();
+        }
+        let points = [[5., 0.], [6., 0.], [5., 1.]];
+        let mut triangle = order
+            .map(|i| Point2::new(offset + points[i][0], offset + points[i][1]))
+            .to_vec();
+        if swap {
+            core::mem::swap(&mut square, &mut triangle);
+        }
+        let mut mesh = bake_surface_2d(&RawSurface2d {
+            contour: square,
+            additional_contours: vec![triangle],
+            ..Default::default()
+        })
+        .unwrap();
+        for value in mesh.vertices.iter_mut().flatten() {
+            *value -= offset;
+        }
+        mesh
+    };
+    let expected = bake(0., PERMUTATIONS[0], 0, false);
+    assert_eq!(expected.triangles.len(), 3);
+    for offset in [0., -6.] {
+        for order in PERMUTATIONS {
+            for rotation in 0..4 {
+                for swap in [false, true] {
+                    assert_eq!(bake(offset, order, rotation, swap), expected);
+                }
+            }
+        }
+    }
+}

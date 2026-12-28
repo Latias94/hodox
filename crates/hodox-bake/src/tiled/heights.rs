@@ -15,6 +15,7 @@ impl BorderSamples {
         [lo, hi]: [f64; 2],
         axis: usize,
         c: &Config,
+        origin_y: f64,
     ) -> Self {
         let knots = samples
             .iter()
@@ -25,9 +26,8 @@ impl BorderSamples {
                 let left = cell[0].max(lo) - lo;
                 let right = cell[1].min(hi) - lo;
                 let t = left.midpoint(right) / (hi - lo);
-                let heights = (*sample)?.map(|y| {
-                    f64::from(c.aabb.min.y) + (f64::from(y) - 1.) * f64::from(c.cell_height)
-                });
+                let heights =
+                    (*sample)?.map(|y| origin_y + (f64::from(y) - 1.) * f64::from(c.cell_height));
                 Some((t, heights))
             })
             .collect();

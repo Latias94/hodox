@@ -103,39 +103,21 @@ impl<const D: usize> Wire for CookedTile<D> {
 }
 #[cfg(any(feature = "2d", feature = "3d"))]
 macro_rules! convert_tile {
-    ($d:literal,$point:ty,$nav:ty) => {
+    ($d:literal,$nav:ty) => {
         impl CookedTile<$d> {
             /// Construct an immutable runtime tile with global sheet and face names.
+            /// This direct conversion normalizes winding. Bundle mounting and
+            /// checkpoint restoration require canonical triangle order.
             pub fn to_nav_tile(&self, profiles: &[ProfileProduct]) -> Result<$nav> {
-                let p = profiles
-                    .get(self.profile_index as usize)
-                    .ok_or(CookError::InvalidReference)?;
-                let vertices = self
-                    .vertices
-                    .iter()
-                    .copied()
-                    .map(<$point>::from_array)
-                    .collect::<Vec<_>>();
-                <$nav>::new_with_costs(
-                    vertices,
-                    self.triangles.clone(),
-                    self.areas.clone(),
-                    self.area_costs,
-                    p.profile,
-                    p.wall_clearance,
-                )
-                .and_then(|t| {
-                    t.with_surface_ids(Some(self.sheets.clone()), Some(self.logical_faces.clone()))
-                })
-                .map_err(|_| CookError::InvalidGeometry)
+                crate::bridge::cooked_nav_tile(self, profiles, crate::bridge::Winding::Normalize)
             }
         }
     };
 }
 #[cfg(feature = "2d")]
-convert_tile!(2, verim::DVec2, hodox::NavTile2d);
+convert_tile!(2, hodox::NavTile2d);
 #[cfg(feature = "3d")]
-convert_tile!(3, verim::DVec3, hodox::NavTile3d);
+convert_tile!(3, hodox::NavTile3d);
 
 /// Single owner record in A's directed parameterization.
 #[derive(Clone, Debug, PartialEq)]

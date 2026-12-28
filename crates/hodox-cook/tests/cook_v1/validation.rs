@@ -220,3 +220,18 @@ fn invalid_override_keys_and_labels_fail_during_decode() {
         assert_eq!(SparseDelta::decode(&dl), Err(error));
     }
 }
+
+#[test]
+fn dual_roots_keep_independent_monotonic_group_counters() {
+    let mut root = state();
+    root.meta.next_group = 4;
+    let prior = root.meta;
+    root.provisional.as_mut().unwrap().meta.next_group = prior.next_group + 2;
+    let decoded = PortableCheckpoint::decode(&root.encode().unwrap()).unwrap();
+    assert_eq!(decoded, root);
+    assert_eq!(decoded.meta, prior);
+    let after = decoded.provisional.as_ref().unwrap();
+    assert_eq!(after.meta.topology, prior.topology);
+    assert_eq!(after.meta.next_group, prior.next_group + 2);
+    reject_successor(&root, |c| c.meta.next_group = prior.next_group - 1);
+}

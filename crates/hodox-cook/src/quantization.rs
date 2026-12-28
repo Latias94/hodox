@@ -60,7 +60,10 @@ pub fn validate_quantization_2d(
     policy: QuantizationPolicy,
 ) -> Result<[[f64; 2]; 3], CookError> {
     let [a, b, c] = triangle;
-    let signed = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if !triangle.iter().flatten().all(|x| x.is_finite()) {
+        return Err(CookError::InvalidGeometry);
+    }
+    let signed = crate::orient_2d(triangle);
     if !signed.is_finite() || signed == 0.0 {
         return Err(CookError::InvalidGeometry);
     }
@@ -94,8 +97,10 @@ pub fn validate_quantization_2d(
     let cells = [grid(a)?, grid(b)?, grid(c)?];
     let area = orient2d_i128(cells[0], cells[1], cells[2]).ok_or(CookError::InvalidGeometry)?;
     let result = cells.map(decode);
-    let [a, b, c] = result;
-    let decoded = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if !result.iter().flatten().all(|x| x.is_finite()) {
+        return Err(CookError::InvalidGeometry);
+    }
+    let decoded = crate::orient_2d(result);
     if !decoded.is_finite() {
         return Err(CookError::InvalidGeometry);
     }

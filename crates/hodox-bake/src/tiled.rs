@@ -24,6 +24,7 @@ struct Border {
 }
 #[derive(Default)]
 struct Stitch {
+    origin_y: f64,
     vertices: Vec<Point>,
     faces: Vec<([usize; 3], NavAreaId)>,
     lines: BTreeMap<Line, Vec<Border>>,
@@ -53,12 +54,81 @@ fn range(
     }
     Ok(lo as i32..=hi as i32)
 }
+// Split X before Z to preserve lexicographic tile and source face order.
+// Keep padded contributors in original soup order, including vertical walls.
+fn visit_tiles(
+    grid: TileGridSpec,
+    mesh: &TriMesh,
+    pad: f64,
+    [lo, hi]: [Coord; 2],
+    candidates: &[usize],
+    visit: &mut impl FnMut(Coord, &[usize]) -> Result<(), BakeError>,
+) -> Result<(), BakeError> {
+    let lower = bounds(grid, lo);
+    let upper = bounds(grid, hi);
+    let mut active = false;
+    let mut nearby = Vec::new();
+    for &id in candidates {
+        let points = mesh.indices[id].to_array().map(|i| {
+            let v = mesh.vertices[i as usize];
+            [f64::from(v.x), f64::from(v.z)]
+        });
+        let separated = |axis: usize| {
+            points.iter().all(|p| p[axis] < lower[axis][0] - pad)
+                || points.iter().all(|p| p[axis] > upper[axis][1] + pad)
+        };
+        if (0..2).any(separated) {
+            continue;
+        }
+        nearby.push(id);
+        if !active
+            && mesh.area_types[id].is_walkable()
+            && (0..2).all(|axis| {
+                points.iter().any(|p| p[axis] > lower[axis][0])
+                    && points.iter().any(|p| p[axis] < upper[axis][1])
+            })
+        {
+            // The box axes overlap. For each clockwise edge, its most
+            // interior box corner must also lie strictly to its right.
+            active = (0..3).all(|i| {
+                let a = points[i];
+                let b = points[(i + 1) % 3];
+                let x = if b[1] > a[1] {
+                    upper[0][1]
+                } else {
+                    lower[0][0]
+                };
+                let z = if b[0] < a[0] {
+                    upper[1][1]
+                } else {
+                    lower[1][0]
+                };
+                hodox_cook::orient_2d([a, b, [x, z]]) < 0.
+            });
+        }
+    }
+    if !active {
+        return Ok(());
+    }
+    if lo == hi {
+        return visit(lo, &nearby);
+    }
+    let axis = usize::from(lo[0] == hi[0]);
+    let mut left = hi;
+    let mut right = lo;
+    left[axis] = lo[axis] + (hi[axis].abs_diff(lo[axis]) / 2) as i32;
+    right[axis] = left[axis] + 1;
+    visit_tiles(grid, mesh, pad, [lo, left], &nearby, visit)?;
+    visit_tiles(grid, mesh, pad, [right, hi], &nearby, visit)
+}
+
 // Rebase before rasterization. A tile spans exactly n voxels, with the same
 // resolution and vertical datum for every independent run.
 fn tile_input(
     mesh: &TriMesh,
     config: &Config,
     box_: [[f64; 2]; 2],
+    nearby: &[usize],
 ) -> Result<(TriMesh, Config), BakeError> {
     let mut c = config.clone();
     let pad = f32::from(c.border_size) * c.cell_size;
@@ -81,18 +151,11 @@ fn tile_input(
         }
     }
     let mut local = TriMesh::default();
-    for (tri, &area) in mesh.indices.iter().zip(&mesh.area_types) {
-        let mut points = tri.to_array().map(|id| mesh.vertices[id as usize]);
-        if (0..2).any(|i| {
-            points
-                .iter()
-                .all(|p| f64::from(p[2 * i]) < box_[i][0] - f64::from(pad))
-                || points
-                    .iter()
-                    .all(|p| f64::from(p[2 * i]) > box_[i][1] + f64::from(pad))
-        }) {
-            continue;
-        }
+    for &id in nearby {
+        let area = mesh.area_types[id];
+        let mut points = mesh.indices[id]
+            .to_array()
+            .map(|id| mesh.vertices[id as usize]);
         let base = local.vertices.len() as u32;
         for p in &mut points {
             p.x = local_axis(p.x, 0)?;
@@ -182,7 +245,7 @@ impl Stitch {
                             let x = limits[1 - axis][0]
                                 + (f64::from(offset) + 0.5) * grid.tile_size / f64::from(n);
                             let y = lerp(a, b, u, x.clamp(a[u].min(b[u]), a[u].max(b[u])))[1];
-                            witness(h, axis, upper, offset, y)
+                            witness(h, axis, upper, offset, y - self.origin_y)
                         })
                         .collect();
                     self.lines.entry(line).or_default().push(Border {
@@ -259,8 +322,14 @@ impl Stitch {
                         let signature = (index, samples);
                         if let Some((other, opposite)) = spans.remove(&signature) {
                             if opposite != edge.upper {
-                                let profile =
-                                    BorderSamples::capture(samples, &planes[i..=j], [lo, x], k, c);
+                                let profile = BorderSamples::capture(
+                                    samples,
+                                    &planes[i..=j],
+                                    [lo, x],
+                                    k,
+                                    c,
+                                    self.origin_y,
+                                );
                                 joins.push(([prev, next], other, profile))
                             }
                         } else {
@@ -416,7 +485,7 @@ pub fn bake_tiled_3d_to_bundle(
     settings: &Bake3dSettings,
     grid: TileGridSpec,
 ) -> Result<CookedBundle3d, BakeError> {
-    let (mesh, mut c) = prepare(input, settings)?;
+    let (mesh, mut c, origin_y) = prepare(input, settings)?;
     let xs = range(grid, &c, 0)?;
     let zs = range(grid, &c, 1)?;
     let n = (grid.tile_size / f64::from(c.cell_size)).round();
@@ -437,57 +506,58 @@ pub fn bake_tiled_3d_to_bundle(
         return Err(BakeError::InvalidSettings);
     }
     c.border_size = c.walkable_radius + 3;
-    let mut stitched = Stitch::default();
-    for x in xs {
-        for z in zs.clone() {
-            let coord = [x, z];
-            let limits = bounds(grid, coord);
-            if limits
-                .iter()
-                .any(|b| !b[0].is_finite() || !b[1].is_finite() || b[0] >= b[1])
-            {
-                return Err(BakeError::InvalidSettings);
-            }
-            let (local, config) = tile_input(&mesh, &c, limits)?;
-            if local.indices.is_empty() {
-                continue;
-            }
-            let (compact, faces) = pipeline(&local, &config)?;
-            if faces.is_empty() {
-                continue;
-            }
-            if compact.width != c.tile_size + 2 * c.border_size || compact.height != compact.width {
-                return Err(BakeError::InvalidSettings);
-            }
-            let mut tile = SurfaceBuilder::default();
-            let side = f64::from(c.cell_size * f32::from(c.tile_size));
-            for mut face in faces {
-                for p in &mut face.points {
-                    for (axis, limit) in limits.iter().enumerate() {
-                        let value = p[axis * 2];
-                        p[axis * 2] = if value <= 0. {
-                            limit[0]
-                        } else if value >= side {
-                            limit[1]
-                        } else {
-                            // Original contour vertices come from integer voxel
-                            // coordinates. Recover those exact knots without
-                            // snapping off-grid detail samples by tolerance.
-                            let index = (value / f64::from(c.cell_size)).round();
-                            let offset = if f64::from(index as f32 * c.cell_size) == value {
-                                index * (grid.tile_size / n)
-                            } else {
-                                grid.tile_size * (value / side)
-                            };
-                            (limit[0] + offset).min(limit[1])
-                        };
-                    }
-                }
-                tile.add(face, settings.profile)?;
-            }
-            stitched.append(grid, coord, tile, &compact);
+    let mut stitched = Stitch {
+        origin_y,
+        ..Default::default()
+    };
+    let region = [[*xs.start(), *zs.start()], [*xs.end(), *zs.end()]];
+    let pad = f64::from(f32::from(c.border_size) * c.cell_size);
+    let ids: Vec<_> = (0..mesh.indices.len()).collect();
+    visit_tiles(grid, &mesh, pad, region, &ids, &mut |coord, nearby| {
+        let limits = bounds(grid, coord);
+        if limits
+            .iter()
+            .any(|b| !b[0].is_finite() || !b[1].is_finite() || b[0] >= b[1])
+        {
+            return Err(BakeError::InvalidSettings);
         }
-    }
+        let (local, config) = tile_input(&mesh, &c, limits, nearby)?;
+        let (compact, faces) = pipeline(&local, &config, origin_y)?;
+        if faces.is_empty() {
+            return Ok(());
+        }
+        if compact.width != c.tile_size + 2 * c.border_size || compact.height != compact.width {
+            return Err(BakeError::InvalidSettings);
+        }
+        let mut tile = SurfaceBuilder::default();
+        let side = f64::from(c.cell_size * f32::from(c.tile_size));
+        for mut face in faces {
+            for p in &mut face.points {
+                for (axis, limit) in limits.iter().enumerate() {
+                    let value = p[axis * 2];
+                    p[axis * 2] = if value <= 0. {
+                        limit[0]
+                    } else if value >= side {
+                        limit[1]
+                    } else {
+                        // Original contour vertices come from integer voxel
+                        // coordinates. Recover those exact knots without
+                        // snapping off-grid detail samples by tolerance.
+                        let index = (value / f64::from(c.cell_size)).round();
+                        let offset = if f64::from(index as f32 * c.cell_size) == value {
+                            index * (grid.tile_size / n)
+                        } else {
+                            grid.tile_size * (value / side)
+                        };
+                        (limit[0] + offset).min(limit[1])
+                    };
+                }
+            }
+            tile.add(face, settings.profile)?;
+        }
+        stitched.append(grid, coord, tile, &compact);
+        Ok(())
+    })?;
     stitched.finish(grid, &c, settings)
 }
 

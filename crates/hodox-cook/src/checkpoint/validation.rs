@@ -297,6 +297,8 @@ impl PortableCheckpoint {
         if self.meta.admission == next.meta.admission && !self.policies().eq(next.policies()) {
             return Err(CookError::NonCanonical);
         }
+        // Obstacles outside resident surfaces can change the registry without
+        // changing topology. Masks and pending work must still match exactly.
         if self.meta.topology == next.meta.topology
             && (self.meta.connectivity_complete != next.meta.connectivity_complete
                 || self.tiles != next.tiles
@@ -304,7 +306,6 @@ impl PortableCheckpoint {
                 || self.face_masks != next.face_masks
                 || self.seam_masks != next.seam_masks
                 || self.dirty_queue != next.dirty_queue
-                || self.obstacles != next.obstacles
                 || self.retired_islands != next.retired_islands
                 || !self
                     .islands
@@ -330,6 +331,11 @@ impl PortableCheckpoint {
             return false;
         }
         let pose = |island: &PortableIsland| (island.translation, island.yaw_rad);
+        let island_moved = self.islands.iter().any(|(id, prior)| {
+            next.islands
+                .get(id)
+                .is_some_and(|after| pose(prior) != pose(after))
+        });
         let moved = |face: SurfaceKey| {
             self.islands.get(&face.island).map(pose) != next.islands.get(&face.island).map(pose)
         };
@@ -345,10 +351,25 @@ impl PortableCheckpoint {
             };
             // Pose-only motion may resnap a world anchor or move a pinned
             // endpoint. The runtime verifies the resulting snaps on restore.
-            if old.desc != new.desc
-                || old.anchors != new.anchors
-                || !old.faces.into_iter().chain(new.faces).any(moved)
-            {
+            if old.desc != new.desc || old.anchors != new.anchors {
+                return false;
+            }
+            // A dormant world anchor can lose a rejected snap candidate
+            // when an island outside both saved endpoint pairs moves away.
+            // WaitingForDestination records repeat the snapped departure.
+            let refresh = a.dormant
+                && island_moved
+                && if b.dormant {
+                    matches!(new.anchors[1], PortableAnchor::World(_))
+                        && new.faces[0] == new.faces[1]
+                        && new.points[0] == new.points[1]
+                        && new.local_points[0] == new.local_points[1]
+                } else {
+                    new.anchors
+                        .iter()
+                        .any(|anchor| matches!(anchor, PortableAnchor::World(_)))
+                };
+            if !refresh && !old.faces.into_iter().chain(new.faces).any(moved) {
                 return false;
             }
         }
