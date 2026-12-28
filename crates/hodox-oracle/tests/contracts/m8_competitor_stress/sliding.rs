@@ -225,3 +225,314 @@ fn recast_377_a_closed_span_stays_closed_on_reentry() {
         Clear
     );
 }
+
+#[test]
+fn exact_seam_threshold_is_inclusive_only_on_the_open_side() {
+    let _guard = DeterministicFpGuard::enter();
+    for (interval, closed) in [
+        ([0.5, 1.], 0.5f64.next_down()),
+        ([0., 0.5], 0.5f64.next_up()),
+    ] {
+        let mut w = NavWorld2d::new();
+        let mut tx = w.begin_transaction();
+        tx.mount_tile(A, tile(square(0.), QUAD));
+        tx.mount_tile(B, tile(square(1.), QUAD));
+        tx.register_seam(seam(0., interval));
+        w.commit(tx).unwrap();
+        let view = w.view();
+        let q = view.query();
+        // The midpoint rounds onto the threshold from the closed side.
+        let a = DVec2::new(0.5, closed);
+        let b = DVec2::new(1.5, 0.5);
+        let stats = allocation_counter::measure(|| {
+            for (from, to) in [(a, b), (b, a)] {
+                let ray = q.nav_raycast(from, to, FILTER);
+                assert_eq!((ray.outcome, ray.t), (Hit, 0.5));
+                let exact = q.nav_raycast(DVec2::new(from.x, 0.5), DVec2::new(to.x, 0.5), FILTER);
+                assert_eq!(exact.outcome, Clear);
+            }
+        });
+        assert_eq!(stats.count_total, 0);
+    }
+}
+
+#[test]
+fn one_ulp_face_keeps_contact_identity_and_a_reusable_position() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut w = NavWorld2d::new();
+    let mut tx = w.begin_transaction();
+    tx.mount_tile(A, tile(square(0.), QUAD));
+    let from = DVec2::new(1f64.next_up(), 0.5);
+    tx.mount_tile(B, tile([DVec2::X, from, DVec2::ONE], [[0, 1, 2]]));
+    w.commit(tx).unwrap();
+    let view = w.view();
+    let q = view.query();
+    let key = q.nearest_surface(from, DVec2::ZERO, FILTER).unwrap().key;
+    let end = DVec2::splat(0.5);
+    let hit = q.nav_raycast_from(SurfaceLocation2d { key, point: from }, end, FILTER);
+    assert_eq!(
+        (hit.outcome, hit.last, hit.position),
+        (Hit, Some(key), DVec2::new(1., 0.5))
+    );
+    let contact = SurfaceLocation {
+        key,
+        point: hit.position,
+    };
+    assert_eq!(q.validate_location(contact, FILTER), Some(contact));
+    assert_eq!(q.nav_raycast_from(contact, end, FILTER).outcome, Hit);
+    let retry = q.nav_raycast(from, end, FILTER);
+    assert_eq!(
+        (retry.outcome, retry.last, retry.position),
+        (Hit, Some(key), from)
+    );
+    assert_eq!(q.nav_raycast(retry.position, end, FILTER).last, Some(key));
+}
+
+#[test]
+fn overlapping_faces_have_independent_locations_and_routes() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut w = NavWorld2d::new();
+    let mut tx = w.begin_transaction();
+    for (key, l) in [(A, 2.), (B, 4.)] {
+        tx.mount_tile(
+            key,
+            tile([DVec2::ZERO, DVec2::X * l, DVec2::Y * l], [[0, 1, 2]]),
+        );
+    }
+    w.commit(tx).unwrap();
+    let view = w.view();
+    let q = view.query();
+    let point = DVec2::splat(0.25);
+    let outer = DVec2::new(3., 0.25);
+    let [small, large] = [point, outer].map(|p| SurfaceLocation {
+        key: q.nearest_surface(p, DVec2::ZERO, FILTER).unwrap().key,
+        point,
+    });
+    assert_eq!(q.nav_raycast_from(small, outer, FILTER).outcome, Hit);
+    let goal = SurfaceLocation {
+        point: outer,
+        ..large
+    };
+    let mut scratch = QueryScratch::with_capacity(32, 16);
+    let mut out = PathOutput2d::with_capacity(16);
+    let stats = allocation_counter::measure(|| {
+        assert_eq!(q.nav_raycast_from(large, outer, FILTER).outcome, Clear);
+        assert_eq!(
+            q.find_path_from(large, goal, FILTER, WORK, &mut scratch, &mut out),
+            SearchOutcome::Complete
+        );
+        assert_eq!(
+            q.find_path_from(small, goal, FILTER, WORK, &mut scratch, &mut out),
+            SearchOutcome::Unreachable
+        );
+        let ray = q.nav_raycast(outer, point, FILTER);
+        assert_eq!(ray.last, Some(large.key));
+        assert_eq!(
+            q.nav_raycast(ray.position, outer, FILTER).last,
+            Some(large.key)
+        );
+    });
+    assert_eq!(stats.count_total, 0);
+    for i in 0..5 {
+        let mut invalid = small;
+        match i {
+            0 => invalid.key.face.0 = 1 << 32,
+            1 => invalid.key.sheet.0 += 1,
+            2 => invalid.key.incarnation.0 += 1,
+            3 => invalid.key.tile = TileCoord(99, 0),
+            _ => invalid.point = outer,
+        }
+        assert!(q.validate_location(invalid, FILTER).is_none());
+        assert_eq!(
+            q.nav_raycast_from(invalid, outer, FILTER).outcome,
+            NavRaycastOutcome::NoSurface
+        );
+        assert_eq!(
+            q.find_path_from(large, invalid, FILTER, WORK, &mut scratch, &mut out),
+            SearchOutcome::Unknown
+        );
+        assert!(out.steps.is_empty());
+    }
+}
+
+#[test]
+fn nearest_repairs_inside_both_the_triangle_and_clipped_box() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut w = NavWorld2d::new();
+    let mut tx = w.begin_transaction();
+    tx.mount_tile(
+        A,
+        tile([DVec2::ZERO, DVec2::X * 5., DVec2::Y * 3.], [[0, 1, 2]]),
+    );
+    w.commit(tx).unwrap();
+    let v = w.view();
+    let q = v.query();
+    for (x, e) in [(2., DVec2::splat(10.)), (1., DVec2::new(0., 3.))] {
+        let p = DVec2::new(x, 3.);
+        let hit = q.nearest_surface(p, e, FILTER).unwrap();
+        let d = (hit.point - p).abs();
+        assert!(d.x <= e.x && d.y <= e.y);
+        assert!(q.nearest_surface(hit.point, DVec2::ZERO, FILTER).is_some());
+        assert!((3. * hit.point.x + 5. * hit.point.y - 15.).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn tiny_and_large_faces_preserve_hit_fraction_normal_and_elevation() {
+    let _guard = DeterministicFpGuard::enter();
+    let ramp = tile(
+        [
+            DVec3::Y,
+            DVec3::new(5., 1f64.next_up(), 0.),
+            DVec3::new(0., 1., 3.),
+        ],
+        [[0, 1, 2]],
+    );
+    assert_eq!(ramp.height_at(0, 0.1, 0.5), Some(1.));
+    for l in [2f64.powi(-550), 1e154] {
+        let t = tile(
+            [DVec3::ZERO, DVec3::new(l, l / 2., 0.), DVec3::Z * l],
+            [[0, 1, 2]],
+        );
+        assert_eq!(t.height_at(0, l / 4., l / 4.), Some(l / 8.));
+        let mut w = NavWorld3d::new();
+        let mut tx = w.begin_transaction();
+        tx.mount_tile(A, t);
+        w.commit(tx).unwrap();
+        let view = w.view();
+        let q = view.query();
+        let ray = q.nav_raycast(DVec3::ZERO, DVec3::new(l, 0., l), FILTER);
+        assert_eq!((ray.outcome, ray.t), (Hit, 0.5));
+        assert!(ray.normal.is_finite() && (ray.normal.length() - 1.).abs() < 1e-15);
+        assert!(
+            q.nearest_surface(ray.position, DVec3::ZERO, FILTER)
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn transforms_keep_vertical_error_out_of_wall_tests_and_expand_the_broad_phase() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut w = NavWorld3d::new();
+    let mut tx = w.begin_transaction();
+    let ship = IslandId(9);
+    let pose = IslandPose3d::new(DVec3::Y * 2f64.powi(48), 0.).unwrap();
+    tx.mount_island(ship, pose);
+    tx.mount_tile_on_island(
+        ship,
+        A,
+        tile([DVec3::ZERO, DVec3::X, DVec3::Z], [[0, 1, 2]]),
+    );
+    w.commit(tx).unwrap();
+    let a = DVec3::new(0.25, 0., 0.25);
+    let b = DVec3::new(1.5, 0., 0.25);
+    let v = w.view();
+    let q = v.query();
+    let ray = q.nav_raycast(pose.local_to_world(a), pose.local_to_world(b), FILTER);
+    assert_eq!(ray.outcome, Hit);
+    let local = SurfaceLocation3d {
+        key: ray.last.unwrap(),
+        point: a,
+    };
+    assert_eq!(
+        q.nav_raycast_from_on_island(ship, local, b, FILTER).outcome,
+        Hit
+    );
+    assert_eq!(
+        q.nav_raycast_from_on_island(IslandId(0), local, b, FILTER)
+            .outcome,
+        NavRaycastOutcome::NoSurface
+    );
+    let pose = IslandPose3d::new(DVec3::X * 2f64.powi(24), 0.).unwrap();
+    let mut tx = w.begin_transaction();
+    tx.set_island_pose(ship, pose);
+    let left = DVec3::X * 0.2;
+    tx.mount_tile_on_island(
+        ship,
+        A,
+        tile([left, DVec3::X, left + DVec3::Z], [[0, 1, 2]]),
+    );
+    w.commit(tx).unwrap();
+    let p = pose.local_to_world(left + DVec3::Z * 0.5);
+    let mut walls = [NavWallSegment3d::default(); 3];
+    assert_eq!(
+        w.view()
+            .query()
+            .collect_wall_segments(p, p, FILTER, &mut walls),
+        Ok(1)
+    );
+    let wall = &walls[0];
+    let rebased = wall.try_rebase_f32(p).unwrap();
+    assert_eq!(rebased.clearance, SOLID);
+    assert_eq!(rebased.height_span, [0.; 2]);
+    assert!(wall.try_rebase_f32(DVec3::Z * 1e12).is_none());
+    assert!(wall.try_rebase_f32(DVec3::Y * 1e100).is_none());
+}
+
+#[test]
+fn enormous_offsets_and_overflowing_edge_differences_keep_finite_contacts() {
+    let _guard = DeterministicFpGuard::enter();
+    let x = f64::MAX / 2.;
+    let step = (x.next_up() - x) * 16.;
+    let mut w = NavWorld2d::new();
+    let mut tx = w.begin_transaction();
+    for (key, sign) in [(A, -1.), (B, 1.)] {
+        tx.mount_tile(
+            key,
+            tile(
+                [
+                    DVec2::new(x, 0.),
+                    DVec2::new(x + sign * step, 0.),
+                    DVec2::new(x, 1.),
+                ],
+                [[0, 1, 2]],
+            ),
+        );
+    }
+    w.commit(tx).unwrap();
+    let view = w.view();
+    let q = view.query();
+    let ray = q.nav_raycast(
+        DVec2::new(x + step / 2., 0.25),
+        DVec2::new(x - step, 0.25),
+        FILTER,
+    );
+    assert_eq!(ray.outcome, Hit);
+    assert_eq!(ray.position.x, x.next_up());
+    assert_eq!(
+        q.nearest_surface(ray.position, DVec2::ZERO, FILTER)
+            .unwrap()
+            .key
+            .tile,
+        B
+    );
+    let mut w = NavWorld2d::new();
+    let mut tx = w.begin_transaction();
+    tx.mount_tile(
+        A,
+        tile(
+            [
+                DVec2::new(-f64::MAX, 0.),
+                DVec2::new(f64::MAX, 0.),
+                DVec2::new(0., 0.25),
+            ],
+            [[0, 1, 2]],
+        ),
+    );
+    w.commit(tx).unwrap();
+    let v = w.view();
+    let q = v.query();
+    let p = DVec2::new(0., -0.125);
+    let ray = q.nav_raycast(-p, p, FILTER);
+    assert_eq!(
+        (ray.outcome, ray.position, ray.normal),
+        (Hit, DVec2::ZERO, -DVec2::Y)
+    );
+    assert_eq!(
+        q.nearest_surface(p, DVec2::new(f64::MAX, 1.), FILTER)
+            .unwrap()
+            .point,
+        DVec2::ZERO
+    );
+}

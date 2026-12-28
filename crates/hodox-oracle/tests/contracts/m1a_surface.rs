@@ -482,3 +482,51 @@ fn spatial_steps_respect_both_geometry_and_the_canonical_profile() {
 
 mod audit;
 mod replay;
+
+#[test]
+fn explicit_locations_resolve_full_width_ids_and_enforce_admission() {
+    let _guard = verim::fp_guard::DeterministicFpGuard::enter();
+    let tile = Arc::new(
+        NavTile3d::from_triangles(floor(0., 0.), TRIS, profile(), SolidBoundary)
+            .unwrap()
+            .with_surface_ids(
+                Some(vec![SurfaceSheetId(42); 2]),
+                Some(vec![LogicalFaceId(1 << 40), LogicalFaceId(1)]),
+            )
+            .unwrap(),
+    );
+    let mut world = NavWorld3d::new();
+    let mut tx = world.begin_transaction();
+    tx.mount_tile(A, tile.clone());
+    world.commit(tx).unwrap();
+    let view = world.view();
+    let q = view.query();
+    let p = Q::new(0.75, 0., 0.25);
+    let key = q.nearest_surface(p, Q::ZERO, filter()).unwrap().key;
+    assert_eq!(key.face, LogicalFaceId(1 << 40));
+    assert_eq!(tile.resolve_face(key), Some(0));
+    assert_eq!(
+        tile.resolve_face(SurfaceKey {
+            face: LogicalFaceId(0),
+            ..key
+        }),
+        None
+    );
+    let location = SurfaceLocation3d {
+        key,
+        point: p + Q::Y * profile().max_climb(),
+    };
+    assert_eq!(q.validate_location(location, filter()).unwrap().point, p);
+    let too_high = SurfaceLocation {
+        key,
+        point: p + Q::Y * profile().max_climb().next_up(),
+    };
+    assert_eq!(q.nav_raycast_from(too_high, p, filter()).outcome, NoSurface);
+    for denied in [
+        NavQueryFilter::new(profile(), NavAreaMask::EMPTY),
+        NavQueryFilter::all(AgentProfile::humanoid_default()),
+    ] {
+        assert_eq!(q.validate_location(location, denied), None);
+        assert_eq!(q.nav_raycast_from(location, p, denied).outcome, NoSurface);
+    }
+}

@@ -85,7 +85,7 @@ impl<V: SurfacePoint> IslandPose<V> {
     }
     fn rotate(self, v: DVec3, inverse: bool) -> V {
         let (mut s, c) = rotation(wrap(self.yaw_rad));
-        if inverse != (V::from_xyz(DVec3::Y).xyz().y != 0.) {
+        if inverse != V::HAS_ELEVATION {
             s = -s;
         }
         canonical_point(V::from_xyz(DVec3::new(
@@ -118,16 +118,28 @@ impl<V: SurfacePoint> IslandPose<V> {
     // defect, two rounded translations and both dot products. The factor
     // 16 covers rounding of the norm, conversion to an infinity norm and
     // second-order terms. Scale before adding to avoid overflow.
-    pub(crate) fn roundtrip_error_bound(self, world_point: V) -> f64 {
+    pub(crate) fn roundtrip_error_bound(self, world_point: V) -> (f64, f64) {
         let t = self.translation.xyz();
-        if t == DVec3::ZERO && self.yaw_rad == 0. {
-            return 0.;
-        }
         let w = world_point.xyz();
+        let vertical = if t.y == 0. {
+            0.
+        } else {
+            let f = 2. * f64::EPSILON;
+            f * t.y.abs() + f * w.y.abs() + f * (w.y - t.y).abs() + 2. * f64::from_bits(1)
+        };
+        if t.x == 0. && t.z == 0. && self.yaw_rad == 0. {
+            return (0., vertical);
+        }
         let (s, c) = rotation(self.yaw_rad);
         let factor = 16. * f64::EPSILON + (s * s + c * c - 1.).abs() * 2.;
-        let norm = |v: DVec3| v.x.abs().max(v.y.abs()).max(v.z.abs());
-        factor * norm(t) + factor * norm(w) + factor * norm(w - t) + 16. * f64::from_bits(1)
+        let norm = |v: DVec3| v.x.abs().max(v.z.abs());
+        let horizontal =
+            factor * norm(t) + factor * norm(w) + factor * norm(w - t) + 16. * f64::from_bits(1);
+        (horizontal, vertical)
+    }
+    pub(crate) fn roundtrip_extents(self, point: V) -> DVec3 {
+        let (h, v) = self.roundtrip_error_bound(point);
+        DVec3::new(h, v, h)
     }
     pub(crate) fn local_extents(self, e: DVec3) -> DVec3 {
         let (s, c) = rotation(self.yaw_rad);

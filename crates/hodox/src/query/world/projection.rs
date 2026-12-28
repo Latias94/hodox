@@ -1,7 +1,25 @@
 use super::*;
-use crate::math::orient;
+use crate::math::{
+    distance_cmp, flat, interpolate, orient, plane_foot, project_segment, safe_ratio,
+};
 use core::borrow::Borrow;
 use verim::{DVec2, DVec3};
+
+/// A point on a specific logical face. Use world coordinates unless the
+/// query explicitly takes an island-local frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceLocation<V> {
+    /// Persistent topological identity, including the island occupant.
+    pub key: SurfaceKey,
+    /// Position in the query frame.
+    pub point: V,
+}
+/// Planar surface location.
+#[cfg(feature = "2d")]
+pub type SurfaceLocation2d = SurfaceLocation<DVec2>;
+/// Spatial surface location.
+#[cfg(feature = "3d")]
+pub type SurfaceLocation3d = SurfaceLocation<DVec3>;
 
 /// Closest admitted point in absolute world coordinates.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +46,7 @@ pub(super) struct Anchor<V> {
     pub key: SurfaceKey,
     pub point: V,
     pub distance_squared: f64,
+    pub offset: DVec3,
     pub slot: u32,
     pub face: u32,
     area: NavAreaId,
@@ -47,9 +66,14 @@ fn inside(p: DVec3, tri: [DVec3; 3]) -> bool {
 // A rounded convex combination can lie outside a sliver. Test every edge
 // with the same predicate as admission, without widening the face.
 pub(super) fn inward(p: DVec2, tri: [DVec2; 3]) -> impl Iterator<Item = DVec2> {
-    let center = (tri[0] + tri[1] + tri[2]) / 3.;
+    let [a, b, c] = tri;
+    let mean = |a: DVec2, b: DVec2, c: DVec2| a + ((b - a) + (c - a)) / 3.;
+    let mut center = mean(a, b, c);
+    if !center.is_finite() {
+        center = mean(a * 0.25, b * 0.25, c * 0.25) * 4.;
+    }
     core::iter::successors(Some(f64::EPSILON), |&t| (t < 1.).then_some(t * 4.))
-        .map(move |t| p * (1. - t) + center * t)
+        .map(move |t| horizontal(interpolate(flat(p), flat(center), t)))
         .filter(move |&q| inside_2d(q, tri))
 }
 
@@ -57,18 +81,8 @@ fn edge_foot(p: DVec2, mut a: DVec2, mut b: DVec2) -> DVec2 {
     if b.to_array() < a.to_array() {
         core::mem::swap(&mut a, &mut b);
     }
-    let d = b - a;
-    let squared = d.dot(d);
-    let t = if squared.is_normal() {
-        (p - a).dot(d) / squared
-    } else {
-        // A finite edge can have an unrepresentable squared length.
-        let scale = d.x.abs().max(d.y.abs());
-        let unit = d / scale;
-        ((p - a) / scale).dot(unit) / unit.dot(unit)
-    }
-    .clamp(0., 1.);
-    a * (1. - t) + b * t
+    let t = project_segment(flat(p), flat(a), flat(b)).clamp(0., 1.);
+    horizontal(interpolate(flat(a), flat(b), t))
 }
 
 fn repair(q: DVec2, tri: [DVec2; 3], side: usize) -> DVec2 {
@@ -79,7 +93,7 @@ fn repair(q: DVec2, tri: [DVec2; 3], side: usize) -> DVec2 {
     inward(q, tri).next().unwrap_or_else(|| {
         let a = tri[side];
         let b = tri[(side + 1) % 3];
-        if (q - a).length_squared() <= (q - b).length_squared() {
+        if distance_cmp(flat(q - a), flat(q - b)).is_le() {
             a
         } else {
             b
@@ -98,6 +112,13 @@ pub(super) fn on_face(p: DVec2, tri: [DVec2; 3], wall: Option<usize>) -> DVec2 {
     });
     repair(edge_foot(p, tri[i], tri[(i + 1) % 3]), tri, i)
 }
+pub(super) fn lift<V: SurfacePoint>(tile: &NavTile<V>, face: u32, p: DVec2) -> DVec3 {
+    let p = on_face(p, tile.points(face).map(V::plane), None);
+    let y = tile
+        .height_at(face, p.x, p.y)
+        .expect("finite height on a validated face");
+    DVec3::new(p.x, y, p.y)
+}
 fn contains(lo: DVec3, hi: DVec3, p: DVec3) -> bool {
     p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z
 }
@@ -107,9 +128,10 @@ fn contains(lo: DVec3, hi: DVec3, p: DVec3) -> bool {
 pub(super) fn closest(p: DVec3, tri: [DVec3; 3], n: DVec3, lo: DVec3, hi: DVec3) -> Option<DVec3> {
     let [a, b, c] = tri;
     if a.y == b.y && b.y == c.y && inside(p, tri) {
-        return Some(DVec3::new(p.x, a.y, p.z));
+        let q = DVec3::new(p.x, a.y, p.z);
+        return contains(lo, hi, q).then_some(q);
     }
-    let mut foot = p - n * ((p - a).dot(n) / n.dot(n));
+    let mut foot = plane_foot(p, a, n);
     if foot.is_finite() && inside(foot, tri) {
         foot.y = elevation(tri, horizontal(foot));
         if contains(lo, hi, foot) {
@@ -117,8 +139,14 @@ pub(super) fn closest(p: DVec3, tri: [DVec3; 3], n: DVec3, lo: DVec3, hi: DVec3)
         }
     }
     let (poly, len) = clip_box(tri, lo, hi)?;
-    let mut result = poly[0];
-    let mut best = f64::INFINITY;
+    let mut result = None;
+    let lift = |q: DVec3| {
+        if !inside(q, tri) {
+            return None;
+        }
+        let q = DVec3::new(q.x, elevation(tri, horizontal(q)), q.z);
+        contains(lo, hi, q).then_some(q)
+    };
     for i in 0..len {
         let mut a = poly[i];
         let mut b = poly[(i + 1) % len];
@@ -126,22 +154,31 @@ pub(super) fn closest(p: DVec3, tri: [DVec3; 3], n: DVec3, lo: DVec3, hi: DVec3)
         if b.to_array() < a.to_array() {
             core::mem::swap(&mut a, &mut b);
         }
-        let d = b - a;
-        let t = (p - a).dot(d) / d.dot(d);
-        let q = if t >= 1. {
-            b
-        } else if t > 0. {
-            a + d * t
-        } else {
-            a
+        let t = project_segment(p, a, b).clamp(0., 1.);
+        let q = interpolate(a, b, t);
+        let mut consider = |v| {
+            if result.is_none_or(|old| distance_cmp(v - p, old - p).is_lt()) {
+                result = Some(v);
+            }
         };
-        let distance = (q - p).dot(q - p);
-        if distance < best {
-            result = q;
-            best = distance;
+        if let Some(v) = lift(q) {
+            consider(v);
+            continue;
+        }
+        // Move toward clipped vertices, preserving singleton box axes. A
+        // rounded clip vertex can itself fall just outside the triangle.
+        for &target in &poly[..len] {
+            let mut step = f64::EPSILON;
+            while step <= 1. {
+                if let Some(v) = lift(interpolate(q, target, step)) {
+                    consider(v);
+                    break;
+                }
+                step *= 4.;
+            }
         }
     }
-    Some(result)
+    result
 }
 
 // Construct coordinates only for closest-point queries, never safety decisions.
@@ -159,7 +196,15 @@ fn clip_box(tri: [DVec3; 3], lo: DVec3, hi: DVec3) -> Option<([DVec3; 9], usize)
                 let a = prev.to_array()[axis] - bound;
                 let b = next.to_array()[axis] - bound;
                 if (a < 0. && b > 0.) || (a > 0. && b < 0.) {
-                    let mut q = (prev + (next - prev) * (a / (a - b))).to_array();
+                    let t = if a.is_finite() && b.is_finite() {
+                        safe_ratio(a, b)
+                    } else {
+                        safe_ratio(
+                            prev.to_array()[axis] * 0.5 - bound * 0.5,
+                            next.to_array()[axis] * 0.5 - bound * 0.5,
+                        )
+                    };
+                    let mut q = interpolate(prev, next, t).to_array();
                     q[axis] = bound;
                     poly[len] = DVec3::from_array(q);
                     len += 1;
@@ -188,13 +233,13 @@ pub(super) fn horizontal_foot(p: DVec2, tri: [DVec2; 3], error: f64) -> Option<D
         return None;
     }
     let mut best = None;
-    let mut distance = f64::INFINITY;
+    let mut distance = DVec3::splat(f64::INFINITY);
     for i in 0..3 {
         let q = edge_foot(p, tri[i], tri[(i + 1) % 3]);
         let v = q - p;
-        if v.x.abs().max(v.y.abs()) <= error && v.dot(v) < distance {
+        if v.x.abs().max(v.y.abs()) <= error && distance_cmp(flat(v), distance).is_lt() {
             best = Some((q, i));
-            distance = v.dot(v);
+            distance = flat(v);
         }
     }
     let (q, i) = best?;
@@ -223,14 +268,14 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             local,
             |id| {
                 let (pose, p, extent, error) = if local.is_some() {
-                    (IslandPose::default(), input, e, 0.)
+                    (IslandPose::default(), input, e, DVec3::ZERO)
                 } else {
                     let pose = self.frame(id);
-                    let error = pose.roundtrip_error_bound(point);
+                    let error = pose.roundtrip_extents(point);
                     (
                         pose,
                         pose.world_to_local(point).xyz(),
-                        pose.local_extents(e) + DVec3::splat(error),
+                        pose.local_extents(e) + error,
                         error,
                     )
                 };
@@ -254,7 +299,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     // A singleton box must reproduce the ray's lift exactly.
                     // Orthogonal projection can round even an on-plane point away.
                     let candidate = if vertical || e == DVec3::ZERO {
-                        horizontal_foot(horizontal(p), tri.map(horizontal), error).and_then(|q| {
+                        horizontal_foot(horizontal(p), tri.map(horizontal), error.x).and_then(|q| {
                             tile.height_at(face, q.x, q.y)
                                 .map(|y| DVec3::new(q.x, y, q.y))
                         })
@@ -265,12 +310,8 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                         // enclosing local AABB alone would admit corners outside it.
                         let rotate = |v| pose.local_dir_to_world(V::from_xyz(v)).xyz();
                         let n = tile.normal(face);
-                        let normal = if V::from_xyz(DVec3::Y).xyz().y == 0. {
-                            n
-                        } else {
-                            rotate(n)
-                        };
-                        let expanded = e + DVec3::splat(error);
+                        let normal = if !V::HAS_ELEVATION { n } else { rotate(n) };
+                        let expanded = e + error;
                         closest(
                             DVec3::ZERO,
                             tri.map(|x| rotate(x - p)),
@@ -279,7 +320,13 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                             expanded,
                         )
                         .filter(|&q| contains(-expanded, expanded, q))
-                        .map(|q| p + pose.world_dir_to_local(V::from_xyz(q)).xyz())
+                        .and_then(|q| {
+                            let local = p + pose.world_dir_to_local(V::from_xyz(q)).xyz();
+                            let xz = on_face(horizontal(local), tri.map(horizontal), None);
+                            let y = tile.height_at(face, xz.x, xz.y)?;
+                            let lifted = DVec3::new(xz.x, y, xz.y);
+                            contains(-expanded, expanded, rotate(lifted - p)).then_some(lifted)
+                        })
                     };
                     let Some(q) = candidate.filter(|&q| contains(lo, hi, q)) else {
                         return;
@@ -289,12 +336,15 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                         f.effective_cost(area, tile.cooked_costs())
                     });
                     let key = self.key(coord, face);
-                    if d.is_finite()
-                        && best
-                            .as_ref()
-                            .is_none_or(|b| (d, cost, key) < (b.distance_squared, b.cost, b.key))
-                    {
+                    let offset = q - p;
+                    if best.as_ref().is_none_or(|b| {
+                        distance_cmp(offset, b.offset)
+                            .then_with(|| cost.total_cmp(&b.cost))
+                            .then(key.cmp(&b.key))
+                            .is_lt()
+                    }) {
                         best = Some(Anchor {
+                            offset,
                             key,
                             point: V::from_xyz(q),
                             distance_squared: d,
@@ -312,6 +362,59 @@ impl<V: SurfacePoint> NavSnapshot<V> {
     }
 }
 impl<V: SurfacePoint> NavQuery<'_, V> {
+    // Return owner-local coordinates for tracing and planning. Never feed an
+    // untrusted key to the fast indexed paths before checking both owners.
+    pub(super) fn local_location(
+        &self,
+        location: SurfaceLocation<V>,
+        local: Option<IslandId>,
+        f: &NavQueryFilter,
+    ) -> Option<SurfaceLocation<V>> {
+        let root = &self.0.root;
+        let SurfaceLocation { key, point } = location;
+        let island = root.islands.get(&key.island)?;
+        if island.incarnation != key.incarnation
+            || local.is_some_and(|id| id != key.island)
+            || !point.xyz().is_finite()
+        {
+            return None;
+        }
+        let tile = root.tiles.get(&key.tile_key())?;
+        let face = tile.resolve_face(key)?;
+        if !root.allowed(key, f) {
+            return None;
+        }
+        let pose = if local.is_some() {
+            IslandPose::default()
+        } else {
+            island.pose
+        };
+        let p = pose.world_to_local(point);
+        let (h, v) = pose.roundtrip_error_bound(point);
+        if !p.xyz().is_finite() || !h.is_finite() || !v.is_finite() {
+            return None;
+        }
+        let q = horizontal_foot(p.plane(), tile.points(face).map(V::plane), h)?;
+        let y = tile.height_at(face, q.x, q.y)?;
+        if (p.xyz().y - y).abs() > f.profile.max_climb() + v {
+            return None;
+        }
+        Some(SurfaceLocation {
+            key,
+            point: V::from_xyz(DVec3::new(q.x, y, q.y)),
+        })
+    }
+    /// Validate the occupant, logical face, mask, profile and area before
+    /// lifting a world point within the profile's climb limit.
+    pub fn validate_location(
+        &self,
+        location: SurfaceLocation<V>,
+        filter: impl Borrow<NavQueryFilter>,
+    ) -> Option<SurfaceLocation<V>> {
+        let mut hit = self.local_location(location, None, filter.borrow())?;
+        hit.point = self.0.root.frame(hit.key.island).local_to_world(hit.point);
+        hit.point.xyz().is_finite().then_some(hit)
+    }
     /// Query one island using local coordinates and return a local point.
     /// No transform tolerance is applied.
     pub fn nearest_surface_on_island(

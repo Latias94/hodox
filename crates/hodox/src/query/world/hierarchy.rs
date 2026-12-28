@@ -181,11 +181,7 @@ impl SurfaceHierarchy {
         if let Some(tile) = root.tiles.get(&coord) {
             let mut h = CanonicalHasher::new("hodox.product.v1");
             // An XY corridor cannot be rebound to an otherwise identical flat XZ mesh.
-            h.field(if V::from_xyz(DVec3::Y).xyz().y == 0. {
-                b"XY"
-            } else {
-                b"XYZ"
-            });
+            h.field(if !V::HAS_ELEVATION { b"XY" } else { b"XYZ" });
             h.field(&root.islands[&coord.0].incarnation.0.to_le_bytes());
             h.tile(tile);
             h.field(&root.mounted[&coord].variant.0.to_le_bytes());

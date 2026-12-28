@@ -42,7 +42,49 @@ pub fn orient2d_i128(a: [i64; 2], b: [i64; 2], c: [i64; 2]) -> Option<i128> {
         .checked_sub(delta(b, 1).checked_mul(delta(c, 0))?)
 }
 
-#[cfg(any(feature = "2d", feature = "3d"))]
 mod orientation;
 #[cfg(any(feature = "2d", feature = "3d"))]
-pub(crate) use orientation::{normal_cofactors, orient, plane_side};
+pub(crate) use orientation::{
+    area_weight, compare_intersection_parameter, determinant_pair, orient, plane_side, scaled,
+};
+pub use orientation::{normal_cofactors, orient_2d, orient_sign};
+#[cfg(any(feature = "2d", feature = "3d"))]
+mod scaled;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub(crate) use scaled::*;
+use verim::DVec3;
+
+// verim's trigonometry is binary32. Resolve close comparisons in binary64
+// using the smaller angle, so near-horizontal slopes retain their sine.
+/// Compare a face normal to an inclination limit in radians. `min_cos` is
+/// the precomputed cosine of the limit for the binary32 fast path.
+pub fn exceeds_slope(n: DVec3, limit: f64, min_cos: f64) -> bool {
+    use core::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+    if limit >= FRAC_PI_2 {
+        return false;
+    }
+    let length = sqrt_f64(n.dot(n));
+    let cos = n.y.abs() / length;
+    if (cos - min_cos).abs() > 8. * f64::from(f32::EPSILON) {
+        return cos < min_cos;
+    }
+    // On [0, pi/4] the omitted degree-21 term is below 2e-22.
+    let sine = |x: f64| {
+        let mut sum = 1.;
+        for i in (1..=9).rev() {
+            sum = 1. - x * x * sum / f64::from(2 * i * (2 * i + 1));
+        }
+        x * sum
+    };
+    if limit <= FRAC_PI_4 {
+        let scale = n.x.abs().max(n.z.abs());
+        if scale == 0. {
+            return false;
+        }
+        let (x, z) = (n.x / scale, n.z / scale);
+        scale * sqrt_f64(x * x + z * z) / length > sine(limit)
+    } else {
+        // Low part of pi/2 after subtracting the binary64 constant.
+        cos < sine((FRAC_PI_2 - limit) + 6.123233995736766e-17)
+    }
+}

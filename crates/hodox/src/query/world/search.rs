@@ -353,17 +353,54 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         scratch: &mut QueryScratch,
         out: &mut PathOutput<V>,
     ) -> SearchOutcome {
+        let f = filter.borrow();
+        let lookup = |p| {
+            self.0.root.anchor(p, f).map(|a| SurfaceLocation {
+                key: a.key,
+                point: a.point,
+            })
+        };
+        self.plan(lookup(start), lookup(goal), f, request.into(), scratch, out)
+    }
+
+    /// Plan between two world locations on explicitly selected faces.
+    /// Invalid or inadmissible endpoints yield `Unknown`.
+    pub fn find_path_from(
+        &self,
+        start: SurfaceLocation<V>,
+        goal: SurfaceLocation<V>,
+        filter: impl Borrow<NavQueryFilter>,
+        request: impl Into<PathRequest>,
+        scratch: &mut QueryScratch,
+        out: &mut PathOutput<V>,
+    ) -> SearchOutcome {
+        let f = filter.borrow();
+        self.plan(
+            self.local_location(start, None, f),
+            self.local_location(goal, None, f),
+            f,
+            request.into(),
+            scratch,
+            out,
+        )
+    }
+
+    fn plan(
+        &self,
+        origin: Option<SurfaceLocation<V>>,
+        destination: Option<SurfaceLocation<V>>,
+        f: &NavQueryFilter,
+        request: PathRequest,
+        scratch: &mut QueryScratch,
+        out: &mut PathOutput<V>,
+    ) -> SearchOutcome {
         out.clear();
         let PathRequest {
             mut budget,
             partial,
-        } = request.into();
+        } = request;
         let root = &*self.0.root;
-        let f = filter.borrow();
-        let Some(origin) = root.anchor(start, f) else {
-            return Unknown;
-        };
-        let Some(destination) = root.anchor(goal, f) else {
+        let (Some(origin), Some(destination)) = (origin, destination) else {
             return Unknown;
         };
         // Reject disconnected anchors before charging any search work.

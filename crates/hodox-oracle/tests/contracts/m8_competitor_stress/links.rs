@@ -228,3 +228,210 @@ fn recast_113_dormant_snaps_follow_variants_and_replacements() {
     w.commit(tx).unwrap();
     crossing(&w, id, DVec2::new(0.5, a.y), b, true);
 }
+
+#[test]
+fn replacing_a_bound_link_requires_two_snaps_and_is_atomic() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut w = NavWorld2d::new();
+    let id = w.allocate_link_id().unwrap();
+    let mut tx = w.begin_transaction();
+    tx.mount_tile(A, tile(square(0.), QUAD));
+    let desc = OffMeshLinkDesc2d::new(DVec2::ZERO, DVec2::ONE);
+    tx.upsert_link(id, desc, OffMeshLinkPolicy::Open);
+    w.commit(tx).unwrap();
+    let original = w.capture();
+    let mut tx = w.begin_transaction();
+    tx.upsert_link(
+        id,
+        OffMeshLinkDesc2d {
+            end: DVec2::splat(5.),
+            ..desc
+        },
+        OffMeshLinkPolicy::Closed,
+    );
+    assert_eq!(w.commit(tx), Err(hodox::TransactionError::InvalidLink));
+    assert!(Arc::ptr_eq(&original, &w.capture()));
+    assert_eq!(w.view().link(id).unwrap().desc, desc);
+    // The two coordinates each pass a box test but exceed the radial limit.
+    let r = 2f64.powi(-550);
+    let mut tx = w.begin_transaction();
+    tx.upsert_link(
+        id,
+        OffMeshLinkDesc2d::new(DVec2::splat(-r), DVec2::ONE).max_snap_distance(r),
+        OffMeshLinkPolicy::Open,
+    );
+    assert_eq!(w.commit(tx), Err(hodox::TransactionError::InvalidLink));
+    assert!(Arc::ptr_eq(&original, &w.capture()));
+}
+
+#[test]
+fn a_carved_departure_does_not_freeze_the_local_landing() {
+    use hodox::{
+        LinkAnchor::{IslandLocal, World},
+        OffMeshLinkDesc,
+    };
+    let _guard = DeterministicFpGuard::enter();
+    let mut w = NavWorld2d::new();
+    let id = w.allocate_link_id().unwrap();
+    let ship = IslandId(8);
+    let p = DVec2::splat(0.5);
+    let mut tx = w.begin_transaction();
+    tx.mount_tile(A, tile(square(0.), QUAD));
+    tx.mount_island(ship, IslandPose2d::new(DVec2::X * 5., 0.).unwrap());
+    tx.mount_tile_on_island(ship, A, tile(square(0.), QUAD));
+    tx.upsert_anchored_link(
+        id,
+        OffMeshLinkDesc::new(
+            World(p),
+            IslandLocal {
+                island: ship,
+                point: p,
+            },
+        )
+        .max_snap_distance(0.),
+        OffMeshLinkPolicy::Open,
+    );
+    w.commit(tx).unwrap();
+    let loc = SurfaceLocation {
+        key: w.view().link(id).unwrap().faces[0],
+        point: p,
+    };
+    let mut tx = w.begin_transaction();
+    tx.upsert_obstacle(BOX, obstacle(p, 1.));
+    w.commit(tx).unwrap();
+    assert!(w.view().query().validate_location(loc, FILTER).is_none());
+    rebuild(&mut w);
+    let mut tx = w.begin_transaction();
+    tx.mount_tile_on_island(ship, A, tile(square(2.), QUAD));
+    tx.mount_tile_on_island(ship, B, tile(square(0.), QUAD));
+    w.commit(tx).unwrap();
+    let state = w.logical_state();
+    assert!(state.links[&id].dormant);
+    assert_eq!(state.links[&id].binding.unwrap().faces[1].tile, B);
+    let mut w = NavWorld2d::from_logical_state(state).unwrap();
+    let mut tx = w.begin_transaction();
+    tx.unmount_tile_on_island(ship, A);
+    tx.remove_obstacle(BOX);
+    w.commit(tx).unwrap();
+    rebuild(&mut w);
+    assert_eq!(w.view().link(id).unwrap().faces[1].tile, B);
+}
+
+#[test]
+fn dormant_policy_changes_report_the_same_tiles_through_both_commit_paths() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut w = NavWorld2d::new();
+    let id = w.allocate_link_id().unwrap();
+    let mut tx = w.begin_transaction();
+    tx.mount_tile(A, tile(square(0.), QUAD));
+    tx.upsert_link(
+        id,
+        OffMeshLinkDesc2d::new(DVec2::ZERO, DVec2::X * 5.),
+        OffMeshLinkPolicy::Open,
+    );
+    w.commit(tx).unwrap();
+    let mut other = NavWorld2d::from_logical_state(w.logical_state()).unwrap();
+    let edit = |w: &NavWorld2d| {
+        let mut tx = w.begin_transaction();
+        tx.set_link_policy(id, OffMeshLinkPolicy::Closed);
+        tx
+    };
+    let direct = w.commit(edit(&w)).unwrap();
+    let token = other.publish_provisional(edit(&other)).unwrap();
+    assert_eq!(direct.0.tile_keys, [(IslandId(0), A)]);
+    assert_eq!(direct, other.finalize_provisional(&token).unwrap());
+}
+
+#[test]
+fn a_custom_replacement_cannot_weld_unlinked_walls_on_the_same_sheet() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut w = NavWorld2d::new();
+    let [a, b, c, d] = square(0.);
+    // The duplicate diagonal is a wall even though both faces have the same
+    // sheet label. A remote third triangle supplies the dirty footprint.
+    let vertices = [
+        a,
+        b,
+        c,
+        a,
+        c,
+        d,
+        DVec2::new(5., 0.),
+        DVec2::new(6., 0.),
+        DVec2::new(5., 1.),
+    ];
+    let base =
+        NavTile2d::from_triangles(vertices, [[0, 1, 2], [3, 4, 5], [6, 7, 8]], PROFILE, SOLID)
+            .unwrap()
+            .with_surface_ids(Some(vec![SurfaceSheetId(0); 3]), None)
+            .unwrap();
+    let mut tx = w.begin_transaction();
+    tx.mount_tile(A, Arc::new(base));
+    tx.upsert_obstacle(BOX, obstacle(DVec2::new(5., 0.), 0.5));
+    w.commit(tx).unwrap();
+    let group = w.next_dirty_tile().unwrap().group;
+    let before = w.capture();
+    let token = w.issue_publication_token();
+    assert_eq!(
+        w.stage_tile_replacement(&token, group, A, tile(square(0.), QUAD)),
+        Err(hodox::TransactionError::InvalidOverlay)
+    );
+    assert!(Arc::ptr_eq(&before, &w.capture()));
+}
+
+fn verify_gate(w: &NavWorld2d) {
+    let state = w.logical_state();
+    let after = state.provisional.as_ref().unwrap();
+    assert!(after.next_group >= state.next_group);
+    let restored = NavWorld2d::from_logical_state(state.clone()).unwrap();
+    assert_eq!(restored.logical_state(), state);
+}
+
+#[test]
+fn provisional_obstacles_preserve_group_order_with_an_empty_candidate() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut w = NavWorld2d::new();
+    let mut tx = w.begin_transaction();
+    tx.upsert_obstacle(BOX, obstacle(DVec2::splat(0.5), 0.5));
+    let token = w.publish_provisional(tx).unwrap();
+    verify_gate(&w);
+    w.cancel_provisional(&token).unwrap();
+    let mut tx = w.begin_transaction();
+    tx.mount_tile(A, tile(square(0.), QUAD));
+    w.commit(tx).unwrap();
+    let mut tx = w.begin_transaction();
+    tx.unmount_tile(A);
+    let token = w.publish_provisional(tx).unwrap();
+    let mut tx = w.begin_transaction();
+    tx.upsert_obstacle(BOX, obstacle(DVec2::splat(0.5), 0.5));
+    w.commit(tx).unwrap();
+    assert!(w.next_dirty_tile().is_some());
+    verify_gate(&w);
+    w.finalize_provisional(&token).unwrap();
+    assert!(w.next_dirty_tile().is_none());
+}
+
+#[test]
+fn provisional_motion_can_bind_a_dormant_world_landing_on_another_island() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut w = NavWorld2d::new();
+    let id = w.allocate_link_id().unwrap();
+    let ship = IslandId(3);
+    let mut tx = w.begin_transaction();
+    tx.mount_tile(A, tile(square(0.), QUAD));
+    tx.mount_island(ship, IslandPose2d::new(DVec2::X * 10., 0.).unwrap());
+    tx.mount_tile_on_island(ship, B, tile(square(0.), QUAD));
+    tx.upsert_link(
+        id,
+        OffMeshLinkDesc2d::new(DVec2::ZERO, DVec2::X * 5.),
+        OffMeshLinkPolicy::Open,
+    );
+    w.commit(tx).unwrap();
+    assert!(w.logical_state().links[&id].dormant);
+    let mut tx = w.begin_transaction();
+    tx.set_island_pose(ship, IslandPose2d::new(DVec2::X * 5., 0.).unwrap());
+    let token = w.publish_provisional(tx).unwrap();
+    verify_gate(&w);
+    w.finalize_provisional(&token).unwrap();
+    assert_eq!(w.view().link(id).unwrap().faces[1].island, ship);
+}

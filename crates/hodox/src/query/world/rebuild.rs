@@ -5,7 +5,7 @@ use alloc::collections::BTreeSet;
 use transaction::advance;
 
 // Test the actual plane against the slab, including boundary contact.
-pub(super) fn overlaps<V: SurfacePoint>(
+pub(crate) fn overlaps<V: SurfacePoint>(
     tile: &NavTile<V>,
     obstacle: DynamicObstacle<V>,
     mut visit: impl FnMut(u32),
@@ -23,37 +23,13 @@ pub(super) fn overlaps<V: SurfacePoint>(
 
 // A validated carve may share a cut edge with the closed box. A nonzero
 // projected area inside the box would still permit walking through it.
-pub(super) fn intrudes<V: SurfacePoint>(tile: &NavTile<V>, o: DynamicObstacle<V>) -> bool {
+pub(crate) fn intrudes<V: SurfacePoint>(tile: &NavTile<V>, o: DynamicObstacle<V>) -> bool {
     let (lo, hi) = o.bounds(tile.profile());
     let mut blocked = false;
     tile.visit_candidates(V::from_xyz(lo), V::from_xyz(hi), |i| {
         blocked |= overlap::intersects(tile.points(i).map(V::xyz), lo, hi, true);
     });
     blocked
-}
-
-impl<V: SurfacePoint> NavTile<V> {
-    pub(crate) fn contacts_bounds(&self, lo: DVec3, hi: DVec3) -> bool {
-        let mut hit = false;
-        self.visit_candidates(V::from_xyz(lo), V::from_xyz(hi), |_| hit = true);
-        hit
-    }
-
-    pub(crate) fn overlaps_carve_obstacle(&self, obstacle: DynamicObstacle<V>) -> bool {
-        overlaps(self, obstacle, |_| {})
-    }
-
-    pub(crate) fn intrudes_carve_obstacle(&self, obstacle: DynamicObstacle<V>) -> bool {
-        intrudes(self, obstacle)
-    }
-
-    pub(crate) fn validate_carve_clearance(
-        &self,
-        tile: &mut Arc<Self>,
-        seams: &BTreeSet<(u32, u8)>,
-    ) -> Result<(), TransactionError> {
-        validation::check_clearance(self, tile, seams)
-    }
 }
 
 impl<V: SurfacePoint> NavSnapshot<V> {

@@ -201,7 +201,7 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
             || self
                 .boxes
                 .iter()
-                .any(|bounds| tile.overlaps_carve_obstacle(bounds.obstacle))
+                .any(|bounds| crate::query::overlaps(tile, bounds.obstacle, |_| {}))
     }
 
     pub(super) fn blockers(&self, parent: &Parent, limit: usize) -> CarveResult<Vec<Blocker>> {
@@ -225,7 +225,7 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
         if self
             .boxes
             .iter()
-            .any(|bounds| tile.intrudes_carve_obstacle(bounds.obstacle))
+            .any(|bounds| crate::query::intrudes(tile, bounds.obstacle))
         {
             return Err(CarveError::PrecisionLoss);
         }
