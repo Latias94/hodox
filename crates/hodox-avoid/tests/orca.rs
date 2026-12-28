@@ -546,3 +546,89 @@ fn passive_violation_uses_the_prediction_window_and_saturates_on_overflow() {
     let (_, loss) = infeasible(solve_with(&[a], &[huge], &[], 1.0, step(1.0))[0]);
     assert_eq!(loss, f32::MAX);
 }
+
+#[test]
+fn mixed_exponent_wall_keeps_interior_centers_on_the_correct_side() {
+    let far = Vec2::new(-2.0_f32.powi(60), 0.0);
+    for ends in [[far, Vec2::X], [Vec2::X, far]] {
+        let wall = WallSegment::new(ends, WallClearanceConvention::ErodedAgentCenter);
+        let left = if ends[0] == far { Vec2::Y } else { -Vec2::Y };
+        for p in [Vec2::Y * 0.25, Vec2::ZERO] {
+            let preferred = if p == Vec2::ZERO { -left } else { -Vec2::Y };
+            let a =
+                AvoidAgentInput::new(AvoidAgentId(1), p, 0.5, 1.0).preferred_velocity(preferred);
+            let v = feasible(solve_with(&[a], &[], &[wall], 1.0, step(1.0))[0]);
+            assert_eq!(v, -p);
+        }
+    }
+}
+
+#[test]
+fn strict_retry_preserves_wall_against_sub_tolerance_preference_and_obstacle() {
+    let tiny = 2.0_f32.powi(-50);
+    let a = half_disc(1, 0.0, -Vec2::Y * tiny);
+    let wall = WallSegment::new(
+        [-Vec2::X, Vec2::X],
+        WallClearanceConvention::ErodedAgentCenter,
+    );
+    let v = feasible(solve_with(&[a], &[], &[wall], 1.0, step(1.0))[0]);
+    assert_eq!(v, Vec2::ZERO);
+    let obstacle = PassiveObstacle::new(Vec2::Y, 0.5).velocity(-Vec2::Y * tiny);
+    let (v, loss) = infeasible(solve_with(&[a], &[obstacle], &[wall], 1.0, step(1.0))[0]);
+    assert!(v.y >= 0.0);
+    assert_eq!(loss, tiny);
+}
+
+#[test]
+fn platform_cancels_overflowing_angular_velocity_before_narrowing() {
+    let island = Vec3::new(-f32::MAX, 0.0, 0.0);
+    let arm = Vec3::new(0.0, 0.0, f32::MAX);
+    let world = platform_world_velocity(island, 2.0, arm, 0.0, Vec3::ZERO);
+    assert_eq!(world, -island);
+    assert_eq!(
+        platform_local_velocity(island, 2.0, arm, 0.0, world),
+        Vec3::ZERO
+    );
+    assert_eq!(
+        platform_local_velocity(island, 2.0, arm, 0.0, Vec3::ZERO),
+        island
+    );
+}
+
+#[test]
+fn sweep_rejects_clearance_lost_in_a_rounded_plane_bound() {
+    // Both the wall ordinate and the radius disappear in 2^60 - 0.25 - r.
+    // The rounded plane accepts the preferred velocity, which ends below the wall.
+    let height = 2.0_f32.powi(60);
+    let a = AvoidAgentInput::new(AvoidAgentId(1), Vec2::Y * height, 0.5, height)
+        .preferred_velocity(-Vec2::Y * height);
+    for (clearance, min_y) in [
+        (WallClearanceConvention::SolidBoundary, 0.75),
+        (WallClearanceConvention::ErodedAgentCenter, 0.25),
+    ] {
+        let wall = WallSegment::new([Vec2::new(-1.0, 0.25), Vec2::new(1.0, 0.25)], clearance);
+        let v = feasible(solve_with(&[a], &[], &[wall], 1.0, step(1.0))[0]);
+        assert!(f64::from(height) + f64::from(v.y) >= min_y);
+        assert_eq!(v.y, (-height).next_up());
+    }
+}
+
+#[test]
+fn initial_wall_penetration_reports_recovery_even_if_the_step_clears_it() {
+    let a = half_disc(1, 0.0, Vec2::ZERO);
+    let (v, loss) = infeasible(solve_with(&[a], &[], &[solid_wall(-0.25)], 1.0, step(0.5))[0]);
+    assert_eq!(v, Vec2::X * 0.5);
+    assert_eq!(loss, 0.25);
+}
+
+#[test]
+fn strict_retry_preserves_passive_obstacle_before_reciprocal_neighbor() {
+    let tiny = 2.0_f32.powi(-50);
+    let a = half_disc(1, 0.0, -Vec2::Y * tiny);
+    let b =
+        AvoidAgentInput::new(AvoidAgentId(2), Vec2::Y, 0.5, 1.0).velocity(-Vec2::Y * (2.0 * tiny));
+    let passive = PassiveObstacle::new(-Vec2::Y, 0.5);
+    let (v, loss) = infeasible(solve_with(&[a, b], &[passive], &[], 1.0, step(1.0))[0]);
+    assert!(v.y >= 0.0);
+    assert_eq!(loss, tiny);
+}

@@ -36,7 +36,9 @@
 //!
 //! 1. **Walls** apply the radius once. [`WallClearanceConvention::SolidBoundary`]
 //!    takes one disc radius. [`WallClearanceConvention::ErodedAgentCenter`] already
-//!    describes the center limit and takes zero extra clearance.
+//!    describes the center limit and takes zero extra clearance. An initial
+//!    wall penetration makes continuous clearance impossible. The solver
+//!    reports `Infeasible` and uses the emergency interval for recovery.
 //! 2. **Passive obstacles** follow prescribed velocities. The agent takes the full
 //!    correction for a [`PassiveObstacle`].
 //! 3. **Reciprocal agents** split corrections equally by default. Use stable unique
@@ -55,6 +57,7 @@
 extern crate alloc;
 
 mod frame;
+mod geometry;
 mod lp;
 mod orca;
 mod spatial_hash;
@@ -224,7 +227,7 @@ impl Default for AvoidOptions {
 /// Caller-provisioned working storage for a batch.
 #[derive(Debug, Default)]
 pub struct AvoidScratch {
-    pub(crate) candidates: Vec<Vec2>,
+    pub(crate) agent_order: Vec<usize>,
     pub(crate) neighbors: Vec<usize>,
     pub(crate) lines: Vec<Line>,
     pub(crate) projected: Vec<Line>,
@@ -238,49 +241,44 @@ impl AvoidScratch {
     /// Batches containing walls or passive obstacles should use
     /// [`Self::with_batch_capacities`] so every fixed buffer is sized explicitly.
     pub fn with_capacity(agents: usize) -> Self {
-        let line_capacity = agents.max(16);
-        Self {
-            candidates: Vec::with_capacity(agents),
-            neighbors: Vec::with_capacity(agents),
-            lines: Vec::with_capacity(line_capacity),
-            projected: Vec::with_capacity(line_capacity.saturating_mul(2)),
-            grid: spatial_hash::Grid::new(agents.max(1)),
-            obstacle_order: Vec::with_capacity(agents.max(16)),
-            wall_order: Vec::with_capacity(agents.max(16)),
-        }
+        let lines = agents.max(16);
+        Self::alloc_scratch(agents, lines, lines, lines)
     }
     /// Allocate explicit line and temporary LP capacity.
     pub fn with_capacities(agents: usize, constraints: usize) -> Self {
-        let mut scratch = Self::with_capacity(agents);
-        scratch.lines = Vec::with_capacity(constraints);
-        scratch.projected = Vec::with_capacity(constraints);
-        scratch.obstacle_order = Vec::with_capacity(constraints);
-        scratch.wall_order = Vec::with_capacity(constraints);
-        scratch
+        Self::alloc_scratch(agents, constraints, constraints, constraints)
     }
     /// Allocate enough ordered and LP storage for one complete batch shape.
     pub fn with_batch_capacities(agents: usize, obstacles: usize, walls: usize) -> Self {
-        let constraints = agents.saturating_add(obstacles).saturating_add(walls);
-        let mut scratch = Self::with_capacities(agents, constraints);
-        scratch.obstacle_order = Vec::with_capacity(obstacles);
-        scratch.wall_order = Vec::with_capacity(walls);
-        scratch
+        let lines = agents.saturating_add(obstacles).saturating_add(walls);
+        Self::alloc_scratch(agents, lines, obstacles, walls)
+    }
+    fn alloc_scratch(agents: usize, lines: usize, obstacles: usize, walls: usize) -> Self {
+        Self {
+            agent_order: Vec::with_capacity(agents),
+            neighbors: Vec::with_capacity(agents),
+            lines: Vec::with_capacity(lines),
+            projected: Vec::with_capacity(lines),
+            grid: spatial_hash::Grid::new(agents),
+            obstacle_order: Vec::with_capacity(obstacles),
+            wall_order: Vec::with_capacity(walls),
+        }
     }
     /// Maximum supported batch size without growth.
     pub fn capacity(&self) -> usize {
-        self.candidates.capacity()
+        self.neighbors.capacity()
     }
 }
 /// Result for the velocity selected by the deterministic LP.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AvoidOutcome {
-    /// Candidate satisfies every generated half-plane and the speed disc.
+    /// Candidate satisfies all half-planes, the speed disc and continuous wall clearance.
     Feasible(Vec2),
     /// No verified binary32 velocity was found within the speed disc.
     Infeasible {
         /// Best effort velocity.
         fallback: Vec2,
-        /// Maximum positive constraint deficit in distance units, saturated
+        /// Maximum constraint deficit or initial wall penetration in distance units, saturated
         /// to the finite positive normal range of `f32` for nonzero deficits.
         violation: f32,
     },
@@ -290,7 +288,7 @@ pub enum AvoidOutcome {
 pub enum AvoidError {
     /// Non-finite input, invalid dimensions or duplicate identity.
     InvalidInput,
-    /// Insufficient candidate or output slots.
+    /// Insufficient scratch or output slots.
     ScratchTooSmall,
 }
 
@@ -317,13 +315,14 @@ fn validate(
     w: &[WallSegment],
     p: AvoidParams,
     x: AvoidOptions,
+    agent_order: &mut Vec<usize>,
 ) -> bool {
     positive(p.horizon)
         && positive(x.time_step)
         && x.responsibility.is_finite()
         && (0.0..=1.0).contains(&x.responsibility)
         && x.waypoint_horizon.is_finite()
-        && a.iter().enumerate().all(|(i, v)| {
+        && a.iter().all(|v| {
             v.position.is_finite()
                 && v.velocity.is_finite()
                 && v.preferred_velocity.is_finite()
@@ -331,7 +330,6 @@ fn validate(
                 && v.max_speed.is_finite()
                 && v.max_speed >= 0.0
                 && valid_span(v.height_span)
-                && !a[..i].iter().any(|q| q.id == v.id)
         })
         && o.iter().all(|v| {
             v.position.is_finite()
@@ -344,6 +342,12 @@ fn validate(
                 && v.ends[0] != v.ends[1]
                 && v.ends.iter().all(|p| p.is_finite())
         })
+        && {
+            agent_order.clear();
+            agent_order.extend(0..a.len());
+            agent_order.sort_unstable_by_key(|&i| a[i].id);
+            agent_order.windows(2).all(|w| a[w[0]].id != a[w[1]].id)
+        }
 }
 fn horizon(p: AvoidParams, x: AvoidOptions) -> f32 {
     if x.waypoint_horizon > 0.0 && x.waypoint_horizon < p.horizon {
@@ -360,7 +364,7 @@ fn capacity_precheck(
     scratch: &AvoidScratch,
     out: &[AvoidOutcome],
 ) -> bool {
-    agents.len() <= scratch.candidates.capacity()
+    agents.len() <= scratch.agent_order.capacity()
         && agents.len() <= scratch.neighbors.capacity()
         && agents.len() <= scratch.grid.capacity()
         && agents.len() <= out.len()
@@ -428,7 +432,14 @@ pub fn solve_orca_batch_with_options(
     if !capacity_precheck(agents, obstacles, walls, scratch, out) {
         return Err(AvoidError::ScratchTooSmall);
     }
-    if !validate(agents, obstacles, walls, params, options) {
+    if !validate(
+        agents,
+        obstacles,
+        walls,
+        params,
+        options,
+        &mut scratch.agent_order,
+    ) {
         return Err(AvoidError::InvalidInput);
     }
 
@@ -455,15 +466,6 @@ pub fn solve_orca_batch_with_options(
     scratch
         .wall_order
         .sort_unstable_by_key(|&index| spatial_hash::wall_order(&walls[index]));
-
-    scratch.candidates.clear();
-    scratch.candidates.resize(agents.len(), Vec2::ZERO);
-    for (i, agent) in agents.iter().enumerate() {
-        scratch.candidates[i] = lp::narrow(
-            lp::clip(agent.preferred_velocity.into(), f64::from(agent.max_speed)),
-            f64::from(agent.max_speed),
-        );
-    }
 
     for (i, output) in out.iter_mut().enumerate().take(agents.len()) {
         scratch.grid.neighbors(agents, i, &mut scratch.neighbors);
