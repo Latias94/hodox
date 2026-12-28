@@ -63,4 +63,13 @@ Inspect the [runtime fixtures](https://github.com/Latias94/hodox/blob/main/crate
 
 ## Gate B host migration
 
-Release `v0.1.0` requires separate evidence on the same candidate. A consumer such as `nara` must replay real inputs for a 2D map with holes, a layered 3D level with boarding, streaming cancellation and retirement, and rollback during pending work. Check host motion, traversal progress and subsequent flow-field updates alongside navigation digests. The five-target table covers the library only.
+Gate B is verified against the `v0.1.0` release candidate in `nara` (`tests/hodox_gate_b.rs`, `nara_nav`, `nara_nav_bake`, `nara_cook`, `nara_ai`, `nara_net`, `reference-game`, `reference-game-3d`, `wasm32-unknown-unknown` `full-2d`/`full-3d`/`full-3d,ai-nav-3d`, and `ci/check_boundaries.py`) on `aarch64-macos`.
+
+| Anchor | Verified host observation |
+| --- | --- |
+| **2D map with holes** | Cooked `HODXBN v1` tilemap preserves holes, nested island, single-radius doorway clearance, authored area costs, Tier 1 carving and `nav_raycast_from`-clamped `hodox-avoid` motion. |
+| **3D layered & moving island** | Stacked ramp/overpass preserves profile admission and sheet selection; moving `NavIsland` applies pose deadzone, `Open -> DrainOnly -> Closed` gangplank hysteresis, single-application platform velocity and mid-crossing `HODXCP v1` recovery. |
+| **Streaming cancel & retire** | Coupled provisional tile replacement isolates uncommitted views, cancellation retains independent obstacle safety masks, finalization emits ordered localized `NavPublication` entries and stale `TileOwner` retirements are ignored. |
+| **Rollback during pending work** | `F40 -> F44` timeline exercises cross-seam masking, deferred and partially staged Tier 1 carving, active link traversal, ordered `NavPublication` projection into `krisix-spatial` `FlowField` (portals + costs), `HODXDL v1` delta round-trip, stale authority rejection, and bit-identical same-world and portable `NARA_PORTABLE_V1` (`HODXCP v1` + `KRISIXCP`) replay. |
+
+The five-target table above covers standalone library execution; Gate B covers host migration on `aarch64-macos` plus Wasm32 compilation.

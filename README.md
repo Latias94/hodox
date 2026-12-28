@@ -6,7 +6,7 @@ Its contract is bit-exact results across instruction sets for identical inputs a
 The name comes from Ancient Greek *hodós*, meaning “path” or “way”.
 hodox belongs to the Latias94 simulation family alongside `verim`, `baryx`, `krisix`, `prepose`, `afterpose`, `reelback` and `nara`.
 
-**Status** — Milestones M0 through M7 (2D/3D surface runtime, paged copy-on-write snapshots, moving rigid `NavIsland`s, Tier 1 exact clean-slate dynamic obstacle carving, stateless `hodox-avoid` ORCA, `hodox-cook` `HODXBN/CP/DL v1` codecs and `NavWorld` bridge, `hodox-bake` 2D `spade`/tilemap and 3D `rerecast = "=1.0.0"` offline baking, `ddmin`, `bench/`, `fuzz/`, and the WASM32 `sandbox/`) are implemented and verified. Gate A library determinism is verified bit-exact across 5 executed targets below; Gate B consumer host migration (e.g. `nara`) is qualified separately per [ADR-0006](docs/adr/ADR-0006-wire-formats-and-qualification-gates.md).
+**Status** — Milestones M0 through M7 (2D/3D surface runtime, paged copy-on-write snapshots, moving rigid `NavIsland`s, Tier 1 exact clean-slate dynamic obstacle carving, stateless `hodox-avoid` ORCA, `hodox-cook` `HODXBN/CP/DL v1` codecs and `NavWorld` bridge, `hodox-bake` 2D `spade`/tilemap and 3D `rerecast = "=1.0.0"` offline baking, `ddmin`, `bench/`, `fuzz/`, and the WASM32 `sandbox/`) are implemented and verified. Both [ADR-0006](docs/adr/ADR-0006-wire-formats-and-qualification-gates.md) release gates are satisfied on the `v0.1.0` release candidate: Gate A library determinism is verified bit-exact across 5 executed targets below, and Gate B consumer host migration is verified in `nara` (`tests/hodox_gate_b.rs`, all four anchors plus portable rollback and `krisix-spatial` flow-field projection).
 
 ## Workspace overview
 
@@ -41,6 +41,17 @@ The workspace targets Rust Edition 2024, MSRV `1.88` and dual licensing under `M
 | `x86_64-windows+avx2` | Native x86-64 MSVC (`+avx2`) | `b5764cc2525fe970123b8a7d441b8acec3bb229bb4a5f84e46c5a6fb8b613809` |
 | `wasm32-wasi+scalar` | WASM32 WASI Scalar4 (Node WASI) | `b5764cc2525fe970123b8a7d441b8acec3bb229bb4a5f84e46c5a6fb8b613809` |
 | `wasm32-wasi+simd128` | WASM32 WASI SIMD128 (Node WASI) | `b5764cc2525fe970123b8a7d441b8acec3bb229bb4a5f84e46c5a6fb8b613809` |
+
+## Gate B host migration (verified in `nara`)
+
+Verified on `aarch64-macos` (plus `wasm32-unknown-unknown` `full-2d`, `full-3d` and `full-3d,ai-nav-3d` compilation checks) against the `v0.1.0` candidate in `nara`'s `hodox_gate_b` harness (`nara_nav`, `nara_nav_bake`, `nara_cook`, `nara_ai`, `nara_net`, `reference-game`, `reference-game-3d`, and `ci/check_boundaries.py`):
+
+| Gate B anchor | Verified host behavior |
+| --- | --- |
+| **1 · 2D map with holes** | Tilemap holes, nested island, single-radius narrow doorway, authored area costs, `HODXBN v1` digest determinism, Tier 1 dynamic carving, and `hodox-avoid` ORCA clamped via `nav_raycast_from` |
+| **2 · 3D layered & moving island** | Multi-layer 3D ramp/overpass profile admission, moving `NavIsland` pose deadzone, `Gangplank` `Open -> DrainOnly -> Closed` hysteresis, platform velocity applied once, and mid-crossing portable `HODXCP v1` restore |
+| **3 · Streaming cancel & retire** | Coupled 2-tile provisional replacement (`publish_provisional` / `provisional_view`), cancellation retaining dynamic obstacle safety masks, localized ordered `NavPublication` log, and stale `TileOwner` retirement ignored |
+| **4 · Rollback + traversal + FlowField** | `F40 -> F44` cross-seam mask, deferred Tier 1 carve, staged partial carve, active link traversal, ordered `NavPublication` -> `krisix-spatial` FlowField portal/cost bridge, `HODXDL v1` delta round-trip, stale transaction/token rejection, and bit-identical same-world & portable `NARA_PORTABLE_V1` (`HODXCP v1` + `KRISIXCP`) replay |
 
 ## Runnable examples
 
