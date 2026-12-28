@@ -8,6 +8,7 @@
 
 Pure-Rust 2D & 3D walkable-surface navigation with moving islands, exact dynamic obstacle carving, copy-on-write rollback, canonical wire codecs, and stateless ORCA avoidance—bit-identical across x86, ARM, and WebAssembly.
 
+[![CI](https://github.com/Latias94/hodox/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/hodox/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/hodox.svg)](https://crates.io/crates/hodox)
 [![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-2dd4bf)](#license)
 [![Rust](https://img.shields.io/badge/Rust-1.88%2B-f59e0b)](https://github.com/Latias94/hodox/blob/main/Cargo.toml)

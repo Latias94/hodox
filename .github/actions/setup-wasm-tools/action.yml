@@ -1,0 +1,24 @@
+name: Set up WebAssembly tools
+description: Match wasm-bindgen CLI to sandbox/Cargo.lock and set up Node.
+inputs:
+  npm-cache-path:
+    description: Optional npm lockfile to key the package cache
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: '24'
+        cache: ${{ inputs.npm-cache-path != '' && 'npm' || '' }}
+        cache-dependency-path: ${{ inputs.npm-cache-path }}
+    - id: bindgen
+      shell: bash
+      run: |
+        version=$(cargo metadata --manifest-path sandbox/Cargo.toml --format-version 1 --locked --filter-platform wasm32-unknown-unknown |
+          jq -er '[.packages[] | select(.name == "wasm-bindgen") | .version] | unique |
+            if length == 1 then .[0] else error("Expected one locked wasm-bindgen version") end')
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      with:
+        tool: wasm-bindgen-cli@${{ steps.bindgen.outputs.version }}

@@ -1,0 +1,278 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+    inputs:
+      include_macos:
+        description: Include macos-latest ARM64 runner in test matrix
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  RUST_BACKTRACE: '1'
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      rust: ${{ steps.paths.outputs.rust }}
+      website: ${{ steps.paths.outputs.website }}
+      wasm: ${{ steps.paths.outputs.wasm }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Reject checked-in WebAssembly binaries
+        run: |
+          if git ls-files --error-unmatch -- '*.wasm' 2>/dev/null; then
+            echo '::error::Generate the sandbox from source and remove tracked .wasm files.'
+            exit 1
+          fi
+      - name: Classify changes
+        id: paths
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          rust=false
+          website=false
+          wasm=false
+          if [[ -n "$BASE" ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git diff --no-renames --name-only -z "$BASE" HEAD > "$RUNNER_TEMP/paths"
+            while IFS= read -r -d '' file; do
+              case "$file" in
+                website/*) website=true ;;
+                .github/workflows/pages.yml|.github/actions/setup-wasm-tools/*)
+                  website=true; wasm=true ;;
+                sandbox/*)
+                  website=true; rust=true; wasm=true ;;
+                Cargo.toml|Cargo.lock|.github/actions/install-rust/*|.github/workflows/ci.yml|\
+                crates/hodox/*|crates/hodox-avoid/*|crates/hodox-cook/*)
+                  website=true; rust=true; wasm=true ;;
+                crates/hodox-oracle/*|ci/run_wasi_parity.mjs)
+                  rust=true; wasm=true ;;
+                crates/hodox-bake/*|bench/*|fuzz/*|clippy.toml|deny.toml|.config/nextest.toml|ci/check_boundaries.py)
+                  rust=true ;;
+                *.md|LICENSE-*|docs/*|.github/dependabot.yml) ;;
+                *) rust=true; wasm=true ;;
+              esac
+            done < "$RUNNER_TEMP/paths"
+          else
+            rust=true
+            wasm=true
+            website=true
+          fi
+          printf 'rust=%s\nwebsite=%s\nwasm=%s\n' "$rust" "$website" "$wasm" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/install-rust
+        with:
+          components: rustfmt
+          cache: 'false'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path sandbox/Cargo.toml -- --check
+          cargo fmt --manifest-path bench/Cargo.toml -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+      - run: |
+          python3 -B ci/check_boundaries.py
+          node ci/run_wasi_parity.mjs --self-test
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-deny
+      - run: cargo deny check
+
+  lint-and-docs:
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+        with:
+          components: clippy
+      - run: |
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p hodox --no-default-features --features 2d -- -D warnings
+          cargo clippy --locked -p hodox --no-default-features --features 3d -- -D warnings
+          cargo clippy --locked -p hodox-avoid --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked -p hodox-cook --no-default-features --features 2d -- -D warnings
+          cargo clippy --locked -p hodox-cook --no-default-features --features 3d -- -D warnings
+      - name: Lint standalone bench, fuzz and sandbox manifests
+        run: |
+          cargo clippy --locked --manifest-path bench/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path sandbox/Cargo.toml --all-targets -- -D warnings
+      - name: Build strict rustdoc and run doctests
+        env:
+          RUSTDOCFLAGS: >-
+            -D warnings
+            -D rustdoc::broken-intra-doc-links
+            -D rustdoc::private-intra-doc-links
+            -D rustdoc::missing-crate-level-docs
+            -D rustdoc::bare-urls
+        run: |
+          cargo doc --locked --workspace --no-deps --all-features
+          cargo test --locked --doc --workspace --all-features
+      - name: Run all workspace examples
+        run: |
+          cargo run --locked -p hodox --no-default-features --features 2d --example hello_2d
+          cargo run --locked -p hodox --no-default-features --features 3d --example hello_3d
+          cargo run --locked -p hodox --no-default-features --features 3d --example moving_ship_boarding
+          cargo run --locked -p hodox --no-default-features --features 2d --example dynamic_carve_and_rollback
+          cargo run --locked -p hodox --no-default-features --features 2d --example provisional_streaming
+          cargo run --locked -p hodox-avoid --no-default-features --example orca_doorway
+          cargo run --locked -p hodox-bake --no-default-features --features 2d,3d-rerecast --example bake_cook_mount
+          cargo run --locked -p hodox-oracle --all-features --example host_full_stack
+      - name: Run sandbox host tests and deterministic fuzz smoke drivers
+        run: |
+          cargo test --locked --manifest-path sandbox/Cargo.toml
+          cargo test --locked --manifest-path fuzz/Cargo.toml
+
+  msrv:
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+        with:
+          toolchain: '1.88.0'
+          cache: 'false'
+      - run: |
+          cargo check --locked -p hodox --lib --no-default-features --features 2d
+          cargo check --locked -p hodox --lib --no-default-features --features 3d
+          cargo check --locked -p hodox --lib --no-default-features --features 2d,3d
+          cargo check --locked -p hodox-avoid --lib --no-default-features
+          cargo check --locked -p hodox-cook --lib --no-default-features --features 2d,3d
+          cargo check --locked -p hodox-bake --lib --no-default-features --features 2d,3d-rerecast
+
+  no-std-and-wasm:
+    needs: preflight
+    if: needs.preflight.outputs.wasm == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+        with:
+          targets: wasm32-unknown-unknown,wasm32-wasip1
+          cache-key: wasm
+      - name: Check additive no_std and wasm32-unknown-unknown builds
+        run: |
+          cargo check --locked -p hodox --no-default-features --features 2d
+          cargo check --locked -p hodox --no-default-features --features 3d
+          cargo check --locked -p hodox --no-default-features --features 2d,3d
+          cargo check --locked -p hodox-avoid --no-default-features
+          cargo check --locked -p hodox-cook --no-default-features --features 2d
+          cargo check --locked -p hodox-cook --no-default-features --features 3d
+          cargo check --locked -p hodox --target wasm32-unknown-unknown --no-default-features --features 2d
+          cargo check --locked -p hodox --target wasm32-unknown-unknown --no-default-features --features 3d
+          cargo check --locked -p hodox-avoid --target wasm32-unknown-unknown --no-default-features
+          cargo check --locked -p hodox-cook --target wasm32-unknown-unknown --no-default-features --features 2d,3d
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p hodox --target wasm32-unknown-unknown --no-default-features --features 2d,3d
+          cargo check --locked --manifest-path sandbox/Cargo.toml --lib --target wasm32-unknown-unknown
+      - name: Execute WASI Gate A parity (portable Scalar4 and SIMD128 Wasm128)
+        run: |
+          cargo build --locked -p hodox-oracle --bin parity_runner \
+            --target wasm32-wasip1 --release --target-dir "$RUNNER_TEMP/wasi-portable"
+          node ci/run_wasi_parity.mjs \
+            "$RUNNER_TEMP/wasi-portable/wasm32-wasip1/release/parity_runner.wasm" \
+            --expect-wide4 Scalar4
+          RUSTFLAGS="-C target-feature=+simd128" cargo build --locked -p hodox-oracle --bin parity_runner \
+            --target wasm32-wasip1 --release --target-dir "$RUNNER_TEMP/wasi-simd128"
+          node ci/run_wasi_parity.mjs \
+            "$RUNNER_TEMP/wasi-simd128/wasm32-wasip1/release/parity_runner.wasm" \
+            --expect-wide4 Wasm128
+
+  test:
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Avoid scarce macos-latest runners on routine push/PR runs; enable on manual dispatch.
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.include_macos) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest","windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: nextest
+      - if: runner.os != 'Linux'
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Run full workspace test suite including Gate A golden digest and 0-alloc checks
+        run: cargo nextest run --locked --profile ci --workspace --all-features
+      - name: Print native Gate A parity summary
+        run: cargo run --locked --release -p hodox-oracle --bin parity_runner
+
+  website:
+    needs: preflight
+    if: needs.preflight.outputs.website == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+        with:
+          targets: wasm32-unknown-unknown
+          cache-key: wasm
+      - uses: ./.github/actions/setup-wasm-tools
+        with:
+          npm-cache-path: website/package-lock.json
+      - name: Build Astro website and WASM sandbox
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/hodox-sandbox-target
+        run: |
+          npm ci --prefix website --ignore-scripts
+          npm run build --prefix website
+      - name: Check built routes and sandbox payload
+        run: |
+          test -s website/dist/index.html
+          test -s website/dist/getting-started/quickstart/index.html
+          test -s website/dist/sandbox/index.html
+          test -s website/dist/sandbox/app.js
+          test -s website/dist/sandbox/pkg/hodox_sandbox_bg.wasm
