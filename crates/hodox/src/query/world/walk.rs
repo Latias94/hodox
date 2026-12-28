@@ -136,6 +136,13 @@ impl Portal<'_> {
         let i = self.intervals.partition_point(|span| span[1] < t);
         self.intervals.get(i).is_some_and(|span| span[0] <= t)
     }
+    fn admits_point(&self, mut a: DVec2, mut b: DVec2, p: DVec2) -> bool {
+        if self.reverse {
+            core::mem::swap(&mut a, &mut b);
+        }
+        let d = b - a;
+        self.contains((p - a).dot(d) / d.dot(d))
+    }
 }
 
 impl<V: SurfacePoint> NavSnapshot<V> {
@@ -226,6 +233,29 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         self.allowed(portal.dest, f).then_some(portal)
     }
 }
+
+// Project onto the supporting line beyond the segment. Both endpoints
+// must already be within the pose's round-trip error of that line.
+fn aligned_end(a: DVec2, b: DVec2, from: DVec2, to: DVec2, error: f64) -> Option<DVec2> {
+    let edge = b - a;
+    let bound = error * (edge.x.abs() + edge.y.abs());
+    if orient(a, b, to).abs() > bound || orient(a, b, from).abs() > bound {
+        return None;
+    }
+    let q = a + edge * ((to - a).dot(edge) / edge.dot(edge));
+    let delta = (q - to).abs();
+    (q.is_finite() && delta.x.max(delta.y) <= error && orient(a, b, q) >= 0.).then_some(q)
+}
+
+// Horizontal trace in the owner frame. Lift only the final point and use
+// the incident face's winding for both containment and the wall normal.
+struct TraceEnd {
+    key: SurfaceKey,
+    point: DVec2,
+    wall: Option<usize>,
+    t: f64,
+}
+
 impl<V: SurfacePoint> NavQuery<'_, V> {
     /// Extract whole intersecting wall fragments in key and side order. Ignore output on error.
     pub fn collect_wall_segments(
@@ -366,6 +396,8 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
 
     /// Follow the projected segment on the start sheet. Only continuous portals can change faces.
     /// The start must be vertically within `max_climb`. The end elevation follows the surface.
+    /// At coincident walls, `position` can be rounded inward to keep a follow-up
+    /// trace on the same side. `t` still measures the original intersection.
     pub fn nav_raycast(
         &self,
         start: V,
@@ -393,7 +425,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
     ) -> NavRaycastResult<V> {
         use NavRaycastOutcome::*;
         let root = &self.0.root;
-        let mut result = NavRaycastResult {
+        let result = NavRaycastResult {
             outcome: NoSurface,
             position: start,
             normal: V::default(),
@@ -412,109 +444,174 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         } else {
             root.frame(anchor.key.island)
         };
-        result.position = anchor.point;
-        let mut hit = self.trace(
-            anchor.key,
-            anchor.point,
-            pose.world_to_local(end),
-            pose.roundtrip_error_bound(end),
-            f,
-            result,
-        );
-        hit.position = pose.local_to_world(hit.position);
-        hit.normal = pose.local_dir_to_world(hit.normal);
-        hit
+        let from = anchor.point.plane();
+        let to = pose.world_to_local(end).plane();
+        let error = pose.roundtrip_error_bound(end);
+        let mut trace = self.trace(anchor.key, from, to, error, f);
+        // A transformed collinear ray can round out through the wall before
+        // reaching the next face. Retry once from the original start so all
+        // intervening portals are checked against one consistent segment.
+        if error > 0.
+            && let Some(i) = trace.wall
+        {
+            let owner = &root.tiles[&trace.key.tile_key()];
+            let points = owner.points(owner.index(trace.key)).map(V::plane);
+            let (a, b) = (points[i], points[(i + 1) % 3]);
+            if let Some(end) = aligned_end(a, b, from, to, error) {
+                trace = self.trace(anchor.key, from, end, error, f);
+            }
+        }
+        let TraceEnd {
+            key,
+            point,
+            wall,
+            t,
+        } = trace;
+        let tile = &root.tiles[&key.tile_key()];
+        let face = tile.index(key);
+        let tri = tile.points(face).map(V::plane);
+        let p = projection::on_face(point, tri, wall);
+        let lift = |p: DVec2| {
+            let y = tile
+                .height_at(face, p.x, p.y)
+                .unwrap_or(anchor.point.xyz().y);
+            pose.local_to_world(V::from_xyz(DVec3::new(p.x, y, p.y)))
+        };
+        let mut position = lift(p);
+        // A position-only continuation would otherwise break ties by key
+        // and could switch sides of an unlinked, coincident wall. Only probe
+        // on a boundary or within the transform's rounding envelope.
+        let error = pose.roundtrip_error_bound(position);
+        let boundary = (0..3).any(|i| {
+            let (a, b) = (tri[i], tri[(i + 1) % 3]);
+            let d = (b - a).abs();
+            orient(a, b, p) <= error * (d.x + d.y)
+        });
+        if boundary {
+            let stays = |q| {
+                let Some(next) = root.nearest(q, extents, Some(f), true, local) else {
+                    return false;
+                };
+                // A nearby face may share just a closed part of a seam.
+                next.key == key
+                    || (0..3).any(|i| {
+                        wall != Some(i)
+                            && root.portal(key, i as u8, f).is_some_and(|portal| {
+                                portal.dest == next.key
+                                    && portal.admits_point(tri[i], tri[(i + 1) % 3], p)
+                            })
+                    })
+            };
+            if !stays(position) {
+                let mut previous = position;
+                for q in projection::inward(p, tri) {
+                    let candidate = lift(q);
+                    if candidate != previous && stays(candidate) {
+                        position = candidate;
+                        break;
+                    }
+                    previous = candidate;
+                }
+            }
+        }
+        let normal = wall.map_or_else(V::default, |i| {
+            let vertices = tile.points(face);
+            pose.local_dir_to_world(normal(vertices[i], vertices[(i + 1) % 3]))
+        });
+        NavRaycastResult {
+            outcome: if wall.is_some() { Hit } else { Clear },
+            position,
+            normal,
+            t,
+            last: Some(key),
+        }
     }
     fn trace(
         &self,
         mut key: SurfaceKey,
-        start: V,
-        end: V,
+        from: DVec2,
+        to: DVec2,
         error: f64,
         f: &NavQueryFilter,
-        mut result: NavRaycastResult<V>,
-    ) -> NavRaycastResult<V> {
-        use NavRaycastOutcome::*;
+    ) -> TraceEnd {
         let root = &self.0.root;
-        let (from, to) = (start.plane(), end.plane());
-        let dir = to - from;
+        let mut entry = 0.;
         // Convex faces have a single ray interval. Vertex fans may consume several
         // portals at the same t, but a non-overlapping walk cannot revisit a face.
-        for _ in 0..root.face_count {
+        let mut remaining = root.face_count;
+        loop {
             let tile = &root.tiles[&key.tile_key()];
-            let face = tile.index(key);
-            let points = tile.points(face);
-            result.last = Some(key);
+            let points = tile.points(tile.index(key)).map(V::plane);
             if error > 0.
-                && let Some(q) = projection::horizontal_foot(end.xyz(), points.map(V::xyz), error)
+                && let Some(point) = projection::horizontal_foot(to, points, error)
             {
-                result.outcome = Clear;
-                result.t = 1.;
-                result.normal = V::default();
-                result.position = V::from_xyz(DVec3::new(
-                    q.x,
-                    elevation(points.map(V::xyz), DVec2::new(q.x, q.z)),
-                    q.z,
-                ));
-                return result;
+                return TraceEnd {
+                    key,
+                    point,
+                    wall: None,
+                    t: 1.,
+                };
             }
             let mut exit = None;
-            for side in 0..3u8 {
-                let a = points[side as usize];
-                let b = points[(side as usize + 1) % 3];
-                let finish = orient(a.plane(), b.plane(), to);
+            for side in 0..3 {
+                let a = points[side];
+                let b = points[(side + 1) % 3];
+                let finish = orient(a, b, to);
                 if finish >= 0. {
                     continue;
                 }
-                let left = orient(from, to, a.plane());
-                let right = orient(from, to, b.plane());
+                let left = orient(from, to, a);
+                let right = orient(from, to, b);
                 if left > 0. || right < 0. || left == right {
                     continue;
                 }
-                let initial = orient(a.plane(), b.plane(), from);
-                let t = (initial / (initial - finish)).clamp(result.t, 1.);
+                let initial = orient(a, b, from);
+                let t = (initial / (initial - finish)).clamp(entry, 1.);
                 let next = if left == 0. || right == 0. {
                     let vertex = if left == 0. { a } else { b };
-                    match root.vertex_exit(key, vertex.plane(), to, f) {
+                    match root.vertex_exit(key, vertex, to, f) {
                         Ok(destination) => Some(destination),
                         Err((last, index)) => {
-                            let owner = &root.tiles[&last.tile_key()];
-                            let incident = owner.points(owner.index(last));
-                            result.outcome = Hit;
-                            result.last = Some(last);
-                            result.position = incident
-                                .into_iter()
-                                .find(|v| v.plane() == vertex.plane())
-                                .unwrap();
-                            result.normal = normal(incident[index], incident[(index + 1) % 3]);
-                            result.t = t;
-                            return result;
+                            return TraceEnd {
+                                key: last,
+                                point: vertex,
+                                wall: Some(index),
+                                t,
+                            };
                         }
                     }
                 } else {
-                    root.portal(key, side, f).and_then(|portal| {
+                    root.portal(key, side as u8, f).and_then(|portal| {
                         // Measure directly from A, even when B's local parameter rounds to 1.
                         let t_canon = if portal.reverse { right } else { -left } / (right - left);
                         portal.contains(t_canon).then_some(portal.dest)
                     })
                 };
-                exit = Some((t, normal(a, b), next));
+                exit = Some((t, side, next));
                 break;
             }
-            let (t, n, next) = exit.unwrap_or((1., V::default(), None));
-            let p = if t == 1. { to } else { from + dir * t };
-            let y = tile
-                .height_at(face, p.x, p.y)
-                .unwrap_or(result.position.xyz().y);
-            result.position = V::from_xyz(DVec3::new(p.x, y, p.y));
-            result.t = t;
-            result.normal = n;
-            result.outcome = if exit.is_some() { Hit } else { Clear };
-            let Some(dest) = next else {
-                return result;
+            let Some((t, side, next)) = exit else {
+                return TraceEnd {
+                    key,
+                    point: to,
+                    wall: None,
+                    t: 1.,
+                };
             };
-            key = dest;
+            if let Some(dest) = next
+                && remaining > 1
+            {
+                remaining -= 1;
+                key = dest;
+                entry = t;
+                continue;
+            }
+            return TraceEnd {
+                key,
+                point: from + (to - from) * t,
+                wall: Some(side),
+                t,
+            };
         }
-        result
     }
 }

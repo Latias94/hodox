@@ -8,6 +8,9 @@ use std::sync::Arc;
 
 mod avoidance;
 mod large_world;
+mod links;
+mod routes;
+mod sliding;
 
 const A: TileCoord = TileCoord(0, 0);
 const B: TileCoord = TileCoord(1, 0);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::math::orient;
 use core::borrow::Borrow;
 use verim::{DVec2, DVec3};
 
@@ -36,12 +37,66 @@ pub(super) struct Anchor<V> {
 fn horizontal(p: DVec3) -> DVec2 {
     DVec2::new(p.x, p.z)
 }
+fn inside_2d(p: DVec2, tri: [DVec2; 3]) -> bool {
+    p.is_finite() && (0..3).all(|i| orient(tri[i], tri[(i + 1) % 3], p) >= 0.)
+}
 fn inside(p: DVec3, tri: [DVec3; 3]) -> bool {
-    (0..3).all(|i| {
-        let a = horizontal(tri[i]);
-        let b = horizontal(tri[(i + 1) % 3]);
-        crate::math::orient(a, b, horizontal(p)) >= 0.
+    inside_2d(horizontal(p), tri.map(horizontal))
+}
+
+// A rounded convex combination can lie outside a sliver. Test every edge
+// with the same predicate as admission, without widening the face.
+pub(super) fn inward(p: DVec2, tri: [DVec2; 3]) -> impl Iterator<Item = DVec2> {
+    let center = (tri[0] + tri[1] + tri[2]) / 3.;
+    core::iter::successors(Some(f64::EPSILON), |&t| (t < 1.).then_some(t * 4.))
+        .map(move |t| p * (1. - t) + center * t)
+        .filter(move |&q| inside_2d(q, tri))
+}
+
+fn edge_foot(p: DVec2, mut a: DVec2, mut b: DVec2) -> DVec2 {
+    if b.to_array() < a.to_array() {
+        core::mem::swap(&mut a, &mut b);
+    }
+    let d = b - a;
+    let squared = d.dot(d);
+    let t = if squared.is_normal() {
+        (p - a).dot(d) / squared
+    } else {
+        // A finite edge can have an unrepresentable squared length.
+        let scale = d.x.abs().max(d.y.abs());
+        let unit = d / scale;
+        ((p - a) / scale).dot(unit) / unit.dot(unit)
+    }
+    .clamp(0., 1.);
+    a * (1. - t) + b * t
+}
+
+fn repair(q: DVec2, tri: [DVec2; 3], side: usize) -> DVec2 {
+    if inside_2d(q, tri) {
+        return q;
+    }
+    // A rounded centroid need not be inside a triangle one ULP wide.
+    inward(q, tri).next().unwrap_or_else(|| {
+        let a = tri[side];
+        let b = tri[(side + 1) % 3];
+        if (q - a).length_squared() <= (q - b).length_squared() {
+            a
+        } else {
+            b
+        }
     })
+}
+
+pub(super) fn on_face(p: DVec2, tri: [DVec2; 3], wall: Option<usize>) -> DVec2 {
+    if inside_2d(p, tri) {
+        return p;
+    }
+    let i = wall.unwrap_or_else(|| {
+        (0..3)
+            .find(|&i| orient(tri[i], tri[(i + 1) % 3], p) < 0.)
+            .unwrap_or(0)
+    });
+    repair(edge_foot(p, tri[i], tri[(i + 1) % 3]), tri, i)
 }
 fn contains(lo: DVec3, hi: DVec3, p: DVec3) -> bool {
     p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z
@@ -125,8 +180,8 @@ fn clip_box(tri: [DVec3; 3], lo: DVec3, hi: DVec3) -> Option<([DVec3; 9], usize)
 
 // Keep exact containment for identity and island-local queries. Otherwise
 // project to the nearest edge within the transform's rounding envelope.
-pub(super) fn horizontal_foot(p: DVec3, tri: [DVec3; 3], error: f64) -> Option<DVec3> {
-    if inside(p, tri) {
+pub(super) fn horizontal_foot(p: DVec2, tri: [DVec2; 3], error: f64) -> Option<DVec2> {
+    if inside_2d(p, tri) {
         return Some(p);
     }
     if error == 0. {
@@ -135,18 +190,17 @@ pub(super) fn horizontal_foot(p: DVec3, tri: [DVec3; 3], error: f64) -> Option<D
     let mut best = None;
     let mut distance = f64::INFINITY;
     for i in 0..3 {
-        let a = tri[i];
-        let b = tri[(i + 1) % 3];
-        let d = horizontal(b - a);
-        let t = (horizontal(p - a).dot(d) / d.dot(d)).clamp(0., 1.);
-        let q = a * (1. - t) + b * t;
-        let v = horizontal(q - p);
+        let q = edge_foot(p, tri[i], tri[(i + 1) % 3]);
+        let v = q - p;
         if v.x.abs().max(v.y.abs()) <= error && v.dot(v) < distance {
-            best = Some(q);
+            best = Some((q, i));
             distance = v.dot(v);
         }
     }
-    best
+    let (q, i) = best?;
+    let q = repair(q, tri, i);
+    let v = q - p;
+    (v.x.abs().max(v.y.abs()) <= error).then_some(q)
 }
 
 impl<V: SurfacePoint> NavSnapshot<V> {
@@ -197,10 +251,12 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                         return;
                     }
                     let tri = tile.points(face).map(V::xyz);
-                    let candidate = if vertical || (e == DVec3::ZERO && error > 0.) {
-                        horizontal_foot(p, tri, error).and_then(|q| {
-                            tile.height_at(face, q.x, q.z)
-                                .map(|y| DVec3::new(q.x, y, q.z))
+                    // A singleton box must reproduce the ray's lift exactly.
+                    // Orthogonal projection can round even an on-plane point away.
+                    let candidate = if vertical || e == DVec3::ZERO {
+                        horizontal_foot(horizontal(p), tri.map(horizontal), error).and_then(|q| {
+                            tile.height_at(face, q.x, q.y)
+                                .map(|y| DVec3::new(q.x, y, q.y))
                         })
                     } else if pose.yaw_rad == 0. {
                         closest(p, tri, tile.normal(face), lo, hi)

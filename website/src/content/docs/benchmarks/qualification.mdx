@@ -42,6 +42,10 @@ These labels identify regression scenarios in the hodox tests. They describe wha
 | Recast #793 | Stacked tile edges at 0.9× and 1.5× maximum climb | Only the smaller step admits a path and ray. Unconnected upper floors remain separate. |
 | Recast #416, Polyanya #66 | Three floors at a seam vertex | Nearest projection selects the expected height, sheet and tile. |
 | Recast #73 | Partial and carved portals | Short rays advance the remaining corridor across legal openings. |
+| Recast #263, #367, #377 | [Wall slides](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/tests/contracts/m8_competitor_stress/sliding.rs) at `2^24` | A follow-up ray stays on the starting side of an unlinked wall. |
+| Recast #113, #139, #195 | [Carved link endpoints](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/tests/contracts/m8_competitor_stress/links.rs) | Masks close crossings immediately. Rebuilding restores eligible links after checkpoint or delta replay. |
+| Recast #106, #417, #735 | [Stacked turns and partial routes](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/tests/contracts/m8_competitor_stress/routes.rs) | Both ramp creases survive pulling. Route costs include the segment to the returned endpoint. |
+| Recast #232, #650 | Reordered faces and zero-area triangles | Both bake modes produce stable bundle bytes for each input permutation. |
 | Recast #477, #235, #116 and Landmass #192 | Destination streams in after its link | Dormant links rebind with direction and cost intact across checkpoint recovery. |
 | Rerecast #64 | Pillar and exposed faces around a hole | Excluded ground stays blocked and the funnel detours. |
 | Rerecast #29 | Degenerate, nonfinite, subcell and large-coordinate soups | Validate raster inputs and keep coordinates local. |
