@@ -67,7 +67,7 @@ mod heightfield3d;
 #[cfg(feature = "3d-rerecast")]
 mod tiled;
 #[cfg(feature = "3d-rerecast")]
-pub use {bake3d::*, heightfield3d::*, tiled::bake_tiled_3d_to_bundle};
+pub use {bake3d::*, heightfield3d::*, rerecast, tiled::bake_tiled_3d_to_bundle};
 
 pub use hodox_cook::{
     TileGridSpec,
