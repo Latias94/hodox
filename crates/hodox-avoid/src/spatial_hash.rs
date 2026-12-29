@@ -1,5 +1,5 @@
-use crate::{AvoidAgentInput, PassiveObstacle, WallSegment, overlaps};
-use alloc::{vec, vec::Vec};
+use crate::{AvoidAgentInput, AvoidNeighbor, PassiveObstacle, WallSegment};
+use alloc::vec::Vec;
 use verim::DVec2;
 
 const END: usize = usize::MAX;
@@ -14,7 +14,6 @@ pub(super) struct Grid {
 struct Entry {
     cell: [i64; 2],
     next: usize,
-    reach: f64,
 }
 
 fn bucket([x, y]: [i64; 2], count: usize) -> usize {
@@ -31,61 +30,57 @@ fn cell(x: f64) -> i64 {
     floor.clamp(i64::MIN + 1, i64::MAX - 1)
 }
 
-fn reach(a: &AvoidAgentInput, horizon: f64) -> f64 {
+pub(super) fn reach(a: &AvoidNeighbor, horizon: f64) -> f64 {
     let speed = f64::from(a.max_speed).max(DVec2::from(a.velocity).length());
     f64::from(a.radius) + horizon * speed
 }
 
 impl Grid {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            heads: vec![END; capacity],
-            entries: Vec::with_capacity(capacity),
-        }
+    pub fn reserve_for(&mut self, agents: usize) {
+        crate::reserve(&mut self.heads, agents);
+        crate::reserve(&mut self.entries, agents);
     }
 
-    pub fn build(&mut self, agents: &[AvoidAgentInput], horizon: f64) {
-        self.heads.fill(END);
+    pub fn capacity(&self) -> usize {
+        self.entries.capacity().min(self.heads.capacity())
+    }
+
+    pub fn build(&mut self, agents: &[AvoidAgentInput]) {
+        self.heads.clear();
+        self.heads.resize(agents.len(), END);
         self.entries.clear();
         if agents.is_empty() {
             return;
         }
-        let max_reach = agents.iter().map(|a| reach(a, horizon)).fold(0.0, f64::max);
-        // Round twice the maximum swept radius up to a power of two. Scaling
-        // binary32 positions by this width is exact in binary64, even at seams.
-        let diameter = 2.0 * max_reach;
+        // A one-way peer can be projected over the owner's longer horizon.
+        let horizon = agents
+            .iter()
+            .map(|a| f64::from(a.agent.horizon))
+            .fold(0.0, f64::max);
+        let max_reach = agents
+            .iter()
+            .map(|a| reach(&a.agent, horizon))
+            .fold(0.0, f64::max);
+        // Distance subtraction can round down across zero, e.g. 1 - (-1e-17).
+        // Pad before rounding up to a power of two so the 3x3 stencil still
+        // includes such ties. Scaling binary32 positions then stays exact.
+        let diameter = 2.0 * max_reach * (1.0 + 8.0 * f64::EPSILON);
         let mask = (1_u64 << 52) - 1;
         let width = f64::from_bits((diameter.to_bits() + mask) & !mask);
-        for (i, agent) in agents.iter().enumerate() {
-            let key = [agent.position.x, agent.position.y].map(|x| cell(f64::from(x) / width));
+        for (i, input) in agents.iter().enumerate() {
+            let p = input.agent.position;
+            let key = [p.x, p.y].map(|x| cell(f64::from(x) / width));
             let slot = bucket(key, self.heads.len());
             self.entries.push(Entry {
                 cell: key,
                 next: self.heads[slot],
-                reach: reach(agent, horizon),
             });
             self.heads[slot] = i;
         }
     }
 
-    pub fn capacity(&self) -> usize {
-        self.entries.capacity()
-    }
-
-    pub fn neighbors(&self, agents: &[AvoidAgentInput], i: usize, out: &mut Vec<usize>) {
+    pub fn candidates(&self, i: usize, out: &mut Vec<usize>) {
         out.clear();
-        self.visit_neighbors(agents, i, |j| out.push(j));
-        out.sort_unstable_by_key(|&j| agents[j].id);
-    }
-
-    pub fn neighbor_count(&self, agents: &[AvoidAgentInput], i: usize) -> usize {
-        let mut count = 0;
-        self.visit_neighbors(agents, i, |_| count += 1);
-        count
-    }
-
-    fn visit_neighbors<F: FnMut(usize)>(&self, agents: &[AvoidAgentInput], i: usize, mut visit: F) {
-        let a = &agents[i];
         let [x, y] = self.entries[i].cell;
         for dx in -1..=1 {
             for dy in -1..=1 {
@@ -93,13 +88,8 @@ impl Grid {
                 let mut j = self.heads[bucket(key, self.heads.len())];
                 while j != END {
                     let entry = &self.entries[j];
-                    let b = &agents[j];
-                    if i != j && entry.cell == key && overlaps(a.height_span, b.height_span) {
-                        let d = DVec2::from(b.position) - DVec2::from(a.position);
-                        let limit = self.entries[i].reach + entry.reach;
-                        if d.dot(d) <= limit * limit {
-                            visit(j);
-                        }
+                    if i != j && entry.cell == key {
+                        out.push(j);
                     }
                     j = entry.next;
                 }

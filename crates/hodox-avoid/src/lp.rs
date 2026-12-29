@@ -221,7 +221,7 @@ pub(super) fn solve(
     projected: &mut Vec<Line>,
     clears_walls: impl Fn(DVec2) -> bool,
 ) -> AvoidOutcome {
-    let speed = f64::from(agent.max_speed);
+    let speed = f64::from(agent.speed_limit);
     let (mut v, mut required) = solve_prefix::<false>(
         lines,
         wall_count,
