@@ -35,31 +35,31 @@ fn xy(p: Q) -> [f64; 2] {
 impl Harbor {
     pub fn new() -> Self {
         let mut world = NavWorld3d::new();
-        let link = world.allocate_link_id().unwrap();
         let mut tx = world.begin_transaction();
         tx.mount_tile(A, rect(0., 6.5, 1.5, 6.5));
         tx.mount_island(SHIP, pose(0));
         tx.mount_tile_on_island(SHIP, A, rect(0., 5.5, -1.85, 1.85));
-        tx.upsert_anchored_link(
-            link,
-            OffMeshLinkDesc {
-                start: LinkAnchor::IslandLocal {
-                    island: IslandId(0),
-                    point: DOCK,
+        let link = tx
+            .create_link(
+                OffMeshLinkDesc {
+                    start: LinkAnchor::IslandLocal {
+                        island: IslandId(0),
+                        point: DOCK,
+                    },
+                    end: LinkAnchor::IslandLocal {
+                        island: SHIP,
+                        point: BOARD,
+                    },
+                    bidirectional: true,
+                    area: area(),
+                    tag: 4,
+                    traversal: OffMeshKind(7),
+                    cost_multiplier: 1.,
+                    max_snap_distance: 0.05,
                 },
-                end: LinkAnchor::IslandLocal {
-                    island: SHIP,
-                    point: BOARD,
-                },
-                bidirectional: true,
-                area: area(),
-                tag: 4,
-                traversal: NavTraversalKind::OffMesh(7),
-                cost_multiplier: 1.,
-                max_snap_distance: 0.05,
-            },
-            OffMeshLinkPolicy::Open,
-        );
+                OffMeshLinkPolicy::Open,
+            )
+            .unwrap();
         world.commit(tx).unwrap();
         Self { world, link }
     }
@@ -130,6 +130,22 @@ impl Harbor {
             .collect();
         let plank = v.link(self.link).unwrap().points.map(xy);
         let gate = v.policy(self.link).unwrap();
+        // Only the gangplank is a host-managed traversal. Trace each walk
+        // from its fixed departure so the saved progress fully defines it.
+        let mut scratch = QueryScratch::default();
+        let mut visits = [SurfaceVisit::default(); 4];
+        let mut walk = |from: Q, to: Q, fraction: f64| {
+            let q = v.query();
+            let start = q
+                .nearest_surface(from, Q::ZERO, filter())
+                .unwrap()
+                .location();
+            let request =
+                SurfaceMotionRequest::stop(start, (to - from) * fraction, QueryBudget(64));
+            q.move_along_surface(request, filter(), &mut scratch, &mut visits)
+                .location
+                .point
+        };
         let mut agents = Vec::new();
         for (i, &p) in progress.iter().enumerate() {
             let start = Q::new(
@@ -138,11 +154,15 @@ impl Harbor {
                 if i < 3 { 3.15 } else { 4.85 },
             );
             let at = if p <= WAIT {
-                start.lerp(DOCK, f64::from(p) / f64::from(WAIT))
+                walk(start, DOCK, f64::from(p) / f64::from(WAIT))
             } else if p < LANDED {
                 DOCK.lerp(pose.local_to_world(BOARD), f64::from(p - WAIT) / 60.)
             } else {
-                pose.local_to_world(BOARD.lerp(target(i), f64::from(p - LANDED) / 60.))
+                walk(
+                    pose.local_to_world(BOARD),
+                    pose.local_to_world(target(i)),
+                    f64::from(p - LANDED) / 60.,
+                )
             };
             agents.push(xy(at));
         }

@@ -17,9 +17,10 @@ pub struct Edits {
 }
 
 impl Edits {
-    fn record(&mut self, delta: PortalDelta) {
-        self.delta = delta
-            .1
+    fn record(&mut self, publication: NavPublication) {
+        self.delta = publication
+            .delta
+            .portals
             .iter()
             .map(|change| {
                 let (kind, edge) = match change {
@@ -59,7 +60,7 @@ impl Yard {
             if siege && key.coord == A {
                 let mut pkg = TilePackage::new(rect(0., 7.5, 0., 8.));
                 pkg.variants.insert(TileVariantId(1), tile);
-                tx.mount_tile_package(A, pkg);
+                tx.mount_tile(A, pkg);
             } else {
                 tx.mount_tile(key.coord, tile);
             }
@@ -78,7 +79,7 @@ impl Yard {
         if open {
             tx.register_seam(self.seam.clone());
         }
-        e.record(self.world.commit(tx).unwrap().1);
+        e.record(self.world.commit(tx).unwrap());
     }
 
     pub fn edit(&mut self, e: &mut Edits, tick: u64, p: P) {
@@ -99,10 +100,10 @@ impl Yard {
             let id = ObstacleId(e.next);
             e.next += 1;
             let half = P::splat(0.5);
-            tx.upsert_obstacle(id, DynamicObstacle::new(p - half, p + half));
+            tx.upsert_obstacle(id, DynamicObstacle::aabb(p - half, p + half));
             e.boxes.push((id, p));
         }
-        e.record(self.world.commit(tx).unwrap().1);
+        e.record(self.world.commit(tx).unwrap());
         e.phase = "Masked";
         e.due = tick + 15;
     }
@@ -121,7 +122,7 @@ impl Yard {
             return;
         }
         if let Some(p) = report.publications.into_iter().next() {
-            e.record(p.delta);
+            e.record(p);
         }
         if self.world.next_dirty_tile().is_some() {
             e.phase = "Staged";
