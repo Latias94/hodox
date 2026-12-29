@@ -23,13 +23,12 @@ fn deck(origin: DVec3) -> NavTile3d {
 fn main() {
     let _guard = DeterministicFpGuard::enter();
     let mut world = NavWorld3d::new();
-    let gangplank = world.allocate_link_id().unwrap();
     let pier = PORT + DVec3::new(3.5, 0., 1.);
     let landing = DVec3::new(0.5, 0., 1.);
     let cabin = DVec3::new(3., 0., 1.);
     let berth = IslandPose3d::new(PORT + DVec3::X * 5., 0.).unwrap();
     let mut tx = world.begin_transaction_at(0);
-    tx.mount_tile(TILE, deck(PORT).into());
+    tx.mount_tile(TILE, deck(PORT));
     tx.mount_island(SHIP, berth);
     tx.mount_tile_on_island(SHIP, TILE, deck(DVec3::ZERO));
     let anchor = LinkAnchor3d::IslandLocal {
@@ -37,7 +36,7 @@ fn main() {
         point: landing,
     };
     let link = OffMeshLinkDesc::new(LinkAnchor3d::World(pier), anchor).tag(42);
-    tx.upsert_anchored_link(gangplank, link, Open);
+    let gangplank = tx.create_link(link, Open).unwrap();
     world.commit(tx).unwrap();
 
     let budget = QueryBudget(1024);
@@ -59,7 +58,7 @@ fn main() {
     assert!(world.view().policy(gangplank).unwrap().permits(false));
     let mut tx = world.begin_transaction_at(1);
     tx.set_link_policy(gangplank, DrainOnly);
-    let (draining, _) = world.commit(tx).unwrap();
+    let draining = world.commit(tx).unwrap().changes;
     let policy = world.view().policy(gangplank).unwrap();
     assert!(!policy.permits(false) && policy.permits(true));
     assert!(!route.corridor.validate(&draining, &world.view()));
@@ -68,11 +67,11 @@ fn main() {
     assert!(route.corridor.validate(&draining, &world.view()));
     let mut tx = world.begin_transaction_at(2);
     tx.set_link_policy(gangplank, Closed);
-    let (closed, _) = world.commit(tx).unwrap();
+    let closed = world.commit(tx).unwrap().changes;
     assert!(route.corridor.validate(&closed, &world.view()));
 
     let sailing = IslandPose3d::new(berth.translation, FRAC_PI_2).unwrap();
-    let (motion, _) = world.set_island_pose(SHIP, sailing).unwrap();
+    let motion = world.set_island_pose(SHIP, sailing).unwrap().changes;
     assert_eq!(motion.topology, closed.topology);
     assert_ne!(motion.pose, closed.pose);
     assert!(world.shift_origin(PORT));

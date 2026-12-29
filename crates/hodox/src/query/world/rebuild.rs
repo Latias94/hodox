@@ -1,13 +1,13 @@
 //! Safety masks and private work share the snapshot, never the query scratch.
 use super::*;
-use crate::carve::{CarveBudget, StepCarveReport, carve_dirty_tile};
+use crate::carve::{CarveBudget, CarveFailure, DeferredCarve, StepCarveReport, carve_dirty_tile};
 use alloc::collections::BTreeSet;
 use transaction::advance;
 
 // Test the actual plane against the slab, including boundary contact.
 pub(crate) fn overlaps<V: SurfacePoint>(
     tile: &NavTile<V>,
-    obstacle: DynamicObstacle<V>,
+    obstacle: &DynamicObstacle<V>,
     mut visit: impl FnMut(u32),
 ) -> bool {
     let (lo, hi) = obstacle.bounds(tile.profile());
@@ -21,10 +21,13 @@ pub(crate) fn overlaps<V: SurfacePoint>(
     found
 }
 
-// A validated carve may share a cut edge with the closed box. A nonzero
-// projected area inside the box would still permit walking through it.
-pub(crate) fn intrudes<V: SurfacePoint>(tile: &NavTile<V>, o: DynamicObstacle<V>) -> bool {
+// A carve may share a cut edge with the blocker. Reject positive-area overlap.
+pub(crate) fn intrudes<V: SurfacePoint>(tile: &NavTile<V>, o: &DynamicObstacle<V>) -> bool {
     let (lo, hi) = o.bounds(tile.profile());
+    if !matches!(o.shape, ObstacleShape::Aabb { .. }) {
+        return tile.contacts_bounds(lo, hi)
+            && crate::carve::shape_intrudes(tile, o).unwrap_or(true);
+    }
     let mut blocked = false;
     tile.visit_candidates(V::from_xyz(lo), V::from_xyz(hi), |i| {
         blocked |= overlap::intersects(tile.points(i).map(V::xyz), lo, hi, true);
@@ -33,7 +36,7 @@ pub(crate) fn intrudes<V: SurfacePoint>(tile: &NavTile<V>, o: DynamicObstacle<V>
 }
 
 impl<V: SurfacePoint> NavSnapshot<V> {
-    fn cover(&mut self, coord: TileKey, obstacle: DynamicObstacle<V>) -> bool {
+    fn cover(&mut self, coord: TileKey, obstacle: &DynamicObstacle<V>) -> bool {
         let tile = &self.tiles[&coord];
         let mut hits = Vec::new();
         if !overlaps(tile, obstacle, |i| hits.push(i)) {
@@ -109,17 +112,18 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         tick: u64,
         edits: BTreeMap<ObstacleId, Option<DynamicObstacle<V>>>,
         products: &BTreeSet<TileKey>,
+        retired_islands: &BTreeSet<IslandId>,
         changed: &mut BTreeSet<TileKey>,
     ) -> Result<(), TransactionError> {
         if edits.is_empty() && products.is_empty() {
             return Ok(());
         }
-        if edits.values().flatten().any(|&o| !self.valid_bounds(o))
+        if edits.values().flatten().any(|o| !self.valid_bounds(o))
             || (!products.is_empty()
                 && self
                     .obstacles
                     .iter()
-                    .any(|(id, &o)| !edits.contains_key(id) && !self.valid_bounds(o)))
+                    .any(|(id, o)| !edits.contains_key(id) && !self.valid_bounds(o)))
         {
             return Err(TransactionError::InvalidObstacle);
         }
@@ -128,12 +132,18 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         let mut retired_groups = BTreeSet::new();
         for &c in products {
             self.masks.remove(&c);
+            if retired_islands.contains(&c.0) {
+                if let Some(p) = self.dirty.remove(&c) {
+                    retired_groups.insert(p.group);
+                }
+                continue;
+            }
             if self.tiles.contains_key(&c)
                 && let Some(work) = self.dirty.get(&c)
             {
                 // Reproject even footprints no longer present in the live set.
                 for footprint in work.footprints.clone() {
-                    self.cover(c, footprint);
+                    self.cover(c, &footprint);
                 }
             }
             if !self.tiles.contains_key(&c)
@@ -154,30 +164,30 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         // still requires one coupled rebuild, even on a fresh streaming mount.
         let mut inputs = edits;
         if !products.is_empty() {
-            for (&id, &o) in self.obstacles.iter() {
+            for (&id, o) in self.obstacles.iter() {
                 if o.active
                     && products.iter().any(|c| {
-                        c.0 == IslandId(0) && self.mounted.contains_key(c) && self.affected(*c, o)
+                        c.0 == o.island && self.mounted.contains_key(c) && self.affected(*c, o)
                     })
                 {
-                    inputs.entry(id).or_insert(Some(o));
+                    inputs.entry(id).or_insert_with(|| Some(o.clone()));
                 }
             }
         }
         let tiles = self.tiles.clone();
         for (id, edit) in inputs {
-            let prior = match edit {
-                Some(o) if self.obstacles.get(&id) == Some(&o) => None,
-                Some(o) => self.obstacles.insert(id, o),
+            let prior = match &edit {
+                Some(o) if self.obstacles.get(&id) == Some(o) => None,
+                Some(o) => self.obstacles.insert(id, o.clone()),
                 None => self.obstacles.remove(&id),
             };
             let mut coords = BTreeSet::new();
             let mut coverage = Vec::new();
             for o in [prior, edit].into_iter().flatten().filter(|o| o.active) {
-                for &c in tiles.keys().filter(|k| k.0 == IslandId(0)) {
-                    if self.cover(c, o) || self.peer_contact(c, o) {
+                for &c in tiles.keys().filter(|k| k.0 == o.island) {
+                    if self.cover(c, &o) || self.peer_contact(c, &o) {
                         coords.insert(c);
-                        coverage.push((c, o));
+                        coverage.push((c, o.clone()));
                     }
                 }
             }
@@ -201,7 +211,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             if let Some(p) = self.dirty.get_mut(&key) {
                 let base = self.mounted[&key].selected();
                 p.sheets.clear();
-                for &o in &p.footprints {
+                for o in &p.footprints {
                     overlaps(base, o, |i| p.sheets.push(base.sheets()[i as usize]));
                 }
                 p.sheets.sort_unstable();
@@ -218,37 +228,41 @@ impl<V: SurfacePoint> NavSnapshot<V> {
     ) -> Result<bool, TransactionError> {
         let base = self.mounted[&coord].selected();
         let active = self.active_on(coord);
-        let tile = match replacement {
+        let (tile, origins) = match replacement {
             TileReplacement::FullyBlocked => {
                 return active
                     .then_some(true)
                     .ok_or(TransactionError::InvalidOverlay);
             }
-            TileReplacement::Surface { tile, seams } => {
+            TileReplacement::Surface {
+                tile,
+                seams,
+                origins,
+            } => {
                 seams.sort_unstable_by(|a, b| {
                     a.border
                         .cmp(&b.border)
                         .then_with(|| a.interval[0].total_cmp(&b.interval[0]))
                 });
-                self.check_fragments(coord, tile, seams)
+                self.check_fragments(coord, tile, seams, origins)
                     .map_err(TransactionError::Surface)?;
-                tile
+                (tile, origins)
             }
-            TileReplacement::Inherited(tile) => tile,
+            TileReplacement::Inherited { tile, origins } => (tile, origins),
         };
         if tile.triangles().is_empty()
             || tile.profile() != base.profile()
             || tile.wall_convention() != base.wall_convention()
-            || !crate::carve::contained(base, tile)
+            || !crate::carve::contained(base, tile, origins)
             || self
                 .obstacles
                 .values()
-                .any(|&o| o.active && intrudes(tile, o))
+                .any(|o| o.island == coord.0 && o.active && intrudes(tile, o))
         {
             return Err(TransactionError::InvalidOverlay);
         }
         if active {
-            validation::check_clearance(base, tile, &self.seam_edges(coord))?;
+            validation::check_clearance(base, tile, origins, &self.seam_edges(coord))?;
         }
         Ok(active)
     }
@@ -316,10 +330,9 @@ impl<V: SurfacePoint> NavWorld<V> {
         &mut self,
         token: &PublicationToken,
         group: CoupledGroupId,
-        coord: TileCoord,
+        key: TileKey,
         tile: impl Into<TileReplacement<V>>,
-    ) -> Result<Option<(NavChangeSet, PortalDelta)>, TransactionError> {
-        let key = static_key(coord);
+    ) -> Result<Option<NavPublication>, TransactionError> {
         if !self.validate_publication_token(token)
             || self
                 .root
@@ -333,25 +346,6 @@ impl<V: SurfacePoint> NavWorld<V> {
             return Err(TransactionError::ProvisionalConflict);
         }
         let mut tile = tile.into();
-        // A custom builder using NavTile::new gets local component zero.
-        // Resolve it to the sole source sheet before validating or persisting
-        // the result. Never infer a sheet on a multi-sheet selection.
-        let base = self.root.mounted[&key].selected();
-        if let TileReplacement::Surface { tile: product, .. } | TileReplacement::Inherited(product) =
-            &mut tile
-            && let Some(&sheet) = base.sheets().first()
-            && sheet != SurfaceSheetId(0)
-            && base.sheets().iter().all(|&s| s == sheet)
-            && product.sheets().iter().all(|&s| s == SurfaceSheetId(0))
-        {
-            let sheets = alloc::vec![sheet; product.triangles().len()];
-            *product = Arc::new(
-                (**product)
-                    .clone()
-                    .with_surface_ids(Some(sheets), None)
-                    .map_err(|_| TransactionError::InvalidOverlay)?,
-            );
-        }
         self.root.check_overlay(key, &mut tile)?;
         if self
             .root
@@ -380,8 +374,18 @@ impl<V: SurfacePoint> NavWorld<V> {
         budget: usize,
         mut build: impl FnMut(DirtyTile<'_, V>) -> R,
     ) -> Result<Vec<DirtyPublication>, TransactionError> {
-        self.step_queue(tick, budget, false, |_, input| build(input).into())
-            .map(|report| report.publications)
+        self.step_queue(tick, budget, false, |_, input| Ok(build(input).into()))
+            .map(|report| {
+                report
+                    .publications
+                    .into_iter()
+                    .map(|NavPublication { changes, delta }| DirtyPublication {
+                        tick,
+                        changes,
+                        delta,
+                    })
+                    .collect()
+            })
     }
 
     /// Rebuild up to `max_tiles` from their immutable selections using Tier 1 carving.
@@ -424,10 +428,9 @@ impl<V: SurfacePoint> NavWorld<V> {
                     root.mounted.get(&(island, peer))?.selected().as_ref(),
                 ))
             });
-            match carve_dirty_tile(input, seams, carve_budget) {
-                Ok(replacement) => BuildStepResult::Ready(replacement),
-                Err(_) => BuildStepResult::Deferred,
-            }
+            carve_dirty_tile(input, seams, carve_budget)
+                .map(BuildStepResult::Ready)
+                .map_err(CarveFailure::Construction)
         })
     }
 
@@ -436,7 +439,10 @@ impl<V: SurfacePoint> NavWorld<V> {
         tick: u64,
         budget: usize,
         defer_invalid_geometry: bool,
-        mut build: impl FnMut(&NavSnapshot<V>, DirtyTile<'_, V>) -> BuildStepResult<V>,
+        mut build: impl FnMut(
+            &NavSnapshot<V>,
+            DirtyTile<'_, V>,
+        ) -> Result<BuildStepResult<V>, CarveFailure>,
     ) -> Result<StepCarveReport, TransactionError> {
         // Never lose the output of an earlier group if a later validation fails.
         let mut batch = Self {
@@ -446,23 +452,33 @@ impl<V: SurfacePoint> NavWorld<V> {
         };
         let mut published = Vec::new();
         let mut deferred = BTreeSet::new();
+        let mut failures = Vec::new();
         let mut remaining = budget;
         while remaining > 0 {
             let Some(input) = batch.next_eligible(&deferred) else {
                 break;
             };
-            let (group, coord) = (input.group, input.key.1);
+            let (group, coord) = (input.group, input.key);
             // Tier 1 charges attempts. Custom builders retain completion-based budgets.
             if defer_invalid_geometry {
                 remaining -= 1;
             }
             let tile = match build(&batch.root, input) {
-                BuildStepResult::Ready(t) => t,
-                BuildStepResult::Deferred => {
+                Err(reason) => {
+                    deferred.insert(group);
+                    failures.push(DeferredCarve {
+                        group,
+                        tile: coord,
+                        reason,
+                    });
+                    continue;
+                }
+                Ok(BuildStepResult::Ready(t)) => t,
+                Ok(BuildStepResult::Deferred) => {
                     deferred.insert(group);
                     continue;
                 }
-                BuildStepResult::BudgetExhausted => break,
+                Ok(BuildStepResult::BudgetExhausted) => break,
             };
             match batch.stage_tile_replacement(&batch.issue_publication_token(), group, coord, tile)
             {
@@ -470,33 +486,30 @@ impl<V: SurfacePoint> NavWorld<V> {
                     if !defer_invalid_geometry {
                         remaining -= 1;
                     }
-                    if let Some((changes, delta)) = publication {
-                        published.push(DirtyPublication {
-                            tick,
-                            changes,
-                            delta,
-                        });
-                    }
+                    published.extend(publication);
                 }
                 Err(
-                    TransactionError::InvalidOverlay
+                    error @ (TransactionError::InvalidOverlay
+                    | TransactionError::InvalidLink
                     | TransactionError::Surface(
                         SurfaceError::InvalidSeam | SurfaceError::DuplicateSeam,
-                    ),
+                    )),
                 ) if defer_invalid_geometry => {
                     deferred.insert(group);
+                    failures.push(DeferredCarve {
+                        group,
+                        tile: coord,
+                        reason: CarveFailure::Validation(error),
+                    });
                 }
                 Err(error) => return Err(error),
             }
         }
         *self = batch;
         Ok(StepCarveReport {
+            tick,
             publications: published,
-            deferred: if defer_invalid_geometry {
-                deferred.into_iter().collect()
-            } else {
-                Vec::new()
-            },
+            deferred: failures,
         })
     }
 }

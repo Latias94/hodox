@@ -211,7 +211,7 @@ pub(super) fn pull<V: SurfacePoint>(
     let mut begin = 0;
     for (i, v) in rest.iter().enumerate() {
         if let Some(Crossing::Link {
-            id,
+            crossing,
             start: a,
             end: b,
             traversal,
@@ -232,7 +232,8 @@ pub(super) fn pull<V: SurfacePoint>(
             push(
                 out,
                 NavPathStep::OffMeshLink {
-                    id,
+                    id: crossing.link,
+                    crossing,
                     start: root
                         .frame(corridor.visits[i].key.island)
                         .local_to_world(V::from_xyz(a)),

@@ -21,7 +21,7 @@ fn blocked_world() -> NavWorld2d {
             WallClearanceConvention::SolidBoundary,
         )
         .unwrap();
-        tx.mount_tile(coord, tile.into());
+        tx.mount_tile(coord, tile);
     }
     // Explicitly connect the two authored half-edges, in west-edge parameter order.
     tx.register_seam(SeamBinding {
@@ -45,7 +45,7 @@ fn blocked_world() -> NavWorld2d {
     let half = DVec2::splat(0.0625);
     tx.upsert_obstacle(
         ObstacleId(1),
-        DynamicObstacle2d::new(center - half, center + half),
+        DynamicObstacle2d::aabb(center - half, center + half),
     );
     world.commit(tx).unwrap();
     assert_masked(&world);
@@ -75,7 +75,13 @@ fn replay(world: &mut NavWorld2d) -> [[u8; 32]; 3] {
             assert_masked(world);
         } else {
             assert_eq!(report.publications.len(), 1);
-            assert_eq!(report.publications[0].changes.tiles, [WEST, EAST]);
+            assert_eq!(
+                report.publications[0]
+                    .changes
+                    .static_tiles()
+                    .collect::<Vec<_>>(),
+                [WEST, EAST]
+            );
             assert_eq!(
                 world.view().seam_intervals(BORDER).unwrap(),
                 [[0., 0.3125], [0.6875, 1.]]

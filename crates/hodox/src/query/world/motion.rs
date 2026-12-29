@@ -29,7 +29,7 @@ impl<V: SurfacePoint> NavWorld<V> {
         &mut self,
         id: IslandId,
         pose: IslandPose<V>,
-    ) -> Result<(NavChangeSet, PortalDelta), TransactionError> {
+    ) -> Result<NavPublication, TransactionError> {
         let mut tx = self.begin_transaction();
         tx.set_island_pose(id, pose);
         self.commit(tx)
@@ -56,6 +56,11 @@ impl<V: SurfacePoint> Motion<V> {
                 .remove(&id)
                 .ok_or(TransactionError::InvalidIsland)?;
             next.retired.insert(id, old.incarnation);
+            for (&key, o) in next.obstacles.clone().iter() {
+                if o.island == id {
+                    next.obstacles.remove(&key);
+                }
+            }
             let first = (id, TileCoord(i32::MIN, i32::MIN));
             let last = (id, TileCoord(i32::MAX, i32::MAX));
             for (&key, _) in next.tiles.clone().range(first..=last) {

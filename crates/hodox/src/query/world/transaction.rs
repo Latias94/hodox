@@ -17,6 +17,8 @@ pub enum TransactionError {
     InvalidPose,
     /// Missing or incompatible variant product.
     InvalidVariant,
+    /// The authored triangle index is outside the product.
+    InvalidBaseFace,
     /// Non-finite or inverted obstacle bounds or negative padding.
     InvalidObstacle,
     /// Replacement is incompatible with the selected product or leaves a blocked interior.
@@ -46,18 +48,41 @@ pub struct NavChangeSet {
     pub moved: Vec<IslandId>,
     /// Affected island-scoped products and portal endpoints.
     pub tile_keys: Vec<TileKey>,
-    /// Static island tile and border endpoints in coordinate order.
-    pub tiles: Vec<TileCoord>,
     /// Changed link identities in canonical order.
     pub links: Vec<OffMeshLinkId>,
 }
 
-/// Link policy changes (`.0`) and directed regional changes (`.1`), both in logical order.
+impl NavChangeSet {
+    /// Changed coordinates belonging to the static island, in canonical order.
+    pub fn static_tiles(&self) -> impl Iterator<Item = TileCoord> + '_ {
+        self.tile_keys
+            .iter()
+            .filter_map(|&(id, c)| (id.0 == 0).then_some(c))
+    }
+}
+
+/// Policy and directed regional changes in logical order.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PortalDelta {
+    /// Final admission decisions for changed links.
+    pub link_policies: Vec<(OffMeshLinkId, OffMeshLinkPolicy)>,
+    /// Added, removed or repriced directed crossings.
+    pub portals: Vec<PortalChange>,
+}
+impl PortalDelta {
+    /// Whether neither policies nor directed crossings changed.
+    pub fn is_empty(&self) -> bool {
+        self.link_policies.is_empty() && self.portals.is_empty()
+    }
+}
+/// Atomic world and regional changes from the same publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PortalDelta(
-    pub Vec<(OffMeshLinkId, OffMeshLinkPolicy)>,
-    pub Vec<PortalChange>,
-);
+pub struct NavPublication {
+    /// Local dependencies for route validation.
+    pub changes: NavChangeSet,
+    /// Regional graph changes.
+    pub delta: PortalDelta,
+}
 
 /// Streaming identity of a mounted product.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +107,8 @@ pub struct NavTransaction<V> {
     token: PublicationToken,
     pub(super) motion: motion::Motion<V>,
     pub(super) anchors: BTreeMap<OffMeshLinkId, [LinkAnchor<V>; 2]>,
+    next_link: u64,
+    pub(super) policy_tiles: BTreeMap<TileProductKey, areas::PolicyEdit>,
     tick: u64,
     variants: BTreeMap<TileKey, TileVariantId>,
     obstacles: BTreeMap<ObstacleId, Option<DynamicObstacle<V>>>,
@@ -100,20 +127,9 @@ impl<V> NavTransaction<V> {
     pub fn set_connectivity_complete(&mut self, complete: bool) {
         self.incomplete = Some(!complete);
     }
-    /// Mount an unowned product. Replacing a product revokes incident seams
-    /// unless this transaction supplies new source evidence.
-    pub fn mount_tile(&mut self, coord: TileCoord, tile: Arc<NavTile<V>>) {
-        self.mount_tile_package(coord, TilePackage::new(tile));
-    }
-    /// Install a product with a streaming identity.
-    pub fn mount_tile_owned(&mut self, coord: TileCoord, tile: Arc<NavTile<V>>, owner: TileOwner) {
-        let mut package = TilePackage::new(tile);
-        package.owner = Some(owner);
-        self.mount_tile_package(coord, package);
-    }
-    /// Mount a package, initially selecting its base unless explicitly selected.
-    pub fn mount_tile_package(&mut self, coord: TileCoord, package: TilePackage<V>) {
-        self.mount_tile_on_island(IslandId(0), coord, package);
+    /// Mount a static product or package. Replacing a product revokes incident seams.
+    pub fn mount_tile(&mut self, coord: TileCoord, product: impl Into<TilePackage<V>>) {
+        self.mount_tile_on_island(IslandId(0), coord, product);
     }
     /// Mount a [`NavTile`], a shared tile or a [`TilePackage`] on a specific island.
     /// Vertices use the island's local axes. Set its world transform with [`Self::mount_island`].
@@ -139,14 +155,12 @@ impl<V> NavTransaction<V> {
     ) {
         self.variants.insert((island, coord), variant);
     }
-    /// Set a caller-keyed obstacle in the static island frame.
+    /// Set a caller-keyed obstacle in its local island frame.
     pub fn upsert_obstacle(&mut self, id: ObstacleId, mut obstacle: DynamicObstacle<V>)
     where
         V: SurfacePoint,
     {
-        obstacle.min = canonical_point(obstacle.min);
-        obstacle.max = canonical_point(obstacle.max);
-        obstacle.padding = canonicalize_f64(obstacle.padding);
+        obstacle.canonicalize();
         self.obstacles.insert(id, Some(obstacle));
     }
     /// Keep prior footprint coverage until rebuilding completes.
@@ -205,7 +219,23 @@ impl<V> NavTransaction<V> {
         self.seams.remove(&border_id);
         self.removed_seams.insert(border_id);
     }
-    /// Attach a typed description to a world-allocated link. A new link with
+    /// Reserve a closed link slot in this candidate only.
+    pub fn allocate_link_id(&mut self) -> Result<OffMeshLinkId, TransactionError> {
+        let id = OffMeshLinkId(self.next_link);
+        self.next_link = advance(self.next_link)?;
+        Ok(id)
+    }
+    /// Reserve a slot and stage its authored endpoints and admission together.
+    pub fn create_link(
+        &mut self,
+        desc: OffMeshLinkDesc<V>,
+        policy: OffMeshLinkPolicy,
+    ) -> Result<OffMeshLinkId, TransactionError> {
+        let id = self.allocate_link_id()?;
+        self.upsert_link(id, desc, policy);
+        Ok(id)
+    }
+    /// Attach a typed description to an allocated link. A new link with
     /// a snapped departure and no surface in the world destination's snap box
     /// stays dormant until a subsequent mount or motion resolves both ends.
     /// Replacing an existing binding requires both endpoints to snap.
@@ -249,6 +279,8 @@ impl<V: SurfacePoint> NavWorld<V> {
     pub fn begin_transaction_at(&self, tick: u64) -> NavTransaction<V> {
         NavTransaction {
             tick,
+            next_link: self.root.next_link,
+            policy_tiles: BTreeMap::new(),
             motion: motion::Motion::default(),
             anchors: BTreeMap::new(),
             variants: BTreeMap::new(),
@@ -264,15 +296,11 @@ impl<V: SurfacePoint> NavWorld<V> {
             policies: BTreeMap::new(),
         }
     }
-    /// Discard a transaction without publishing it.
-    pub fn cancel(&self, tx: NavTransaction<V>) {
-        tx.cancel();
-    }
     /// Validate the final candidate before publishing any edit.
     pub fn commit(
         &mut self,
         mut tx: NavTransaction<V>,
-    ) -> Result<(NavChangeSet, PortalDelta), TransactionError> {
+    ) -> Result<NavPublication, TransactionError> {
         if !self.validate_publication_token(&tx.token) {
             return Err(TransactionError::Stale);
         }
@@ -281,6 +309,8 @@ impl<V: SurfacePoint> NavWorld<V> {
         }
         if self.root.provisional.is_some() {
             if !tx.motion.is_empty()
+                || tx.next_link != self.root.next_link
+                || !tx.policy_tiles.is_empty()
                 || !tx.anchors.is_empty()
                 || !tx.tiles.is_empty()
                 || !tx.variants.is_empty()
@@ -296,8 +326,12 @@ impl<V: SurfacePoint> NavWorld<V> {
             return self.commit_safety(tx.tick, tx.obstacles);
         }
         let old = &*self.root;
-        tx.obstacles
-            .retain(|id, edit| old.obstacles.get(id) != edit.as_ref());
+        tx.obstacles.retain(|id, edit| {
+            old.obstacles.get(id) != edit.as_ref()
+                || edit
+                    .as_ref()
+                    .is_some_and(|o| tx.motion.removals.contains(&o.island))
+        });
         tx.tiles.retain(|coord, edit| match edit {
             TileEdit::Retire(Some(owner)) => {
                 old.mounted.get(coord).and_then(|m| m.package.owner) == Some(*owner)
@@ -318,6 +352,8 @@ impl<V: SurfacePoint> NavWorld<V> {
             tx.tiles.contains_key(coord) || old.mounted.get(coord).is_none_or(|m| m.variant != *id)
         });
         if tx.motion.is_empty()
+            && tx.next_link == old.next_link
+            && tx.policy_tiles.is_empty()
             && tx.anchors.is_empty()
             && tx.tiles.is_empty()
             && tx.variants.is_empty()
@@ -330,29 +366,25 @@ impl<V: SurfacePoint> NavWorld<V> {
                 .all(|id| old.seams.get(id) == tx.seams.get(id))
             && tx.incomplete.is_none_or(|v| v == old.incomplete)
             && tx.links.iter().all(|(id, edit)| {
-                edit.as_ref().is_some_and(|d| {
-                    old.resolved.get(id).is_some_and(|l| {
-                        l.desc == *d && l.anchors.iter().all(|a| matches!(a, LinkAnchor::World(_)))
-                    })
-                })
+                edit.as_ref()
+                    .is_some_and(|d| old.resolved.get(id).is_some_and(|l| l.desc == *d))
             })
             && tx
                 .policies
                 .iter()
                 .all(|(id, p)| old.links.get(id) == Some(p))
         {
-            return Ok((
-                NavChangeSet {
+            return Ok(NavPublication {
+                changes: NavChangeSet {
                     pose: old.pose,
                     moved: Vec::new(),
                     tile_keys: Vec::new(),
                     admission: old.admission,
                     topology: old.topology,
-                    tiles: Vec::new(),
                     links: Vec::new(),
                 },
-                PortalDelta(Vec::new(), Vec::new()),
-            ));
+                delta: PortalDelta::default(),
+            });
         }
         let mut next = old.clone();
         let mut tiles = BTreeSet::new();
@@ -380,6 +412,7 @@ impl<V: SurfacePoint> NavWorld<V> {
                 next.mounted.remove(&coord);
             }
         }
+        let policy_tiles = next.apply_policy(old, &tiles, tx.policy_tiles)?;
         for (coord, id) in tx.variants {
             let m = next
                 .mounted
@@ -420,7 +453,13 @@ impl<V: SurfacePoint> NavWorld<V> {
             next.refresh_seam_products(old, &mut tiles)?;
         }
         if !completing {
-            next.update_masks(tx.tick, tx.obstacles, &tiles, &mut masked)?;
+            next.update_masks(
+                tx.tick,
+                tx.obstacles,
+                &tiles,
+                &tx.motion.removals,
+                &mut masked,
+            )?;
         }
         if !tiles.is_empty() && old.seams.is_empty() && next.seams.is_empty() {
             // With no borders to validate, only the slot limit and walk bound change.
@@ -442,11 +481,19 @@ impl<V: SurfacePoint> NavWorld<V> {
         if !tiles.is_empty() || seams_changed || !masked.is_empty() {
             next.refresh_openings(old, &mut masked);
         }
+        for &key in &tiles {
+            next.index_overlay(key);
+        }
         next.incomplete = tx.incomplete.unwrap_or(old.incomplete);
         let structural = !tiles.is_empty()
             || next.incomplete != old.incomplete
             || !tx.motion.mounts.is_empty()
             || !tx.motion.removals.is_empty();
+        for id in old.next_link..tx.next_link {
+            next.links
+                .insert(OffMeshLinkId(id), OffMeshLinkPolicy::Closed);
+        }
+        next.next_link = tx.next_link;
         let link_edits = super::anchors::LinkEdits {
             descriptions: tx.links,
             policies: tx.policies,
@@ -454,49 +501,55 @@ impl<V: SurfacePoint> NavWorld<V> {
         };
         // Rebinding reports endpoints even when their surface products are unchanged.
         let mut link_tiles = BTreeSet::new();
-        let links = next.resolve_links(old, link_edits, structural, &mut link_tiles)?;
+        let links = next.resolve_links(
+            old,
+            link_edits,
+            (structural && !completing) || seams_changed,
+            &mut link_tiles,
+        )?;
         let topology = structural || links.topology || !masked.is_empty();
-        let rebuild_surface = structural || !masked.is_empty();
+        let rebuild_surface = structural || !masked.is_empty() || !policy_tiles.is_empty();
+        tiles.extend(&policy_tiles);
         tiles.extend(masked);
         let delta = links.policies;
         if topology {
             next.topology = TopologyRevision(advance(old.topology.0)?);
         }
-        if !delta.is_empty() {
+        let admission = !delta.is_empty() || !policy_tiles.is_empty();
+        if admission {
             next.admission = AdmissionRevision(advance(old.admission.0)?);
         }
         let mut portals = Vec::new();
-        if topology || links.rebind || !delta.is_empty() {
+        if topology || links.rebind || admission {
             next.graph = Arc::new(RegionalGraph::update(
                 old,
                 &next,
                 rebuild_surface.then_some(&tiles),
-            ));
+            )?);
             portals = next.graph.diff(&old.graph);
         } else if !moved.is_empty() {
             portals = RegionalGraph::reprice(&mut next, &links.changed);
         }
         tiles.extend(link_tiles);
         PortalDelta::include_endpoints(&portals, &mut tiles);
-        if edited || topology || !moved.is_empty() || !delta.is_empty() {
+        if edited || topology || !moved.is_empty() || admission || tx.next_link != old.next_link {
             self.root = Arc::new(next);
             self.authority = Arc::new(());
         }
-        Ok((
-            NavChangeSet {
+        Ok(NavPublication {
+            changes: NavChangeSet {
                 admission: self.root.admission,
                 topology: self.root.topology,
                 links: links.changed,
                 pose: self.root.pose,
                 moved,
-                tiles: tiles
-                    .iter()
-                    .filter_map(|&(id, c)| (id.0 == 0).then_some(c))
-                    .collect(),
                 tile_keys: tiles.into_iter().collect(),
             },
-            PortalDelta(delta, portals),
-        ))
+            delta: PortalDelta {
+                link_policies: delta,
+                portals,
+            },
+        })
     }
 }
 

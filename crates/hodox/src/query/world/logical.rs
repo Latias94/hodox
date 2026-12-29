@@ -4,17 +4,13 @@ use super::*;
 use TransactionError::InvalidLogicalState;
 use alloc::{boxed::Box, collections::BTreeSet};
 
-/// One allocated slot. A dormant binding retains its old logical endpoints
-/// for rebinding and retirement even while no portal is available. Before
-/// the first landing, both dependencies refer to the snapped departure.
+/// One allocated slot with an optional structural binding.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogicalLink<V> {
     /// Current admission policy.
     pub policy: OffMeshLinkPolicy,
     /// Authored descriptor and most recent snapped endpoints.
     pub binding: Option<ResolvedLink<V>>,
-    /// Whether the binding is currently unavailable.
-    pub dormant: bool,
 }
 
 /// Canonical directories with shared immutable geometry. A provisional state
@@ -45,7 +41,9 @@ pub struct NavWorldLogicalState<V> {
     pub seams: BTreeMap<SeamKey, SeamBinding>,
     /// All allocated link slots including dormant bindings.
     pub links: BTreeMap<OffMeshLinkId, LogicalLink<V>>,
-    /// Current input boxes including inactive obstacles.
+    /// Canonical sparse parent labels for each immutable selection.
+    pub area_overrides: BTreeMap<TileProductKey, Arc<[(u32, NavAreaId)]>>,
+    /// Current inputs including inactive obstacles.
     pub obstacles: BTreeMap<ObstacleId, DynamicObstacle<V>>,
     /// Sorted excluded faces on the visible products.
     pub face_masks: BTreeMap<TileKey, Arc<[u32]>>,
@@ -62,6 +60,12 @@ impl<V: SurfacePoint> NavWorldLogicalState<V> {
             || after.pose < self.pose
             || after.admission < self.admission
             || after.next_group < self.next_group
+            || after.next_link_id < self.next_link_id
+            || (after.area_overrides != self.area_overrides && after.admission == self.admission)
+            || after
+                .links
+                .keys()
+                .any(|id| id.0 < self.next_link_id && !self.links.contains_key(id))
         {
             return false;
         }
@@ -88,8 +92,8 @@ impl<V: SurfacePoint> NavWorldLogicalState<V> {
             }
             // Moving any island can change the nearest face for a world
             // anchor. Only edits to authored fields require topology here.
-            let authored = |l: &LogicalLink<V>| l.binding.map(|b| (b.desc, b.anchors));
-            structural |= a.map(authored) != b.map(authored);
+            let authored = |l: &LogicalLink<V>| l.binding.as_ref().map(|b| b.desc);
+            structural |= a.and_then(authored) != b.and_then(authored);
         }
         // Obstacle inputs may change without touching a mounted product.
         // The masks and pending work below determine the topology impact.
@@ -132,12 +136,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     id,
                     LogicalLink {
                         policy,
-                        binding: self
-                            .resolved
-                            .get(&id)
-                            .or_else(|| self.dormant.get(&id))
-                            .copied(),
-                        dormant: self.dormant.contains_key(&id),
+                        binding: self.resolved.get(&id).cloned(),
                     },
                 )
             })
@@ -155,6 +154,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             tiles: export(&self.mounted),
             seams: export(&self.seams),
             links,
+            area_overrides: export(&self.area_overrides),
             obstacles: export(&self.obstacles),
             face_masks: export(&self.masks),
             seam_masks: self.seam_masks(),
@@ -176,13 +176,13 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 .get(&key)
                 .ok_or(InvalidLogicalState)?
                 .selected();
-            if key.0 != IslandId(0) || p.group.0 >= self.next_group || p.footprints.is_empty() {
+            if p.group.0 >= self.next_group || p.footprints.is_empty() {
                 return Err(InvalidLogicalState);
             }
             let mut faces = BTreeSet::new();
             let mut sheets = BTreeSet::new();
-            for &o in &p.footprints {
-                if !o.active || !self.valid_bounds(o) {
+            for o in &p.footprints {
+                if o.island != key.0 || !o.active || !self.valid_bounds(o) {
                     return Err(InvalidLogicalState);
                 }
                 rebuild::overlaps(base, o, |i| {
@@ -214,12 +214,16 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         {
             return Err(InvalidLogicalState);
         }
-        for (&key, tile) in self.tiles.iter().filter(|(k, _)| k.0 == IslandId(0)) {
-            for &o in self.obstacles.values().filter(|o| o.active) {
+        for (&key, tile) in self.tiles.iter() {
+            for o in self
+                .obstacles
+                .values()
+                .filter(|o| o.island == key.0 && o.active)
+            {
                 if !self
                     .dirty
                     .get(&key)
-                    .is_some_and(|p| p.footprints.contains(&o))
+                    .is_some_and(|p| p.footprints.contains(o))
                     && rebuild::intrudes(tile, o)
                 {
                     return Err(InvalidLogicalState);
@@ -258,6 +262,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             retired: directory(state.retired_islands),
             mounted: directory(state.tiles),
             seams: directory(state.seams),
+            area_overrides: directory(state.area_overrides),
             obstacles: directory(state.obstacles),
             masks: directory(state.face_masks),
             dirty: directory(state.dirty_queue),
@@ -271,16 +276,30 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 return Err(InvalidLogicalState);
             }
         }
-        if root.obstacles.values().any(|&o| !root.valid_bounds(o)) {
+        for (key, entries) in root.area_overrides.iter() {
+            let tile = root
+                .mounted
+                .get(&key.tile_key())
+                .and_then(|m| m.package.select(key.variant))
+                .ok_or(InvalidLogicalState)?;
+            if entries.is_empty()
+                || entries.windows(2).any(|w| w[0].0 >= w[1].0)
+                || entries
+                    .iter()
+                    .any(|&(i, a)| tile.areas().get(i as usize).is_none_or(|&base| base == a))
+            {
+                return Err(InvalidLogicalState);
+            }
+        }
+        if root.obstacles.values().any(|o| !root.valid_bounds(o)) {
             return Err(InvalidLogicalState);
         }
         // Cross-tile checks below may resolve any participant's selection.
         for (&key, m) in root.mounted.iter() {
             let mut product = m.product();
-            if m.overlay.is_some() {
-                if key.0 != IslandId(0)
-                    || (!root.dirty.contains_key(&key) && !root.active_on(key))
-                    || !crate::carve::contained(m.selected(), &product)
+            if let Some(overlay) = &m.overlay {
+                root.overlay_bases.insert(key, m.selected().clone());
+                if (!root.dirty.contains_key(&key) && !root.active_on(key))
                     || (product.triangles().is_empty()
                         != matches!(m.overlay, Some(TileReplacement::FullyBlocked)))
                     || product.profile() != m.selected().profile()
@@ -288,14 +307,24 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 {
                     return Err(InvalidLogicalState);
                 }
-                if let Some(TileReplacement::Surface { seams, .. }) = &m.overlay {
-                    root.check_fragments(key, &product, seams)
+                if let Some(TileReplacement::Surface { seams, origins, .. }) = &m.overlay {
+                    root.check_fragments(key, &product, seams, origins)
                         .map_err(TransactionError::Surface)?;
                 }
-                let prior = product.clone();
-                validation::check_clearance(m.selected(), &mut product, &root.seam_edges(key))?;
-                if product != prior {
-                    return Err(InvalidLogicalState);
+                if let Some(origins) = overlay.origins() {
+                    if !crate::carve::contained(m.selected(), &product, origins) {
+                        return Err(InvalidLogicalState);
+                    }
+                    let prior = product.clone();
+                    validation::check_clearance(
+                        m.selected(),
+                        &mut product,
+                        origins,
+                        &root.seam_edges(key),
+                    )?;
+                    if product != prior {
+                        return Err(InvalidLogicalState);
+                    }
                 }
             }
             root.tiles.insert(key, product);
@@ -312,29 +341,21 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             return Err(InvalidLogicalState);
         }
         for (id, l) in state.links {
-            if id.0 >= root.next_link || (l.dormant && l.binding.is_none()) {
+            if id.0 >= root.next_link {
                 return Err(InvalidLogicalState);
             }
             root.links.insert(id, l.policy);
             if let Some(link) = l.binding {
-                let snapped = root.snap_link(link.desc, link.anchors);
-                if l.dormant {
-                    if snapped.is_some() {
-                        return Err(InvalidLogicalState);
-                    }
-                    root.dormant.insert(id, link);
-                } else {
-                    if snapped != Some(link) {
-                        return Err(InvalidLogicalState);
-                    }
-                    root.resolved.insert(id, link);
+                if root.snap_link(link.desc).map_err(|_| InvalidLogicalState)? != link {
+                    return Err(InvalidLogicalState);
                 }
+                root.resolved.insert(id, link);
             }
         }
-        root.graph = Arc::new(RegionalGraph::build(&root));
+        root.graph = Arc::new(RegionalGraph::build(&root)?);
         if let Some(after) = state.provisional {
             if after.provisional.is_some()
-                || after.next_link_id != root.next_link
+                || after.next_link_id < root.next_link
                 || after.origin != root.origin
             {
                 return Err(InvalidLogicalState);

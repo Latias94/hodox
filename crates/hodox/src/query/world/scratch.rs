@@ -82,7 +82,7 @@ pub(super) enum Arrival {
         side: u8,
         interval_index: usize,
     },
-    Link(OffMeshLinkId, bool),
+    Link(LinkCrossingKey),
     Goal,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

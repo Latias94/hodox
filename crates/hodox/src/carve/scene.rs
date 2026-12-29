@@ -3,7 +3,10 @@ use super::{
     planar::{self, Line, Point},
     rational::ExactRat,
 };
-use crate::{DynamicObstacle, NavTile, SurfacePoint};
+use crate::{
+    DynamicObstacle, IslandPose, NavTile, ObstacleShape, SurfacePoint, identity::AgentProfile,
+    math::sqrt_f64,
+};
 use alloc::vec::Vec;
 use verim::{DVec2, DVec3};
 
@@ -72,43 +75,127 @@ impl Parent {
     }
 }
 
-struct BoxBounds<V> {
+// Compute a conservative Euclidean normal length. Verify the rounded upper
+// bound against the exact squared length before offsetting a support plane.
+fn norm_up(x: &ExactRat, z: &ExactRat, limit: usize) -> CarveResult<ExactRat> {
+    let squared = x.mul(x, limit)?.add(&z.mul(z, limit)?, limit)?;
+    let [x, z] = [x.round(limit)?.nearest.abs(), z.round(limit)?.nearest.abs()];
+    let scale = x.max(z);
+    let ratio = x.min(z) / scale;
+    let mut length = scale * sqrt_f64(1. + ratio * ratio);
+    loop {
+        let bound = ExactRat::from_f64(length, limit)?;
+        if !bound.mul(&bound, limit)?.compare(&squared, limit)?.is_lt() {
+            return Ok(bound);
+        }
+        length = length.next_up();
+    }
+}
+
+struct Solid<V> {
     obstacle: DynamicObstacle<V>,
     lo: DVec3,
     hi: DVec3,
+    sides: Vec<Line>,
 }
-
-impl<V> BoxBounds<V> {
+impl<V: SurfacePoint> Solid<V> {
+    fn new(obstacle: DynamicObstacle<V>, profile: AgentProfile, limit: usize) -> CarveResult<Self> {
+        let (lo, hi) = obstacle.bounds(profile);
+        let exact = |x| ExactRat::from_f64(x, limit);
+        let zero = exact(0.)?;
+        let one = exact(1.)?;
+        let d = exact(obstacle.expansion(profile))?;
+        let mut sides = Vec::new();
+        if let ObstacleShape::Obb {
+            center,
+            half_extents,
+            yaw_rad,
+        } = &obstacle.shape
+        {
+            let pose = IslandPose::new(*center, *yaw_rad).ok_or(CarveError::InvalidObstacle)?;
+            let origin = planar::point(center.plane(), limit)?;
+            for (axis, extent) in [
+                (DVec3::X, half_extents.xyz().x),
+                (DVec3::Z, half_extents.xyz().z),
+            ] {
+                let [x, z] =
+                    planar::point(pose.local_dir_to_world(V::from_xyz(axis)).plane(), limit)?;
+                let offset = norm_up(&x, &z, limit)?.mul(&exact(extent)?.add(&d, limit)?, limit)?;
+                let center = x
+                    .mul(&origin[0], limit)?
+                    .add(&z.mul(&origin[1], limit)?, limit)?;
+                sides.push(Line([x.clone(), z.clone(), offset.sub(&center, limit)?]));
+                sides.push(Line([
+                    x.negated(),
+                    z.negated(),
+                    offset.add(&center, limit)?,
+                ]));
+            }
+        } else {
+            // Axis supports also cap the miter at acute convex vertices.
+            sides.extend([
+                Line([one.clone(), zero.clone(), exact(lo.x)?.negated()]),
+                Line([one.negated(), zero.clone(), exact(hi.x)?]),
+                Line([zero.clone(), one.clone(), exact(lo.z)?.negated()]),
+                Line([zero, one.negated(), exact(hi.z)?]),
+            ]);
+            if let ObstacleShape::Convex { footprint, .. } = &obstacle.shape {
+                let vertices = footprint.vertices();
+                for (&a, &b) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
+                    let Line([x, z, c]) =
+                        Line::side(&planar::point(a, limit)?, &planar::point(b, limit)?, limit)?;
+                    let offset = norm_up(&x, &z, limit)?.mul(&d, limit)?;
+                    sides.push(Line([x, z, c.add(&offset, limit)?]));
+                }
+            }
+        }
+        Ok(Self {
+            obstacle,
+            lo,
+            hi,
+            sides,
+        })
+    }
     fn contact(&self, [first, second, third]: [DVec3; 3]) -> bool {
         let low = first.min(second).min(third);
         let high = first.max(second).max(third);
         low.min(self.hi) == low && high.max(self.lo) == high
     }
-
     fn blocker(&self, height: &Line, limit: usize) -> CarveResult<Blocker> {
-        let zero = ExactRat::word(0, limit)?;
-        let one = ExactRat::word(1, limit)?;
-        let exact = |value| ExactRat::from_f64(value, limit);
         let [x, z, constant] = &height.0;
-        Ok(Blocker {
-            lines: alloc::vec![
-                Line([one.clone(), zero.clone(), exact(self.lo.x)?.negated()]),
-                Line([one.negated(), zero.clone(), exact(self.hi.x)?]),
-                Line([zero.clone(), one.clone(), exact(self.lo.z)?.negated()]),
-                Line([zero, one.negated(), exact(self.hi.z)?]),
-                Line([
-                    x.clone(),
-                    z.clone(),
-                    constant.sub(&exact(self.lo.y)?, limit)?
-                ]),
-                Line([
-                    x.negated(),
-                    z.negated(),
-                    exact(self.hi.y)?.sub(constant, limit)?
-                ]),
-            ],
-        })
+        let mut lines = self.sides.clone();
+        lines.push(Line([
+            x.clone(),
+            z.clone(),
+            constant.sub(&ExactRat::from_f64(self.lo.y, limit)?, limit)?,
+        ]));
+        lines.push(Line([
+            x.negated(),
+            z.negated(),
+            ExactRat::from_f64(self.hi.y, limit)?.sub(constant, limit)?,
+        ]));
+        Ok(Blocker { lines })
     }
+}
+
+/// Reuse the exact support planes for validation on the actual child plane.
+pub(crate) fn shape_intrudes<V: SurfacePoint>(
+    tile: &NavTile<V>,
+    o: &DynamicObstacle<V>,
+) -> CarveResult<bool> {
+    let limit = 512;
+    let solid = Solid::new(o.clone(), tile.profile(), limit)?;
+    let mut blocked = Ok(false);
+    tile.visit_candidates(V::from_xyz(solid.lo), V::from_xyz(solid.hi), |i| {
+        if blocked == Ok(false) {
+            blocked = (|| {
+                let parent = Parent::new(tile.points(i).map(V::xyz), limit)?;
+                let blocker = solid.blocker(&parent.height, limit)?;
+                planar::intersects(&parent.points, &blocker.lines, limit)
+            })();
+        }
+    });
+    blocked
 }
 
 #[derive(Clone)]
@@ -145,7 +232,7 @@ struct Footprint<'a> {
 }
 
 pub(super) struct Scene<'a, V> {
-    boxes: Vec<BoxBounds<V>>,
+    solids: Vec<Solid<V>>,
     footprints: Vec<Footprint<'a>>,
 }
 
@@ -157,7 +244,7 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
         polygons: &'a [CarvePolygon2d],
         limit: usize,
     ) -> CarveResult<Self> {
-        let mut boxes = Vec::new();
+        let mut solids = Vec::new();
         for obstacle in obstacles.into_iter().filter(|obstacle| obstacle.active) {
             if !obstacle.valid() {
                 return Err(CarveError::InvalidObstacle);
@@ -173,7 +260,7 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
             if !lo.is_finite() || !hi.is_finite() {
                 return Err(CarveError::PrecisionLoss);
             }
-            boxes.push(BoxBounds { obstacle, lo, hi });
+            solids.push(Solid::new(obstacle, base.profile(), limit)?);
         }
         let mut footprints = Vec::new();
         for polygon in polygons {
@@ -193,20 +280,20 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
                 blocker: Blocker { lines },
             });
         }
-        Ok(Self { boxes, footprints })
+        Ok(Self { solids, footprints })
     }
 
     pub(super) fn active_on(&self, tile: &NavTile<V>) -> bool {
         !self.footprints.is_empty()
             || self
-                .boxes
+                .solids
                 .iter()
-                .any(|bounds| crate::query::overlaps(tile, bounds.obstacle, |_| {}))
+                .any(|bounds| crate::query::overlaps(tile, &bounds.obstacle, |_| {}))
     }
 
     pub(super) fn blockers(&self, parent: &Parent, limit: usize) -> CarveResult<Vec<Blocker>> {
         let mut blockers = Vec::new();
-        for bounds in &self.boxes {
+        for bounds in &self.solids {
             if bounds.contact(parent.xyz) {
                 blockers.push(bounds.blocker(&parent.height, limit)?);
             }
@@ -223,9 +310,9 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
 
     pub(super) fn validate(&self, tile: &NavTile<V>) -> CarveResult<()> {
         if self
-            .boxes
+            .solids
             .iter()
-            .any(|bounds| crate::query::intrudes(tile, bounds.obstacle))
+            .any(|bounds| crate::query::intrudes(tile, &bounds.obstacle))
         {
             return Err(CarveError::PrecisionLoss);
         }

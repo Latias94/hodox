@@ -26,7 +26,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
 
     // Evaluate the shared segment at the peer's elevation. The degenerate
     // triangle uses the same closed separating-axis test as mask coverage.
-    fn cuts_edge(&self, key: TileKey, (face, side): Edge, obstacle: DynamicObstacle<V>) -> bool {
+    fn cuts_edge(&self, key: TileKey, (face, side): Edge, obstacle: &DynamicObstacle<V>) -> bool {
         let Some(m) = self.mounted.get(&key) else {
             return false;
         };
@@ -41,7 +41,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         overlap::intersects([a, b, a], lo, hi, false) && overlap::intersects(points, lo, hi, true)
     }
 
-    pub(super) fn peer_contact(&self, key: TileKey, obstacle: DynamicObstacle<V>) -> bool {
+    pub(super) fn peer_contact(&self, key: TileKey, obstacle: &DynamicObstacle<V>) -> bool {
         // A peer may differ in elevation, but its edge must coincide in XZ.
         // Reject remote inputs before scanning the seam directory.
         let tile = self.mounted[&key].selected();
@@ -54,22 +54,26 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 .any(|(_, peer, edge)| self.cuts_edge(peer, edge, obstacle))
     }
 
-    pub(super) fn affected(&self, key: TileKey, o: DynamicObstacle<V>) -> bool {
-        rebuild::overlaps(self.mounted[&key].selected(), o, |_| {}) || self.peer_contact(key, o)
+    pub(super) fn affected(&self, key: TileKey, o: &DynamicObstacle<V>) -> bool {
+        o.island == key.0
+            && (rebuild::overlaps(self.mounted[&key].selected(), o, |_| {})
+                || self.peer_contact(key, o))
     }
 
     pub(super) fn active_on(&self, key: TileKey) -> bool {
         self.obstacles
             .values()
-            .any(|&o| o.active && self.affected(key, o))
+            .any(|o| o.active && self.affected(key, o))
     }
 
-    pub(super) fn valid_bounds(&self, o: DynamicObstacle<V>) -> bool {
-        o.valid()
+    pub(super) fn valid_bounds(&self, o: &DynamicObstacle<V>) -> bool {
+        self.islands.contains_key(&o.island)
+            && o.valid()
+            && !matches!(o.shape, ObstacleShape::Obb{yaw_rad,..} if !(-core::f64::consts::PI..core::f64::consts::PI).contains(&yaw_rad))
             && self
                 .mounted
                 .iter()
-                .filter(|(key, _)| key.0 == IslandId(0))
+                .filter(|(key, _)| key.0 == o.island)
                 .all(|(_, m)| {
                     let (lo, hi) = o.bounds(m.selected().profile());
                     lo.is_finite() && hi.is_finite()
@@ -99,7 +103,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     .footprints
                     .iter()
                     .chain(&right.footprints)
-                    .any(|&o| self.cuts_edge(a, b.edge_a, o) || self.cuts_edge(c, b.edge_b, o))
+                    .any(|o| self.cuts_edge(a, b.edge_a, o) || self.cuts_edge(c, b.edge_b, o))
             {
                 splits.insert((left.group, right.group));
             }
@@ -108,18 +112,11 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             let active = self
                 .obstacles
                 .values()
-                .filter(|&&o| o.active && self.affected(key, o));
+                .filter(|o| o.active && self.affected(key, o));
             for o in work.footprints.iter().chain(active) {
-                let bits = |v: V| {
-                    v.xyz()
-                        .to_array()
-                        .map(|x| crate::math::canonicalize_f64(x).to_bits())
-                };
-                let id = (
-                    bits(o.min),
-                    bits(o.max),
-                    crate::math::canonicalize_f64(o.padding).to_bits(),
-                );
+                let mut hash = crate::hash::CanonicalHasher::new("hodox.obstacle.v2");
+                hash.obstacle(o);
+                let id = hash.finish();
                 let prior = *owners.entry(id).or_insert(work.group);
                 if prior != work.group {
                     splits.insert((prior, work.group));

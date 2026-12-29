@@ -441,7 +441,7 @@ impl<V: SurfacePoint> NavTile<V> {
         self.edge_clearance.insert(key, c);
     }
     /// Explicit edge labels for lossless logical export.
-    pub fn overrides(&self) -> &BTreeMap<(u32, u8), WallClearanceConvention> {
+    pub fn edge_clearance_overrides(&self) -> &BTreeMap<(u32, u8), WallClearanceConvention> {
         &self.edge_clearance
     }
     pub(crate) fn blocked(&self) -> Self {

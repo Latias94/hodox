@@ -19,14 +19,44 @@ pub(super) fn rounded_candidates(
 ) -> CarveResult<impl Iterator<Item = DVec2>> {
     let x = point[0].round(limit)?;
     let z = point[1].round(limit)?;
-    Ok([x.nearest, x.down, x.up]
+    Ok(nearest_grid(x, z))
+}
+
+// At a rotated corner all four nearest grid points can violate a support
+// constraint. Try a small stencil at the coarser coordinate's spacing, even
+// when the coordinates are orders of magnitude apart. The caller still
+// checks all exact support lines, edge incidence and triangle winding.
+pub(super) fn corner_candidates(
+    point: &Point,
+    limit: usize,
+) -> CarveResult<impl Iterator<Item = DVec2>> {
+    let x = point[0].round(limit)?;
+    let z = point[1].round(limit)?;
+    let center = DVec2::new(x.nearest, z.nearest);
+    let scale = center.x.abs().max(center.y.abs());
+    let step = scale.next_up() - scale;
+    let offsets = [-1., 0., 1.];
+    let stencil = [step, 2. * step].into_iter().flat_map(move |d| {
+        offsets.into_iter().flat_map(move |dx| {
+            offsets
+                .into_iter()
+                .map(move |dz| center + DVec2::new(dx, dz) * d)
+        })
+    });
+    Ok(nearest_grid(x, z).chain(stencil.filter(|p| p.is_finite())))
+}
+fn nearest_grid(
+    x: super::rational::Rounded,
+    z: super::rational::Rounded,
+) -> impl Iterator<Item = DVec2> {
+    [x.nearest, x.down, x.up]
         .into_iter()
         .flat_map(move |x| {
             [z.nearest, z.down, z.up]
                 .into_iter()
                 .map(move |z| DVec2::new(x, z))
         })
-        .filter(|point| point.is_finite()))
+        .filter(|point| point.is_finite())
 }
 
 #[derive(Clone)]

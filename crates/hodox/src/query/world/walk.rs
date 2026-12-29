@@ -437,7 +437,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                 tile.visit_candidates(lo, hi, |face| {
                     if count > out.len()
                         || root.masked(coord, face)
-                        || !f.areas.contains(tile.areas()[face as usize])
+                        || !f.areas.contains(root.effective_area_by_index(coord, face))
                     {
                         return;
                     }

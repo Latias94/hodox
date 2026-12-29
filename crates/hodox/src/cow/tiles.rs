@@ -94,10 +94,6 @@ impl<V: SurfacePoint> TileDirectory<V> {
     pub(crate) fn remove(&mut self, key: &TileKey) {
         self.0.remove_with(key, summarize);
     }
-    pub(crate) fn rank(&self, key: &TileKey) -> Option<usize> {
-        let (_, base, i) = self.root.locate(key);
-        Some(base + i.ok()?)
-    }
     pub(crate) fn min_cost(&self, filter: &NavQueryFilter) -> f64 {
         let unit = filter
             .min_area_cost(&[1.; AREA_COUNT])
