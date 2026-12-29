@@ -92,3 +92,15 @@ mod world;
 #[cfg(any(feature = "2d", feature = "3d"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub use world::*;
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+/// Result of a single multi-destination search. Ties favor the lowest input index.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MultiGoalSearchResult<V> {
+    /// Evidence for the entire request.
+    pub outcome: SearchOutcome,
+    /// Index in the original (unfiltered) goal slice, only on success.
+    pub selected_goal: Option<usize>,
+    /// Lifted destination in world coordinates.
+    pub goal_location: Option<SurfaceLocation<V>>,
+}

@@ -196,7 +196,7 @@ pub(super) fn closest(p: DVec3, tri: [DVec3; 3], n: DVec3, lo: DVec3, hi: DVec3)
 }
 
 // Construct coordinates only for closest-point queries, never safety decisions.
-fn clip_box(tri: [DVec3; 3], lo: DVec3, hi: DVec3) -> Option<([DVec3; 9], usize)> {
+pub(super) fn clip_box(tri: [DVec3; 3], lo: DVec3, hi: DVec3) -> Option<([DVec3; 9], usize)> {
     let mut poly = [DVec3::ZERO; 9];
     poly[..3].copy_from_slice(&tri);
     let mut len = 3;
@@ -479,5 +479,82 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             distance_squared: hit.distance_squared,
             area: hit.area,
         })
+    }
+}
+
+impl<V: SurfacePoint> NavQuery<'_, V> {
+    /// Collect the admitted fan of the closest world projection, in logical
+    /// order. Follow only reciprocal openings containing the winning point.
+    /// Area exclusions omit individual faces without splitting a vertex fan.
+    /// Ignore the output on capacity failure.
+    pub fn collect_incident_surfaces(
+        &self,
+        point: V,
+        search_extents: V,
+        filter: impl Borrow<NavQueryFilter>,
+        out: &mut [SurfaceProjection<V>],
+    ) -> Result<usize, QueryCapacityError> {
+        let f = filter.borrow();
+        let root = &self.0.root;
+        let Some(hit) = root.nearest(point, search_extents, Some(f), false, None) else {
+            return Ok(0);
+        };
+        let p = hit.point.plane();
+        let world = root.frame(hit.key.island).local_to_world(hit.point);
+        let mut count = 0;
+        let mut record = |key: SurfaceKey| -> Result<(), QueryCapacityError> {
+            if root.allowed(key, f) {
+                *out.get_mut(count).ok_or(QueryCapacityError)? = SurfaceProjection {
+                    key,
+                    point: world,
+                    distance_squared: hit.distance_squared,
+                    area: self.0.effective_area(key).unwrap(),
+                };
+                count += 1;
+            }
+            Ok(())
+        };
+        record(hit.key)?;
+        // The incident graph has degree at most two. Walk each arm of an
+        // open fan, or stop after a single circuit of a closed one.
+        let all = NavQueryFilter::all(f.profile);
+        let mut closed = false;
+        for initial in 0..3 {
+            let mut key = hit.key;
+            let mut prev = None;
+            for _ in 0..root.face_count {
+                let tile = &root.tiles[&key.tile_key()];
+                let tri = tile.points(tile.index(key)).map(V::plane);
+                let next = (0..3).find_map(|side| {
+                    if prev.is_none() && side != initial {
+                        return None;
+                    }
+                    let (a, b) = (tri[side], tri[(side + 1) % 3]);
+                    if orient(a, b, p) != 0. {
+                        return None;
+                    }
+                    let portal = root.portal(key, side as u8, &all)?;
+                    if Some(portal.dest) == prev || !portal.admits_point(a, b, p) {
+                        return None;
+                    }
+                    let other = &root.tiles[&portal.dest.tile_key()];
+                    let y = other.height_at(other.index(portal.dest), p.x, p.y)?;
+                    (y == hit.point.xyz().y).then_some(portal.dest)
+                });
+                let Some(dest) = next else { break };
+                if dest == hit.key {
+                    closed = true;
+                    break;
+                }
+                record(dest)?;
+                prev = Some(key);
+                key = dest;
+            }
+            if closed {
+                break;
+            }
+        }
+        out[..count].sort_unstable_by_key(|h| h.key);
+        Ok(count)
     }
 }

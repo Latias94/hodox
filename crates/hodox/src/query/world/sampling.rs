@@ -3,9 +3,9 @@ use super::*;
 use crate::math::{area_weight, scaled, sqrt_f64};
 use SearchOutcome::*;
 
-struct SplitMix64(u64);
+pub(super) struct SplitMix64(pub u64);
 impl SplitMix64 {
-    fn unit(&mut self) -> f64 {
+    pub(super) fn unit(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);

@@ -10,7 +10,10 @@ type Work = Result<(), SearchOutcome>;
 fn plane(p: DVec3) -> DVec2 {
     DVec2::new(p.x, p.z)
 }
-fn surface<V: SurfacePoint>(out: &mut Vec<NavPathStep<V>>, p: DVec3) -> Work {
+fn surface<V: SurfacePoint>(out: &mut Vec<NavPathStep<V>>, p: DVec3, limit: usize) -> Work {
+    if out.len() >= limit {
+        return Ok(());
+    }
     let step = NavPathStep::Surface(V::from_xyz(p));
     if out.last() == Some(&step) {
         return Ok(());
@@ -135,8 +138,9 @@ fn run<V: SurfacePoint>(
     goal: DVec3,
     budget: &mut QueryBudget,
     hulls: &mut Hulls,
-    out: &mut Vec<NavPathStep<V>>,
+    output: (&mut Vec<NavPathStep<V>>, usize),
 ) -> Work {
+    let (out, limit) = output;
     let (origin, visits) = visits.split_first().ok_or(Invalidated)?;
     let pose = root.frame(origin.key.island);
     let lift = |key: SurfaceKey, p: DVec3| {
@@ -144,7 +148,7 @@ fn run<V: SurfacePoint>(
         projection::lift(tile, tile.index(key), plane(p))
     };
     let begin = out.len();
-    surface(out, start)?;
+    surface(out, start, limit)?;
     hulls.string(start, visits, goal, budget)?;
     let mut first = 0;
     let mut from = plane(start);
@@ -152,12 +156,16 @@ fn run<V: SurfacePoint>(
         let last = (corner.index + 1).min(visits.len());
         let span = visits.get(first..last).ok_or(Invalidated)?;
         for (offset, visit) in span.iter().enumerate() {
+            if out.len() >= limit {
+                break;
+            }
             let i = first + offset;
             budget.charge()?;
             let Some(Crossing::Portal {
                 outgoing,
                 incoming,
                 crease,
+                ..
             }) = visit.crossing
             else {
                 return Err(Invalidated);
@@ -179,16 +187,16 @@ fn run<V: SurfacePoint>(
                 } else {
                     visits[i - 1].key
                 };
-                surface(out, lift(owner, at(outgoing, weights)))?;
+                surface(out, lift(owner, at(outgoing, weights)), limit)?;
                 if outgoing != incoming {
-                    surface(out, lift(visit.key, at(incoming, weights)))?;
+                    surface(out, lift(visit.key, at(incoming, weights)), limit)?;
                 }
             }
         }
         first = last;
         from = corner.point;
     }
-    surface(out, goal)?;
+    surface(out, goal, limit)?;
     for step in &mut out[begin..] {
         if let NavPathStep::Surface(point) = step {
             *point = pose.local_to_world(*point);
@@ -227,7 +235,7 @@ pub(super) fn pull<V: SurfacePoint>(
                 a,
                 budget,
                 hulls,
-                out,
+                (out, usize::MAX),
             )?;
             push(
                 out,
@@ -253,7 +261,7 @@ pub(super) fn pull<V: SurfacePoint>(
         corridor.goal,
         budget,
         hulls,
-        out,
+        (out, usize::MAX),
     )
 }
 impl<V: SurfacePoint> NavQuery<'_, V> {
@@ -273,12 +281,121 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         if !corridor.check(None, self.0) {
             return Invalidated;
         }
-        match pull(&self.0.root, corridor, &mut budget, &mut scratch.hulls, out) {
+        match pull(
+            &self.0.root,
+            corridor,
+            &mut budget,
+            &mut scratch.search.hulls,
+            out,
+        ) {
             Ok(()) => Complete,
             Err(e) => {
                 out.clear();
                 e
             }
         }
+    }
+}
+
+impl<V: SurfacePoint> NavQuery<'_, V> {
+    /// Pull from a live point on the current face after [`PathCorridor::move_position`].
+    /// Emit at most `max_steps` steps, counting the start. Stop at the first link
+    /// (including its explicit action if it fits). `Complete` means the requested
+    /// lookahead was produced. On failure the vector is empty and retains capacity.
+    pub fn pull_funnel_from(
+        &self,
+        start: SurfaceLocation<V>,
+        corridor: &PathCorridor,
+        max_steps: usize,
+        mut budget: QueryBudget,
+        scratch: &mut QueryScratch,
+        out: &mut Vec<NavPathStep<V>>,
+    ) -> SearchOutcome {
+        out.clear();
+        let result = (|| {
+            if corridor.current_surface() != Some(start.key) {
+                return Err(Invalidated);
+            }
+            if max_steps == 0 {
+                return Ok(());
+            }
+            // Inspect only the lookahead and the first pending landing. Later
+            // actions are revalidated when they come into range.
+            let mut count = 0;
+            for v in &corridor.visits {
+                budget.charge()?;
+                count += 1;
+                if max_steps == 1 || matches!(v.crossing, Some(Crossing::Link { .. })) {
+                    break;
+                }
+            }
+            if !corridor.check_prefix(self.0, count) {
+                return Err(Invalidated);
+            }
+            let profile = self
+                .0
+                .resolve_surface(start.key)
+                .ok_or(Invalidated)?
+                .tile
+                .profile();
+            let local = self
+                .local_location(start, None, &NavQueryFilter::all(profile))
+                .ok_or(Invalidated)?;
+            let root = &self.0.root;
+            if max_steps == 1 {
+                return push(
+                    out,
+                    NavPathStep::Surface(V::from_xyz(
+                        root.world(start.key.island, local.point.xyz()),
+                    )),
+                );
+            }
+            let mut goal = corridor.goal;
+            let mut link = None;
+            let mut visits = &corridor.visits[..count];
+            if let Some(Crossing::Link {
+                crossing,
+                start: a,
+                end: b,
+                traversal,
+                tag,
+                ..
+            }) = visits[count - 1].crossing
+            {
+                goal = a;
+                visits = &visits[..count - 1];
+                link = Some(NavPathStep::OffMeshLink {
+                    id: crossing.link,
+                    crossing,
+                    start: V::from_xyz(root.world(crossing.from.island, a)),
+                    end: V::from_xyz(root.world(crossing.to.island, b)),
+                    traversal,
+                    tag,
+                });
+            }
+            run(
+                root,
+                local.point.xyz(),
+                visits,
+                goal,
+                &mut budget,
+                &mut scratch.search.hulls,
+                (out, max_steps),
+            )?;
+            if out.len() < max_steps
+                && let Some(link) = link
+            {
+                budget.charge()?;
+                push(out, link)?;
+            }
+            Ok(())
+        })();
+        result.map_or_else(
+            |e| {
+                out.clear();
+                e
+            },
+            |()| Complete,
+        )
     }
 }

@@ -20,6 +20,8 @@ mod dependencies;
 mod digest;
 mod funnel;
 mod hierarchy;
+mod local;
+pub use local::*;
 mod logical;
 mod motion;
 mod overlap;
@@ -29,6 +31,8 @@ mod rebuild;
 mod sampling;
 mod scratch;
 mod search;
+mod surface_motion;
+pub use surface_motion::*;
 mod transaction;
 mod validation;
 mod walk;
@@ -505,3 +509,6 @@ dimension!(
 
 #[cfg(all(test, feature = "2d"))]
 mod tests;
+
+#[cfg(test)]
+mod query_tests;
