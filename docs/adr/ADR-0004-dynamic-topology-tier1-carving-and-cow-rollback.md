@@ -1,6 +1,6 @@
 # ADR-0004: Dynamic topology, Tier 1 carving and paged CoW rollback
 
-- **Status**: Accepted
+- **Status**: Partially superseded by [ADR-0008](ADR-0008-surface-motion-incident-resolution-and-area-policies.md) (parent-face provenance, moving-island OBB/convex obstacles and area policies)
 - **Date**: 2026-12-27
 
 ## Context & Decision Drivers

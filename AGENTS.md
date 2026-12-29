@@ -29,12 +29,12 @@ Run from the workspace root with `CARGO_TARGET_DIR` outside the repository. Inst
 - Scope `DeterministicFpGuard` per tick on each simulation worker. Use stable logical keys for every tie.
 - Admit a seam crossing from source connectivity and the active profile's interval data. Touching walls stay walls.
 - Pair wall segments with their clearance convention so avoidance applies the radius exactly once.
-- Persist `SurfaceKey`. Resolve `PolyHandle` only in its owning view and refresh publication authority on rollback.
-- Publish all edits through `NavTransaction`. Mask every tile in a coupled carve immediately and replace them together.
-- Rebuild each carve from its immutable base. Keep the conservative mask active on budget failure.
-- Track topology, pose and admission separately. Revalidate only affected, remaining corridor segments.
-- Preserve every future-affecting field in snapshots and digests, including pending work and its scheduling order.
-- Use HODX wire protocols for portable data. Keep `NavSnapshot` local to the process.
+- Persist `SurfaceKey`. Resolve surfaces through `NavView::resolve_surface` and refresh publication authority on rollback.
+- Publish all edits through `NavTransaction`, including link allocation and sparse `area_overrides`. Mask coupled carves immediately and replace together.
+- Rebuild each carve from its immutable base with unique-parent `ReplacementFaceOrigins`. Keep conservative masks active on failure.
+- Track topology, pose and admission separately. Revalidate only affected, remaining corridor segments and policy dependencies.
+- Preserve every future-affecting field in snapshots and digests, including pending work, `area_overrides` and scheduling order.
+- Use HODX wire protocols (`HODXBN v1`, `HODXCP v2`, `HODXDL v2`) for portable data. Keep `NavSnapshot` local to the process.
 - Check geometry and route costs against independent oracles. Retain minimized counterexamples as regression cases.
 - Keep active traversals, rollback rings and ecosystem conversions in the host.
 - Qualify library determinism and host migration separately. Release `v0.1.0` requires both gates.

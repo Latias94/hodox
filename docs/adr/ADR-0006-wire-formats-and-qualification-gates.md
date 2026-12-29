@@ -1,6 +1,6 @@
 # ADR-0006: HODX wire formats and qualification gates
 
-- **Status**: Accepted
+- **Status**: Partially superseded by [ADR-0009](ADR-0009-portable-bindings-and-wire-v2.md) (HODXCP/DL v2 and portable product bindings)
 - **Date**: 2026-12-27
 
 ## Context & Decision Drivers

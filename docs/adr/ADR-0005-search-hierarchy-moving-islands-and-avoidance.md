@@ -1,6 +1,6 @@
 # ADR-0005: Search hierarchy, moving islands and stateless avoidance
 
-- **Status**: Accepted
+- **Status**: Partially superseded by [ADR-0007](ADR-0007-avoid-single-agent-and-symmetric-priority.md) and [ADR-0008](ADR-0008-surface-motion-incident-resolution-and-area-policies.md)
 - **Date**: 2026-12-27
 
 ## Context & Decision Drivers

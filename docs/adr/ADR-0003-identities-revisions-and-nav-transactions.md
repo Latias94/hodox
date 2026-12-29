@@ -1,6 +1,6 @@
 # ADR-0003: Identities, revisions and atomic navigation transactions
 
-- **Status**: Accepted
+- **Status**: Partially superseded by [ADR-0008](ADR-0008-surface-motion-incident-resolution-and-area-policies.md) (logical handles, transactional link allocation and area policies)
 - **Date**: 2026-12-27
 
 ## Context & Decision Drivers
