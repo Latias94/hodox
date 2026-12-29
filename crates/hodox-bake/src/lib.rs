@@ -11,7 +11,7 @@
 //!
 //! | Feature | Input | Output |
 //! | --- | --- | --- |
-//! | `2d` | XY contours, holes, area regions or row-major grids | Constrained triangulation or indexed cells |
+//! | `2d` | XY domains, obstacles, area regions or rectangular grids | Constrained triangulation or indexed cells |
 //! | `3d-rerecast` | Local XYZ triangles or a binary64 heightfield | Voxelized detail mesh or direct terrain triangles |
 //!
 //! Features are additive and disabled by default. Functions ending in `_to_bundle`
@@ -62,12 +62,14 @@
 )]
 
 #[cfg(feature = "2d")]
+mod arrangement;
+#[cfg(feature = "2d")]
 mod bake2d;
 #[cfg(feature = "2d")]
 mod tilemap2d;
 #[cfg(feature = "2d")]
 #[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
-pub use {bake2d::*, spade::Point2, tilemap2d::*};
+pub use {bake2d::*, tilemap2d::*};
 
 #[cfg(feature = "3d-rerecast")]
 mod bake3d;
@@ -92,10 +94,12 @@ pub use hodox_cook::{
 pub enum BakeError {
     /// Invalid geometry, dimensions or attribute count.
     InvalidSurface,
-    /// A constraint crosses, touches or overlaps an incompatible ring.
+    /// A ring intersects itself or contains a degenerate constraint.
     InvalidConstraint,
-    /// A hole or area override lies outside the walkable domain.
-    OutsideContour,
+    /// The exact arrangement cannot be embedded faithfully in binary64.
+    PrecisionLoss,
+    /// The arrangement exceeds the exact arithmetic or subdivision limits.
+    BudgetExceeded,
     /// No walkable triangles remain.
     EmptySurface,
     /// Invalid sampling settings or unrepresentable voxel extent.
@@ -116,7 +120,8 @@ impl core::fmt::Display for BakeError {
             Self::InvalidConstraint => {
                 f.write_str("intersecting or degenerate contour constraints")
             }
-            Self::OutsideContour => f.write_str("invalid containment of surface rings"),
+            Self::PrecisionLoss => f.write_str("planar arrangement loses precision in binary64"),
+            Self::BudgetExceeded => f.write_str("planar arrangement exceeds resource limits"),
             Self::EmptySurface => f.write_str("no walkable triangles"),
             Self::InvalidSettings => f.write_str("invalid sampling settings or grid extent"),
             Self::SourceMismatch => f.write_str("tile source fingerprint mismatch"),
@@ -163,6 +168,9 @@ fn faithful_delta(actual: f64, expected: f64) -> bool {
 }
 #[cfg(any(feature = "2d", feature = "3d-rerecast"))]
 fn axis(origin: f64, step: f64, n: usize) -> Result<Vec<f64>, BakeError> {
+    if !step.is_finite() || step <= 0. {
+        return Err(BakeError::InvalidSurface);
+    }
     let coords: Vec<_> = (0..=n).map(|i| zero(origin + step * i as f64)).collect();
     if coords
         .windows(2)

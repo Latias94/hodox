@@ -13,7 +13,7 @@ use hodox_cook::{
 
 fn bake_grid() -> Vec<u8> {
     let cells = [true, false, true, true, true, true];
-    let map = Tilemap2d::from_bool_grid(3, 2, 2., &cells, AgentProfile::humanoid_default());
+    let map = Tilemap2d::from_bool_grid_rect(3, 2, [2., 1.5], &cells, None);
     bake_tilemap_2d_to_bundle(&map, TileGridSpec::origin_zero(2.))
         .unwrap()
         .encode()
@@ -50,7 +50,7 @@ fn route<V: SurfacePoint>(world: NavWorld<V>, profile: AgentProfile, start: V, g
         query.find_path(a, b, filter, QueryBudget(100_000), &mut scratch, &mut out),
         SearchOutcome::Complete
     );
-    assert!(out.corridor.tiles().count() > 1);
+    assert!(out.corridor.tile_keys().count() > 1);
     println!("{a:?} to {b:?} crosses {} faces", out.corridor.len());
 }
 

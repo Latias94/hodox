@@ -3,7 +3,7 @@ use hodox_cook::{CookedBundle2d, RawMesh2d};
 use std::collections::BTreeMap;
 
 /// Row-major cells, with the lower left corner of cell (0,0) at `origin`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tilemap2d {
     /// Number of columns.
     pub width: usize,
@@ -11,11 +11,11 @@ pub struct Tilemap2d {
     pub height: usize,
     /// Local XY lower bound.
     pub origin: [f64; 2],
-    /// Uniform cell edge length.
-    pub cell_size: f64,
+    /// Cell width and height in local units.
+    pub cell_size: [f64; 2],
     /// A missing area denotes a blocked cell.
     pub cells: Vec<Option<NavAreaId>>,
-    /// Target agent.
+    /// Target agent. Pass `None` to constructors for [`AgentProfile::humanoid_default`].
     pub profile: AgentProfile,
     /// Interpretation of the walkable boundary.
     pub wall_clearance: WallClearanceConvention,
@@ -24,24 +24,62 @@ pub struct Tilemap2d {
 }
 
 impl Tilemap2d {
-    /// Map row-major `true` cells to area zero and `false` cells to walls.
-    /// Baking checks that the slice contains exactly `width * height` cells.
-    /// Pass the result to [`bake_tilemap_2d_to_bundle`] for a mountable asset.
+    /// Map row-major square cells to area zero (`true`) or walls (`false`).
     pub fn from_bool_grid(
         width: usize,
         height: usize,
         cell_size: f64,
         walkable: &[bool],
-        profile: AgentProfile,
+        profile: impl Into<Option<AgentProfile>>,
+    ) -> Self {
+        Self::from_bool_grid_rect(width, height, [cell_size; 2], walkable, profile)
+    }
+
+    /// Assign an optional traversal area to each row-major square cell.
+    pub fn from_area_grid(
+        width: usize,
+        height: usize,
+        cell_size: f64,
+        cells: impl Into<Vec<Option<NavAreaId>>>,
+        profile: impl Into<Option<AgentProfile>>,
+    ) -> Self {
+        Self::from_area_grid_rect(width, height, [cell_size; 2], cells, profile)
+    }
+
+    /// Map row-major rectangular cells to area zero (`true`) or walls (`false`).
+    pub fn from_bool_grid_rect(
+        width: usize,
+        height: usize,
+        cell_size: [f64; 2],
+        walkable: &[bool],
+        profile: impl Into<Option<AgentProfile>>,
     ) -> Self {
         let area = NavAreaId::new(0).unwrap();
+        let cells = walkable
+            .iter()
+            .map(|&open| open.then_some(area))
+            .collect::<Vec<_>>();
+        Self::from_area_grid_rect(width, height, cell_size, cells, profile)
+    }
+
+    /// Assign an optional traversal area to each row-major rectangular cell.
+    /// Baking checks the dimensions and requires exactly `width * height` entries.
+    pub fn from_area_grid_rect(
+        width: usize,
+        height: usize,
+        cell_size: [f64; 2],
+        cells: impl Into<Vec<Option<NavAreaId>>>,
+        profile: impl Into<Option<AgentProfile>>,
+    ) -> Self {
         Self {
             width,
             height,
             origin: [0.; 2],
             cell_size,
-            cells: walkable.iter().map(|&open| open.then_some(area)).collect(),
-            profile,
+            cells: cells.into(),
+            profile: profile
+                .into()
+                .unwrap_or_else(AgentProfile::humanoid_default),
             wall_clearance: WallClearanceConvention::SolidBoundary,
             area_costs: [1.; AREA_COUNT],
         }
@@ -51,13 +89,13 @@ impl Tilemap2d {
 /// Emit two CCW faces per walkable cell. A checkerboard saddle has two
 /// separate corner indices. Every orthogonal neighbor shares a complete edge.
 pub fn bake_tilemap_2d(map: &Tilemap2d) -> Result<RawMesh2d, BakeError> {
-    let count = check_grid(map.width, map.height, map.cell_size)?;
+    let count = check_grid(map.width, map.height, map.cell_size[0])?;
     check_costs(&map.area_costs)?;
     if map.cells.len() != count {
         return Err(BakeError::InvalidSurface);
     }
-    let xs = axis(map.origin[0], map.cell_size, map.width)?;
-    let ys = axis(map.origin[1], map.cell_size, map.height)?;
+    let xs = axis(map.origin[0], map.cell_size[0], map.width)?;
+    let ys = axis(map.origin[1], map.cell_size[1], map.height)?;
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
     let mut areas = Vec::new();
