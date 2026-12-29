@@ -35,11 +35,13 @@ fn rerecast_64_pillar_excludes_the_ground_and_diverts_the_funnel() {
     let mut s = settings();
     // Rasterizing a two-sided shell alone leaves the floor under the cap.
     // Give the box a solid interior, including in tiles cut through its center.
-    s.builder.area_volumes.push(rerecast::ConvexVolume {
-        vertices: square(4.5, 7.5, 0.).map(|[x, _, z]| [x, z].into()).to_vec(),
+    s.area_volumes.push(AreaVolume3d {
+        vertices: square(4.5, 7.5, 0.)
+            .map(|[x, _, z]| [f64::from(x), f64::from(z)])
+            .to_vec(),
         min_y: 0.,
         max_y: 3.,
-        area: rerecast::AreaType::NOT_WALKABLE,
+        modifier: AreaModifier3d::Block,
     });
     check_pillar(&pillar_room(true), &s, grid(6.));
 }
@@ -248,7 +250,7 @@ fn recast_626_780_low_ceiling_overhang_blocks_low_clearance_and_keeps_headroom()
 #[test]
 fn recast_650_zero_detail_sample_dist_and_degenerate_art_triangles() {
     let mut s = settings();
-    s.builder.detail_sample_dist = 0.;
+    s.detail_sample_dist = 0.;
     let clean = RawSurface3d {
         triangles: strip(0., 12., 0.).to_vec(),
         areas: Some(vec![area(7); 2]),
@@ -318,3 +320,6 @@ fn rerecast_77_tiled_flush_borders_micro_gap_and_thin_wall() {
         }
     }
 }
+
+#[path = "incremental.rs"]
+mod incremental;

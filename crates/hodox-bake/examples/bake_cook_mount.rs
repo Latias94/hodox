@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 
 use hodox_bake::{
-    AgentProfile, Bake3dSettings, RawSurface3d, TileGridSpec, Tilemap2d, bake_tilemap_2d_to_bundle,
-    bake_trimesh_3d_to_bundle,
+    AgentProfile, Bake3dSettings, RawSurface3d, TileGridSpec, Tilemap2d, bake_tiled_3d_to_bundle,
+    bake_tilemap_2d_to_bundle,
 };
 use hodox_cook::{
     CookedBundle2d, CookedBundle3d, DVec2, DVec3,
@@ -27,7 +27,7 @@ fn bake_ramp() -> Vec<u8> {
         triangles: vec![[a, c, b], [a, d, c]],
         areas: None,
     };
-    bake_trimesh_3d_to_bundle(
+    bake_tiled_3d_to_bundle(
         &input,
         &Bake3dSettings::default(),
         TileGridSpec::origin_zero(6.),

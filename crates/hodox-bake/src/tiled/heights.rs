@@ -10,12 +10,11 @@ pub(super) struct BorderSamples {
 }
 impl BorderSamples {
     pub(super) fn capture(
-        samples: &[Option<[u16; 2]>],
+        samples: &[Option<BorderWitness>],
         planes: &[f64],
         [lo, hi]: [f64; 2],
         axis: usize,
         c: &Config,
-        origin_y: f64,
     ) -> Self {
         let knots = samples
             .iter()
@@ -26,8 +25,9 @@ impl BorderSamples {
                 let left = cell[0].max(lo) - lo;
                 let right = cell[1].min(hi) - lo;
                 let t = left.midpoint(right) / (hi - lo);
-                let heights =
-                    (*sample)?.map(|y| origin_y + (f64::from(y) - 1.) * f64::from(c.cell_height));
+                let w = (*sample)?;
+                let heights = [w.lower_cell, w.upper_cell]
+                    .map(|y| (y as f64 - 1.) * f64::from(c.cell_height));
                 Some((t, heights))
             })
             .collect();

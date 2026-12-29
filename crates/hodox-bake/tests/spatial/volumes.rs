@@ -1,5 +1,5 @@
 use super::*;
-use rerecast::{AreaType, ConvexVolume};
+use AreaModifier3d::{Area, Block};
 
 fn floor(x: f32, x1: f32, z: f32, z1: f32, y: f32) -> [[[f32; 3]; 3]; 2] {
     let [a, b, c, d] = [[x, y, z], [x1, y, z], [x1, y, z1], [x, y, z1]];
@@ -13,17 +13,12 @@ fn room() -> RawSurface3d {
     }
 }
 
-fn volume(x: f32, x1: f32, z: f32, z1: f32, area: u8) -> ConvexVolume {
-    ConvexVolume {
-        vertices: vec![
-            [x, z].into(),
-            [x1, z].into(),
-            [x1, z1].into(),
-            [x, z1].into(),
-        ],
+fn volume(x: f64, x1: f64, z: f64, z1: f64, modifier: AreaModifier3d) -> AreaVolume3d {
+    AreaVolume3d {
+        vertices: vec![[x, z], [x1, z], [x1, z1], [x, z1]],
         min_y: -1.,
         max_y: 1.,
-        area: AreaType(area),
+        modifier,
     }
 }
 
@@ -41,18 +36,18 @@ fn path(world: &NavWorld3d, p: AgentProfile, a: P, b: P) -> SearchOutcome {
 #[test]
 fn blocking_volumes_close_channels_up_to_one_diameter() {
     let mut s = settings();
-    s.builder.max_simplification_error = 0.;
-    let diameter = 2. * s.profile.radius() as f32;
+    s.max_simplification_error = 0.;
+    let diameter = 2. * s.profile.radius();
     for (width, expected) in [
         (diameter - 0.125, SearchOutcome::Unreachable),
         (diameter, SearchOutcome::Unreachable),
         (diameter + 0.5, SearchOutcome::Complete),
     ] {
-        s.builder.area_volumes = vec![
-            volume(5., 7., 0., 3.75, 0),
-            volume(5., 7., 3.75 + width, 8., 0),
-            volume(0., 12., 0., 8., 2),
-            volume(0., 12., 0., 8., 4),
+        s.area_volumes = vec![
+            volume(5., 7., 0., 3.75, Block),
+            volume(5., 7., 3.75 + width, 8., Block),
+            volume(0., 12., 0., 8., Area(area(1))),
+            volume(0., 12., 0., 8., Area(area(3))),
         ];
         for bake in [bake_trimesh_3d_to_bundle, bake_tiled_3d_to_bundle] {
             let b = bake(&room(), &s, grid(6.)).unwrap();
@@ -94,7 +89,7 @@ fn volume_and_mesh_share_the_odd_tile_origin() {
         tile_size: 8.,
     };
     let mut s = settings();
-    s.builder.area_volumes = vec![volume(16_777_220., 16_777_222., 0., 8., 0)];
+    s.area_volumes = vec![volume(16_777_220., 16_777_222., 0., 8., Block)];
     let b = bake_tiled_3d_to_bundle(&input, &s, g).unwrap();
     let w = mount!(NavWorld3d, b);
     let view = w.view();
@@ -123,7 +118,7 @@ fn volume_and_mesh_share_the_odd_tile_origin() {
 #[test]
 fn reciprocal_height_knots_survive_simplified_tile_edges() {
     let mut s = settings();
-    s.builder.detail_sample_dist = 0.;
+    s.detail_sample_dist = 0.;
     // A step occupies only the middle of the higher-coordinate tile's
     // boundary. Rotate the fixture to exercise reversed owner winding.
     for rotate in [false, true] {
@@ -162,5 +157,53 @@ fn reciprocal_height_knots_survive_simplified_tile_edges() {
         let mid = (2.5 - lo) / (hi - lo);
         assert_eq!(seam.seam.incoming.height(mid), Some(0.25));
         assert_eq!(seam.seam.outgoing.height(mid), Some(0.));
+    }
+}
+
+#[test]
+fn v19_overlapping_tags_include_zero_and_never_reopen_blocks() {
+    let mut s = settings();
+    s.area_volumes = vec![
+        volume(0., 12., 0., 8., Area(area(1))),
+        volume(4., 12., 0., 8., Area(area(63))),
+        volume(9., 10., 0., 8., Block),
+        volume(8., 12., 0., 8., Area(area(0))),
+    ];
+    for bake in [bake_trimesh_3d_to_bundle, bake_tiled_3d_to_bundle] {
+        let world = mount!(NavWorld3d, bake(&room(), &s, grid(6.)).unwrap());
+        for (x, expected) in [(2., Some(1)), (7., Some(63)), (9.5, None), (11., Some(0))] {
+            let hit =
+                world
+                    .view()
+                    .query()
+                    .nearest_surface(P::new(x, 0., 4.), P::ZERO, filter(s.profile));
+            assert_eq!(hit.map(|p| p.area), expected.map(area));
+        }
+    }
+}
+
+#[test]
+fn fractional_volume_edges_survive_large_world_translation() {
+    let base = 16_777_216.;
+    let mut s = settings();
+    s.area_volumes
+        .push(volume(base + 4.25, base + 4.75, 0., 8., Area(area(63))));
+    let input = RawSurface3d {
+        triangles: floor(base as f32, (base + 12.) as f32, 0., 8., 0.).to_vec(),
+        areas: None,
+    };
+    let b = bake_tiled_3d_to_bundle(&input, &s, TileGridSpec::new([base + 1., 0.], 6.)).unwrap();
+    let world = mount!(NavWorld3d, b);
+    for (x, expected) in [(4., 0), (4.5, 63), (5., 0)] {
+        let p = P::new(base + x, 0., 3.);
+        assert_eq!(
+            world
+                .view()
+                .query()
+                .nearest_surface(p, P::ZERO, filter(s.profile))
+                .unwrap()
+                .area,
+            area(expected)
+        );
     }
 }
