@@ -1,8 +1,8 @@
 use crate::geometry::{Offset, clear_sweep};
 use crate::lp::{self, Line};
 use crate::{
-    AvoidAgentInput, AvoidOptions, AvoidOutcome, PassiveObstacle, WallClearanceConvention,
-    WallSegment,
+    AvoidAgentInput, AvoidNeighbor, AvoidOutcome, AvoidScratch, PassiveObstacle,
+    WallClearanceConvention, WallSegment, overlaps, spatial_hash::reach,
 };
 use verim::DVec2;
 
@@ -28,7 +28,7 @@ struct DiscContext {
 }
 
 fn disc(
-    a: &AvoidAgentInput,
+    a: &AvoidNeighbor,
     other_position: DVec2,
     other_v: DVec2,
     other_r: f64,
@@ -83,14 +83,14 @@ fn disc(
     }
 }
 
-fn clearance(a: &AvoidAgentInput, w: &WallSegment) -> f64 {
+fn clearance(a: &AvoidNeighbor, w: &WallSegment) -> f64 {
     match w.clearance {
         WallClearanceConvention::SolidBoundary => f64::from(a.radius),
         WallClearanceConvention::ErodedAgentCenter => 0.0,
     }
 }
 
-fn wall(a: &AvoidAgentInput, w: &WallSegment, horizon: f64, step: f64) -> Line {
+fn wall(a: &AvoidNeighbor, w: &WallSegment, horizon: f64, step: f64) -> Line {
     let p = DVec2::from(a.position);
     let [start, end] = w.ends.map(DVec2::from);
     let edge = Offset::between(end, start);
@@ -123,41 +123,85 @@ fn wall(a: &AvoidAgentInput, w: &WallSegment, horizon: f64, step: f64) -> Line {
     }
 }
 
-pub(crate) fn solve_agent(
-    index: usize,
-    agents: &[AvoidAgentInput],
+fn responsibility(own: u8, other: u8) -> f64 {
+    let a = u16::from(own) + 1;
+    let b = u16::from(other) + 1;
+    // The larger share lies in [0.5, 1), so Sterbenz's lemma makes the
+    // subtraction exact. Both owners round the same division.
+    let larger = f64::from(a.max(b)) / f64::from(a + b);
+    if b >= a { larger } else { 1.0 - larger }
+}
+
+fn pair_horizon(a: &AvoidNeighbor, b: &AvoidNeighbor, reciprocal: bool) -> f64 {
+    f64::from(if reciprocal {
+        a.horizon.min(b.horizon)
+    } else {
+        a.horizon
+    })
+}
+
+// Both entry points supply indices in ID order. Retaining in place preserves
+// that order in each tier without a second sort or a per-neighbor allocation.
+fn partition_neighbors<'a>(
+    a: &AvoidNeighbor,
+    peer: &impl Fn(usize) -> &'a AvoidNeighbor,
+    scratch: &mut AvoidScratch,
+) {
+    scratch.one_way_order.clear();
+    scratch.neighbor_order.retain(|&i| {
+        let b = peer(i);
+        if a.avoidance_mask & b.avoidance_group == 0 || !overlaps(a.height_span, b.height_span) {
+            return false;
+        }
+        let reciprocal = b.avoidance_mask & a.avoidance_group != 0;
+        let horizon = pair_horizon(a, b, reciprocal);
+        let limit = reach(a, horizon) + reach(b, horizon);
+        let delta = DVec2::from(b.position) - DVec2::from(a.position);
+        if delta.length_squared() > limit * limit {
+            return false;
+        }
+        if !reciprocal {
+            scratch.one_way_order.push(i);
+        }
+        reciprocal
+    });
+}
+
+pub(super) fn solve_prepared<'a>(
+    owner: &AvoidAgentInput,
+    peer: impl Fn(usize) -> &'a AvoidNeighbor,
     obstacles: &[PassiveObstacle],
     walls: &[WallSegment],
-    horizon: f32,
-    options: AvoidOptions,
-    scratch: &mut crate::AvoidScratch,
+    time_step: f32,
+    scratch: &mut AvoidScratch,
 ) -> AvoidOutcome {
-    let a = agents[index];
-    let h = f64::from(horizon);
-    let step = f64::from(options.time_step);
+    let a = &owner.agent;
+    let wall_horizon = f64::from(owner.wall_horizon);
+    let step = f64::from(time_step);
+    partition_neighbors(a, &peer, scratch);
     scratch.lines.clear();
 
     let active_walls = scratch
         .wall_order
         .iter()
         .map(|&i| &walls[i])
-        .filter(|w| crate::overlaps(a.height_span, w.height_span));
+        .filter(|w| overlaps(a.height_span, w.height_span));
     scratch
         .lines
-        .extend(active_walls.clone().map(|w| wall(&a, w, h, step)));
+        .extend(active_walls.clone().map(|w| wall(a, w, wall_horizon, step)));
     let wall_count = scratch.lines.len();
 
-    for order_index in 0..scratch.obstacle_order.len() {
-        let obstacle_index = scratch.obstacle_order[order_index];
-        let obstacle = obstacles[obstacle_index];
-        if crate::overlaps(a.height_span, obstacle.height_span) {
+    // Even a distant prescribed disc can restrict off-axis preferred motion.
+    for &i in &scratch.obstacle_order {
+        let obstacle = &obstacles[i];
+        if overlaps(a.height_span, obstacle.height_span) {
             scratch.lines.push(disc(
-                &a,
-                DVec2::from(obstacle.position),
-                DVec2::from(obstacle.velocity),
+                a,
+                obstacle.position.into(),
+                obstacle.velocity.into(),
                 f64::from(obstacle.radius),
                 DiscContext {
-                    horizon: h,
+                    horizon: f64::from(a.horizon),
                     step,
                     responsibility: 1.0,
                     other_id: 0,
@@ -165,34 +209,37 @@ pub(crate) fn solve_agent(
             ));
         }
     }
-    let hard_count = scratch.lines.len();
-
-    let share = f64::from(options.responsibility);
-    for &neighbor_index in &scratch.neighbors {
-        let neighbor = agents[neighbor_index];
-        scratch.lines.push(disc(
-            &a,
-            DVec2::from(neighbor.position),
-            DVec2::from(neighbor.velocity),
-            f64::from(neighbor.radius),
-            DiscContext {
-                horizon: h,
-                step,
-                responsibility: if a.id < neighbor.id {
-                    share
-                } else {
-                    1.0 - share
+    let hard_count = scratch.lines.len() + scratch.one_way_order.len();
+    for (order, reciprocal) in [
+        (&scratch.one_way_order, false),
+        (&scratch.neighbor_order, true),
+    ] {
+        for &i in order {
+            let b = peer(i);
+            scratch.lines.push(disc(
+                a,
+                b.position.into(),
+                b.velocity.into(),
+                f64::from(b.radius),
+                DiscContext {
+                    horizon: pair_horizon(a, b, reciprocal),
+                    step,
+                    responsibility: if reciprocal {
+                        responsibility(a.priority, b.priority)
+                    } else {
+                        1.0
+                    },
+                    other_id: b.id.0,
                 },
-                other_id: neighbor.id.0,
-            },
-        ));
+            ));
+        }
     }
 
     lp::solve(
         &scratch.lines,
         wall_count,
         hard_count,
-        &a,
+        owner,
         &mut scratch.projected,
         |velocity| {
             active_walls
@@ -205,11 +252,43 @@ pub(crate) fn solve_agent(
                         || clear_sweep(
                             a.position.into(),
                             velocity,
-                            line.time_scale,
+                            wall_horizon,
                             w.ends.map(DVec2::from),
-                            clearance(&a, w),
+                            clearance(a, w),
                         )
                 })
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::responsibility;
+
+    #[test]
+    fn priority_shares_are_exact_complements_for_every_pair() {
+        // The larger share has denominator 2^53. Scaling by that power of two
+        // is exact. Check both numerators are integers before adding as u64,
+        // so a binary64 sum rounded to 1 cannot hide any rational error.
+        const DENOMINATOR: u64 = 1 << 53;
+        let numerator = |share: f64| {
+            let scaled = share * DENOMINATOR as f64;
+            assert_eq!(scaled, (scaled as u64) as f64);
+            scaled as u64
+        };
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let ab = responsibility(a, b);
+                let ba = responsibility(b, a);
+                assert_eq!(ab + ba, 1.0);
+                assert_eq!((1.0 - ab).to_bits(), ba.to_bits());
+                assert_eq!(numerator(ab) + numerator(ba), DENOMINATOR);
+                assert_eq!(
+                    ab.max(ba),
+                    (f64::from(a.max(b)) + 1.0) / (f64::from(a) + f64::from(b) + 2.0)
+                );
+                assert_eq!(ab < ba, a > b);
+            }
+        }
+    }
 }
