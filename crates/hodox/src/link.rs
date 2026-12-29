@@ -1,23 +1,23 @@
 //! Typed off-mesh link descriptions.
 //!
-//! Pass plain world points to [`crate::NavTransaction::upsert_link`] or use
-//! [`LinkAnchor`] with [`crate::NavTransaction::upsert_anchored_link`].
+//! Pass world points or island-local anchors to [`OffMeshLinkDesc::new`].
 //! Navigation checks admission. The host owns a crossing from departure through
 //! landing and then calls [`crate::PathCorridor::complete_next_link`].
 
+pub use crate::filter::OffMeshKind;
 use crate::{
-    filter::{NavAreaId, NavTraversalKind},
-    identity::{IslandId, SurfaceKey},
+    filter::NavAreaId,
+    identity::{AgentProfile, IslandId, SurfaceKey},
 };
+use alloc::sync::Arc;
 
-/// A typed endpoint pair. Plain coordinates use the world frame. Use
-/// `OffMeshLinkDesc<LinkAnchor<V>>` to pin either endpoint to a local frame.
+/// A typed endpoint pair with independently authored frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OffMeshLinkDesc<V> {
     /// Start endpoint in its authored frame.
-    pub start: V,
+    pub start: LinkAnchor<V>,
     /// End endpoint in its authored frame.
-    pub end: V,
+    pub end: LinkAnchor<V>,
     /// Whether the host may traverse in both directions.
     pub bidirectional: bool,
     /// Multiplier applied to the host's link cost.
@@ -27,21 +27,21 @@ pub struct OffMeshLinkDesc<V> {
     /// Stable application tag.
     pub tag: u32,
     /// Host traversal implementation.
-    pub traversal: NavTraversalKind,
+    pub traversal: OffMeshKind,
     /// Maximum snap distance and permitted world displacement of a remaining cross-island anchor.
     pub max_snap_distance: f64,
 }
 impl<V> OffMeshLinkDesc<V> {
     /// Bidirectional unit-cost traversal on the default area with a 0.25 snap radius.
-    pub const fn new(start: V, end: V) -> Self {
+    pub fn new(start: impl Into<LinkAnchor<V>>, end: impl Into<LinkAnchor<V>>) -> Self {
         Self {
-            start,
-            end,
+            start: start.into(),
+            end: end.into(),
             bidirectional: true,
             cost_multiplier: 1.,
             area: NavAreaId::DEFAULT,
             tag: 0,
-            traversal: NavTraversalKind::OffMesh(0),
+            traversal: OffMeshKind(0),
             max_snap_distance: 0.25,
         }
     }
@@ -71,7 +71,7 @@ impl<V> OffMeshLinkDesc<V> {
     }
     /// Set the host traversal implementation.
     #[must_use]
-    pub const fn traversal(mut self, traversal: NavTraversalKind) -> Self {
+    pub const fn traversal(mut self, traversal: OffMeshKind) -> Self {
         self.traversal = traversal;
         self
     }
@@ -83,15 +83,33 @@ impl<V> OffMeshLinkDesc<V> {
     }
 }
 
-/// Mounted endpoint pair with logical identities for save rebinding.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Maximum number of coincident connected faces at one structural endpoint.
+pub const MAX_ENDPOINT_INCIDENT_FACES: usize = 8;
+/// Maximum number of ordered pairs in one direction.
+pub const MAX_LINK_CROSSINGS: usize = MAX_ENDPOINT_INCIDENT_FACES * MAX_ENDPOINT_INCIDENT_FACES;
+
+/// Structural availability before masks, carving and admission policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkBindingState {
+    /// Both endpoints snapped onto compatible products.
+    Active,
+    /// A world-space landing has no mounted destination yet.
+    WaitingForDestination,
+    /// A previously registered traversal cannot currently bind.
+    Suspended,
+}
+
+/// Structural endpoint binding. Visible crossings are derived from this record.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedLink<V> {
     /// Original authored values.
     pub desc: OffMeshLinkDesc<V>,
-    /// Snapped start and end faces.
-    pub faces: [SurfaceKey; 2],
-    /// Authoring frames, retained to re-evaluate world anchors after motion.
-    pub anchors: [LinkAnchor<V>; 2],
+    /// Binding availability, independent of the current carve.
+    pub state: LinkBindingState,
+    /// Sorted connected faces on the selected immutable products per endpoint.
+    pub incident_faces: [Arc<[SurfaceKey]>; 2],
+    /// Immutable product profile at each bound endpoint. Active profiles match.
+    pub profiles: [Option<AgentProfile>; 2],
     /// Snapped positions in the respective island-local frames.
     pub local_points: [V; 2],
     /// Snapped start and end positions in absolute world coordinates.
@@ -119,6 +137,11 @@ pub enum LinkAnchor<V> {
         /// Position relative to the island origin.
         point: V,
     },
+}
+impl<V> From<V> for LinkAnchor<V> {
+    fn from(point: V) -> Self {
+        Self::World(point)
+    }
 }
 impl<V: Copy> LinkAnchor<V> {
     pub(crate) fn parts(self) -> (Option<IslandId>, V) {

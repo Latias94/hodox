@@ -24,18 +24,18 @@ fn main() {
     let _guard = DeterministicFpGuard::enter();
     let mut world = NavWorld2d::new();
     let mut tx = world.begin_transaction();
-    tx.mount_tile(ROOM, room(4.).into());
+    tx.mount_tile(ROOM, room(4.));
     world.commit(tx).unwrap();
 
     let mut swap = world.begin_transaction_at(1);
-    swap.mount_tile(ROOM, room(8.).into());
+    swap.mount_tile(ROOM, room(8.));
     let ready: ProvisionalToken = world.publish_provisional(swap).unwrap();
     // A safety event arrives while the host is staging the new collider.
     // Serialize it through the same writer. Both roots must see the hazard.
     let mut safety = world.begin_transaction_at(2);
     safety.upsert_obstacle(
         ObstacleId(1),
-        DynamicObstacle2d::new(DVec2::splat(1.), DVec2::splat(2.)),
+        DynamicObstacle2d::aabb(DVec2::splat(1.), DVec2::splat(2.)),
     );
     world.commit(safety).unwrap();
     let check = |view: hodox::NavView2d, width| {

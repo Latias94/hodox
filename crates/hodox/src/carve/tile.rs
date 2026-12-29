@@ -78,7 +78,7 @@ fn snap(
     for blocker in &work.blockers {
         blocker.support(point, limit, &mut support)?;
     }
-    'candidates: for candidate in planar::rounded_candidates(point, limit)? {
+    'candidates: for candidate in planar::corner_candidates(point, limit)? {
         if fixed.is_some_and(|point| candidate != point) {
             continue;
         }
@@ -268,7 +268,8 @@ impl<V: SurfacePoint> Output<V> {
             .with_epoch(base.epoch()),
         );
         scene.validate(&tile)?;
-        crate::query::check_clearance(base, &mut tile, &plans.keys().copied().collect())
+        let origins = crate::ReplacementFaceOrigins::Parents(self.parents.into());
+        crate::query::check_clearance(base, &mut tile, &origins, &plans.keys().copied().collect())
             .map_err(|_| CarveError::PrecisionLoss)?;
         self.seams.sort_unstable_by(|a, b| {
             a.border
@@ -298,6 +299,7 @@ impl<V: SurfacePoint> Output<V> {
         Ok(TileReplacement::Surface {
             tile,
             seams: self.seams,
+            origins,
         })
     }
 }
@@ -373,7 +375,7 @@ pub(super) fn carve<V: SurfacePoint>(
         .unwrap_or_default();
     let mut changed = plans.values().any(|plan| !plan.whole);
     if !changed && !scene.active_on(base) {
-        return Ok(TileReplacement::Inherited(base.clone()));
+        return Ok(base.clone().into());
     }
     let mut minimum_faces = 0usize;
     let mut work = Vec::new();
@@ -401,7 +403,7 @@ pub(super) fn carve<V: SurfacePoint>(
     }
     if !changed {
         scene.validate(base)?;
-        return Ok(TileReplacement::Inherited(base.clone()));
+        return Ok(base.clone().into());
     }
     let shared = gather_cuts(base, &work, limit)?;
     let mut output = Output::new();

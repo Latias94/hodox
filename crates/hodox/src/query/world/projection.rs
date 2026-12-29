@@ -23,19 +23,31 @@ pub type SurfaceLocation2d = SurfaceLocation<DVec2>;
 #[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type SurfaceLocation3d = SurfaceLocation<DVec3>;
 
-/// Closest admitted point in absolute world coordinates.
-#[derive(Debug, Clone, PartialEq)]
+/// Closest admitted point in the query frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceProjection<V> {
     /// Stable face identity.
     pub key: SurfaceKey,
-    /// Physical indices scoped to the queried view.
-    pub poly: ViewPoly,
-    /// Surface position in world coordinates.
+    /// Position in world coordinates, or local coordinates for an island query.
     pub point: V,
     /// Squared Euclidean distance from the input.
     pub distance_squared: f64,
     /// Traversal area of the selected face.
     pub area: NavAreaId,
+}
+impl<V: Copy> SurfaceProjection<V> {
+    /// Retain the logical identity and point in the same frame.
+    pub fn location(&self) -> SurfaceLocation<V> {
+        self.into()
+    }
+}
+impl<V: Copy> From<&SurfaceProjection<V>> for SurfaceLocation<V> {
+    fn from(hit: &SurfaceProjection<V>) -> Self {
+        Self {
+            key: hit.key,
+            point: hit.point,
+        }
+    }
 }
 /// Planar surface projection.
 #[cfg(feature = "2d")]
@@ -51,8 +63,6 @@ pub(super) struct Anchor<V> {
     pub point: V,
     pub distance_squared: f64,
     pub offset: DVec3,
-    pub slot: u32,
-    pub face: u32,
     area: NavAreaId,
     cost: f64,
 }
@@ -268,24 +278,26 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
 
         let mut best: Option<Anchor<V>> = None;
-        self.tiles.visit(
-            local,
-            |id| {
-                let (pose, p, extent, error) = if local.is_some() {
-                    (IslandPose::default(), input, e, DVec3::ZERO)
-                } else {
-                    let pose = self.frame(id);
-                    let error = pose.roundtrip_extents(point);
-                    (
-                        pose,
-                        pose.world_to_local(point).xyz(),
-                        pose.local_extents(e) + error,
-                        error,
-                    )
-                };
-                (p - extent, p + extent, (pose, p, extent, error))
-            },
-            |slot, coord, tile, (pose, p, extent, error)| {
+        let frame = |id| {
+            let (pose, p, extent, error) = if local.is_some() {
+                (IslandPose::default(), input, e, DVec3::ZERO)
+            } else {
+                let pose = self.frame(id);
+                let error = pose.roundtrip_extents(point);
+                (
+                    pose,
+                    pose.world_to_local(point).xyz(),
+                    pose.local_extents(e) + error,
+                    error,
+                )
+            };
+            (p - extent, p + extent, (pose, p, extent, error))
+        };
+        let mut visit =
+            |_: usize,
+             coord: TileKey,
+             tile: &NavTile<V>,
+             (pose, p, extent, error): (IslandPose<V>, DVec3, DVec3, DVec3)| {
                 if filter.is_some_and(|f| f.profile != tile.profile())
                     || !p.is_finite()
                     || !error.is_finite()
@@ -294,8 +306,12 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 }
                 let (lo, hi) = (p - extent, p + extent);
                 tile.visit_candidates(V::from_xyz(lo), V::from_xyz(hi), |face| {
-                    let area = tile.areas()[face as usize];
-                    // Unfiltered lookups bind physical link anchors. Admission is checked later.
+                    let area = if filter.is_some() {
+                        self.effective_area_by_index(coord, face)
+                    } else {
+                        tile.areas()[face as usize]
+                    };
+                    // Unfiltered lookups bind immutable link anchors. Admission is checked later.
                     if filter.is_some_and(|f| self.masked(coord, face) || !f.areas.contains(area)) {
                         return;
                     }
@@ -336,10 +352,12 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                         return;
                     };
                     let d = (q - p).dot(q - p);
-                    let cost = filter.map_or(tile.cooked_costs()[area.index()], |f| {
-                        f.effective_cost(area, tile.cooked_costs())
-                    });
-                    let key = self.key(coord, face);
+                    let cost = filter.map_or(0., |f| f.effective_cost(area, tile.cooked_costs()));
+                    let key = SurfaceKey {
+                        island: coord.0,
+                        incarnation: self.islands[&coord.0].incarnation,
+                        ..tile.key(coord.1, face)
+                    };
                     let offset = q - p;
                     if best.as_ref().is_none_or(|b| {
                         distance_cmp(offset, b.offset)
@@ -352,16 +370,21 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                             key,
                             point: V::from_xyz(q),
                             distance_squared: d,
-                            slot: slot as u32,
-                            face,
                             area,
                             cost,
                         });
                     }
                 });
                 true
-            },
-        );
+            };
+        if filter.is_some() {
+            self.tiles.visit(local, frame, visit);
+        } else {
+            self.tiles.visit(local, frame, |slot, key, tile, state| {
+                self.overlay_bases.contains_key(&key) || visit(slot, key, tile, state)
+            });
+            self.overlay_bases.visit(local, frame, visit);
+        }
         best
     }
 }
@@ -434,7 +457,6 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                 .nearest(point, extents, Some(filter.borrow()), false, Some(island))?;
         Some(SurfaceProjection {
             key: hit.key,
-            poly: self.0.bind(hit.slot, hit.face),
             point: hit.point,
             distance_squared: hit.distance_squared,
             area: hit.area,
@@ -453,7 +475,6 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             .nearest(point, extents, Some(filter.borrow()), false, None)?;
         Some(SurfaceProjection {
             key: hit.key,
-            poly: self.0.bind(hit.slot, hit.face),
             point: self.0.root.frame(hit.key.island).local_to_world(hit.point),
             distance_squared: hit.distance_squared,
             area: hit.area,

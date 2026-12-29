@@ -11,11 +11,12 @@ mod mesh;
 mod planar;
 pub(crate) mod rational;
 mod scene;
+pub(crate) use scene::shape_intrudes;
 mod seams;
 mod tile;
 
 use crate::{
-    DirtyPublication, DirtyTile, DynamicObstacle, NavTile, SurfacePoint, TileReplacement,
+    DirtyTile, DynamicObstacle, NavPublication, NavTile, SurfacePoint, TileReplacement,
     dynamic::CoupledGroupId, math::orient, seam::SeamBinding,
 };
 use alloc::{sync::Arc, vec::Vec};
@@ -59,13 +60,33 @@ pub enum CarveError {
 
 type CarveResult<T> = Result<T, CarveError>;
 
+/// Failure at construction or at the final coupled publication check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarveFailure {
+    /// Deterministic geometric construction failed.
+    Construction(CarveError),
+    /// The candidate failed joint world validation.
+    Validation(crate::TransactionError),
+}
+/// One failed attempt. The whole group stays masked until publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeferredCarve {
+    /// Coupled input revision.
+    pub group: CoupledGroupId,
+    /// Tile whose attempt failed.
+    pub tile: crate::TileKey,
+    /// Specific failure reported by the builder or publisher.
+    pub reason: CarveFailure,
+}
 /// Outcome of one Tier 1 queue step. Unpublished work stays conservatively masked.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StepCarveReport {
+    /// Host tick shared by all publications and failures.
+    pub tick: u64,
     /// Atomic publications in execution order.
-    pub publications: Vec<DirtyPublication>,
+    pub publications: Vec<NavPublication>,
     /// Coupled groups that failed construction or validation this step.
-    pub deferred: Vec<CoupledGroupId>,
+    pub deferred: Vec<DeferredCarve>,
 }
 
 /// Convex agent-center blocker in facade XY (or projected XZ for a 3D tile).
@@ -176,7 +197,11 @@ pub fn carve_dirty_tile<'a, V: SurfacePoint + 'a>(
     let seams = seams.into_iter().collect::<Vec<_>>();
     tile::carve(
         input.base,
-        input.obstacles.values().copied(),
+        input
+            .obstacles
+            .values()
+            .filter(|o| o.island == input.key.0)
+            .cloned(),
         &[],
         Some((input.key.1, &seams)),
         budget,
@@ -209,10 +234,9 @@ pub fn carve_single_face_2d(
     );
     match carve_tile_with_polygons(&base, [], polygons, budget)? {
         TileReplacement::FullyBlocked => Ok(Vec::new()),
-        TileReplacement::Inherited(tile) | TileReplacement::Surface { tile, .. } => {
-            Ok((0..tile.triangles().len() as u32)
-                .map(|face| tile.points(face))
-                .collect())
-        }
+        TileReplacement::Inherited { tile, .. } | TileReplacement::Surface { tile, .. } => Ok((0
+            ..tile.triangles().len() as u32)
+            .map(|face| tile.points(face))
+            .collect()),
     }
 }

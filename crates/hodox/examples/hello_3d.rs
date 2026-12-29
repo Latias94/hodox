@@ -52,7 +52,7 @@ fn main() {
     let profile = AgentProfile::humanoid_default();
     let mut world = NavWorld3d::new();
     let mut tx = world.begin_transaction();
-    tx.mount_tile(TileCoord(0, 0), gallery(profile).into());
+    tx.mount_tile(TileCoord(0, 0), gallery(profile));
     world.commit(tx).unwrap();
     let view = world.view();
     let query = view.query();

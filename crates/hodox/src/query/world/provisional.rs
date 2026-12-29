@@ -1,6 +1,7 @@
 //! A streaming gate retains both complete roots. Ordinary readers stay on the
 //! committed side. Safety edits advance both roots before either can be exposed.
 use super::*;
+use crate::cow::DiffItem;
 use alloc::collections::BTreeSet;
 
 /// Authority for exactly one provisional decision on this branch.
@@ -71,7 +72,6 @@ impl<V: SurfacePoint> NavWorld<V> {
     /// Inspect the candidate explicitly, without exposing it to regular readers.
     pub fn provisional_view(&self) -> Option<NavView<V>> {
         Some(NavView {
-            epoch: ViewEpoch::default(),
             root: self.root.provisional.as_ref()?.after.clone(),
         })
     }
@@ -79,9 +79,9 @@ impl<V: SurfacePoint> NavWorld<V> {
     pub fn finalize_provisional(
         &mut self,
         token: &ProvisionalToken,
-    ) -> Result<(NavChangeSet, PortalDelta), TransactionError> {
+    ) -> Result<NavPublication, TransactionError> {
         let gate = self.candidate(token)?;
-        let result = gate.diff();
+        let result = NavSnapshot::diff(&gate.prior, &gate.after);
         self.root = gate.after.clone();
         self.decision = None;
         self.authority = Arc::new(());
@@ -98,14 +98,14 @@ impl<V: SurfacePoint> NavWorld<V> {
         &mut self,
         tick: u64,
         edits: BTreeMap<ObstacleId, Option<DynamicObstacle<V>>>,
-    ) -> Result<(NavChangeSet, PortalDelta), TransactionError> {
+    ) -> Result<NavPublication, TransactionError> {
         let gate = self.root.provisional.as_ref().unwrap();
         let apply = |root: &Arc<NavSnapshot<V>>| {
             let mut branch = self.branch(root.clone());
             let mut tx = branch.begin_transaction_at(tick);
-            for (&id, &edit) in &edits {
+            for (&id, edit) in &edits {
                 match edit {
-                    Some(o) => tx.upsert_obstacle(id, o),
+                    Some(o) => tx.upsert_obstacle(id, o.clone()),
                     None => tx.remove_obstacle(id),
                 }
             }
@@ -132,79 +132,91 @@ impl<V: SurfacePoint> NavWorld<V> {
     }
 }
 
-impl<V: SurfacePoint> Candidate<V> {
-    // Safety edits can have different effects on the two roots. Derive all
-    // observable changes from those roots at decision time.
-    fn diff(&self) -> (NavChangeSet, PortalDelta) {
-        let (a, b) = (&self.prior, &self.after);
+fn changed_keys<K: Ord + Copy, T: PartialEq>(
+    before: &PagedCowMap<K, T>,
+    after: &PagedCowMap<K, T>,
+    mut visit: impl FnMut(K),
+) {
+    before.diff(after, |item| {
+        let (DiffItem::Added(k, _) | DiffItem::Removed(k, _) | DiffItem::Updated(k, _, _)) = item;
+        visit(*k);
+    });
+}
+impl<V: SurfacePoint> NavSnapshot<V> {
+    /// Compare two retained roots in publication order, including policy-only changes.
+    pub fn diff(before: &Self, after: &Self) -> NavPublication {
+        let (a, b) = (before, after);
         let mut tiles = BTreeSet::new();
-        for &key in a.mounted.keys().chain(b.mounted.keys()) {
-            if a.mounted.get(&key) != b.mounted.get(&key)
-                || a.tiles.get(&key) != b.tiles.get(&key)
-                || a.masks.get(&key) != b.masks.get(&key)
-                || a.graph.product(key) != b.graph.product(key)
-            {
+        b.policy_diff(a, &mut tiles);
+        changed_keys(&a.mounted, &b.mounted, |key| {
+            tiles.insert(key);
+        });
+        changed_keys(&a.masks, &b.masks, |key| {
+            tiles.insert(key);
+        });
+        changed_keys(&a.dirty, &b.dirty, |key| {
+            if a.dirty.get(&key).map(|w| w.group) != b.dirty.get(&key).map(|w| w.group) {
                 tiles.insert(key);
             }
-        }
-        for (id, binding) in a.seams.iter().chain(b.seams.iter()) {
-            if a.seams.get(id) != b.seams.get(id) || a.openings.get(id) != b.openings.get(id) {
+        });
+        let mut include_seam = |id: SeamKey| {
+            for binding in [a.seams.get(&id), b.seams.get(&id)].into_iter().flatten() {
                 tiles.extend([(id.0, binding.tile_a), (id.0, binding.tile_b)]);
             }
-        }
-        for (key, r) in a.borders.iter().chain(b.borders.iter()) {
-            if a.borders.get(key) != b.borders.get(key) {
-                tiles.extend([key.0, r.other.0]);
+        };
+        changed_keys(&a.seams, &b.seams, &mut include_seam);
+        changed_keys(&a.openings, &b.openings, include_seam);
+        changed_keys(&a.borders, &b.borders, |key| {
+            tiles.insert(key.0);
+        });
+        let mut moved = Vec::new();
+        a.islands.diff(&b.islands, |change| {
+            if let DiffItem::Updated(&id, prior, next) = change {
+                if prior.incarnation == next.incarnation {
+                    moved.push(id);
+                } else {
+                    // Identical packages can still belong to a new island occupant.
+                    let first = (id, TileCoord(i32::MIN, i32::MIN));
+                    let last = (id, TileCoord(i32::MAX, i32::MAX));
+                    tiles.extend(b.mounted.range(first..=last).map(|(&key, _)| key));
+                }
             }
-        }
-        let moved = a
-            .islands
-            .keys()
-            .chain(b.islands.keys())
-            .copied()
-            .filter(|k| a.islands.get(k) != b.islands.get(k))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        });
         let mut policies = Vec::new();
-        let mut links = Vec::new();
-        for id in a
-            .links
-            .keys()
-            .chain(b.links.keys())
-            .copied()
-            .collect::<BTreeSet<_>>()
-        {
-            let before = a.links.get(&id);
-            let after = b.links.get(&id);
-            let closed = &OffMeshLinkPolicy::Closed;
-            if before.unwrap_or(closed) != after.unwrap_or(closed) {
-                policies.push((id, *after.unwrap_or(closed)));
+        let mut links = BTreeSet::new();
+        changed_keys(&a.links, &b.links, |id| {
+            let policy = |root: &Self| {
+                root.links
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(OffMeshLinkPolicy::Closed)
+            };
+            if policy(a) != policy(b) {
+                policies.push((id, policy(b)));
             }
-            if before != after
-                || a.resolved.get(&id) != b.resolved.get(&id)
-                || a.dormant.get(&id) != b.dormant.get(&id)
-            {
-                links.push(id);
-                b.link_dependencies(a, id, &mut tiles);
-            }
+            links.insert(id);
+        });
+        changed_keys(&a.resolved, &b.resolved, |id| {
+            links.insert(id);
+        });
+        for &id in &links {
+            b.link_dependencies(a, id, &mut tiles);
         }
         let portals = b.graph.diff(&a.graph);
         PortalDelta::include_endpoints(&portals, &mut tiles);
-        (
-            NavChangeSet {
+        NavPublication {
+            changes: NavChangeSet {
                 topology: b.topology,
                 pose: b.pose,
                 admission: b.admission,
                 moved,
-                links,
-                tiles: tiles
-                    .iter()
-                    .filter_map(|&(id, c)| (id.0 == 0).then_some(c))
-                    .collect(),
+                links: links.into_iter().collect(),
                 tile_keys: tiles.into_iter().collect(),
             },
-            PortalDelta(policies, portals),
-        )
+            delta: PortalDelta {
+                link_policies: policies,
+                portals,
+            },
+        }
     }
 }

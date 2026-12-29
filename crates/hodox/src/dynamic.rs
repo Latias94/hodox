@@ -4,7 +4,10 @@
 //! Use [`DynamicObstacle`] for a changing footprint. Commit the mask first,
 //! then give the [`crate::carve`] queue a fixed number of attempts per tick.
 //! A [`DirtyTile`] carries the immutable source even after many cuts.
-use crate::{NavTile, SurfacePoint, TileOwner, cow::PagedCowMap, identity::*};
+use crate::{
+    CarvePolygon2d, IslandPose, NavTile, SurfacePoint, TileOwner, cow::PagedCowMap, identity::*,
+    math::canonicalize_f64, surface::canonical_point,
+};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use verim::DVec3;
 
@@ -38,6 +41,12 @@ impl<V> TilePackage<V> {
             variants: BTreeMap::new(),
             owner: None,
         }
+    }
+    /// Bind this package to a streaming owner for checked retirement.
+    #[must_use]
+    pub fn with_owner(mut self, owner: TileOwner) -> Self {
+        self.owner = Some(owner);
+        self
     }
     pub(crate) fn valid(&self) -> bool
     where
@@ -75,47 +84,202 @@ fn sub_down(a: f64, b: f64) -> f64 {
     if error < 0. { sum.next_down() } else { sum }
 }
 
-/// Inclusive local AABB. In 3D the Y coordinates specify the vertical span.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Convex solid in the owning island's local frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObstacleShape<V> {
+    /// Axis-aligned box.
+    Aabb {
+        /// Lower corner.
+        min: V,
+        /// Upper corner.
+        max: V,
+    },
+    /// Box rotated using the facade's island yaw convention.
+    Obb {
+        /// Local center.
+        center: V,
+        /// Nonnegative lengths along each local half-axis.
+        half_extents: V,
+        /// Yaw in radians.
+        yaw_rad: f64,
+    },
+    /// Extruded convex polygon in XY or XZ.
+    Convex {
+        /// Physical footprint before agent expansion.
+        footprint: Arc<CarvePolygon2d>,
+        /// Ordered vertical limits in 3D.
+        height_span: [f64; 2],
+    },
+}
+/// A caller-keyed obstacle attached to the current island occupant.
+#[derive(Debug, Clone, PartialEq)]
 pub struct DynamicObstacle<V> {
-    /// Lower corner.
-    pub min: V,
-    /// Upper corner.
-    pub max: V,
-    /// Additional horizontal expansion beyond the profile radius.
+    /// Owner of the local coordinate frame.
+    pub island: IslandId,
+    /// Physical solid.
+    pub shape: ObstacleShape<V>,
+    /// Extra horizontal clearance beyond the agent radius.
     pub padding: f64,
     /// Inactive entries remain addressable without blocking faces.
     pub active: bool,
 }
 impl<V: SurfacePoint> DynamicObstacle<V> {
-    /// Active box with zero additional padding. Bounds are checked at commit.
-    pub fn new(min: V, max: V) -> Self {
+    fn from_shape(shape: ObstacleShape<V>) -> Self {
         Self {
-            min,
-            max,
+            island: IslandId(0),
+            shape,
             padding: 0.,
             active: true,
         }
     }
-    pub(crate) fn valid(self) -> bool {
-        let (a, b) = (self.min.xyz(), self.max.xyz());
-        a.is_finite()
-            && b.is_finite()
-            && a.min(b) == a
-            && self.padding.is_finite()
-            && self.padding >= 0.
+    /// Active axis-aligned box on the static island.
+    pub fn aabb(min: V, max: V) -> Self {
+        Self::from_shape(ObstacleShape::Aabb { min, max })
     }
-    pub(crate) fn bounds(self, profile: AgentProfile) -> (DVec3, DVec3) {
-        let d = add_up(self.padding, profile.radius());
-        let min = self.min.xyz();
-        let max = self.max.xyz();
-        let lo = DVec3::new(
-            sub_down(min.x, d),
-            sub_down(min.y, profile.height()),
-            sub_down(min.z, d),
-        );
-        let hi = DVec3::new(add_up(max.x, d), max.y, add_up(max.z, d));
-        (lo, hi)
+    /// Active oriented box on the static island.
+    pub fn obb(center: V, half_extents: V, yaw_rad: f64) -> Self {
+        Self::from_shape(ObstacleShape::Obb {
+            center,
+            half_extents,
+            yaw_rad,
+        })
+    }
+    /// Active convex prism on the static island. The planar facade ignores height.
+    pub fn convex(footprint: impl Into<Arc<CarvePolygon2d>>, height_span: [f64; 2]) -> Self {
+        Self::from_shape(ObstacleShape::Convex {
+            footprint: footprint.into(),
+            height_span,
+        })
+    }
+    /// Interpret the shape in this island's local frame.
+    #[must_use]
+    pub fn on_island(mut self, island: IslandId) -> Self {
+        self.island = island;
+        self
+    }
+    /// Request additional horizontal expansion.
+    #[must_use]
+    pub fn with_padding(mut self, padding: f64) -> Self {
+        self.padding = padding;
+        self
+    }
+    /// Enable or disable this solid.
+    #[must_use]
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+    pub(crate) fn canonicalize(&mut self) {
+        self.padding = canonicalize_f64(self.padding);
+        match &mut self.shape {
+            ObstacleShape::Aabb { min, max } => {
+                *min = canonical_point(*min);
+                *max = canonical_point(*max);
+            }
+            ObstacleShape::Obb {
+                center,
+                half_extents,
+                yaw_rad,
+            } => {
+                *center = canonical_point(*center);
+                *half_extents = canonical_point(*half_extents);
+                if let Some(pose) = IslandPose::new(*center, *yaw_rad) {
+                    *yaw_rad = pose.yaw_rad;
+                }
+            }
+            ObstacleShape::Convex { height_span, .. } => {
+                *height_span = height_span.map(canonicalize_f64)
+            }
+        }
+    }
+    pub(crate) fn valid(&self) -> bool {
+        self.padding.is_finite()
+            && self.padding >= 0.
+            && match &self.shape {
+                ObstacleShape::Aabb { min, max } => {
+                    min.xyz().is_finite()
+                        && max.xyz().is_finite()
+                        && min.xyz().min(max.xyz()) == min.xyz()
+                }
+                ObstacleShape::Obb {
+                    center,
+                    half_extents,
+                    yaw_rad,
+                } => {
+                    center.xyz().is_finite()
+                        && half_extents.xyz().is_finite()
+                        && half_extents.xyz().min(DVec3::ZERO) == DVec3::ZERO
+                        && yaw_rad.is_finite()
+                }
+                ObstacleShape::Convex {
+                    height_span: [lo, hi],
+                    ..
+                } => lo.is_finite() && hi.is_finite() && lo <= hi,
+            }
+    }
+    pub(crate) fn expansion(&self, profile: AgentProfile) -> f64 {
+        add_up(self.padding, profile.radius())
+    }
+    pub(crate) fn bounds(&self, profile: AgentProfile) -> (DVec3, DVec3) {
+        let d = self.expansion(profile);
+        let (min, max) = match &self.shape {
+            ObstacleShape::Aabb { min, max } => (min.xyz(), max.xyz()),
+            ObstacleShape::Convex {
+                footprint,
+                height_span,
+            } => {
+                let [lo, hi] = if V::HAS_ELEVATION {
+                    *height_span
+                } else {
+                    [0., 0.]
+                };
+                footprint.vertices().iter().fold(
+                    (
+                        DVec3::new(f64::MAX, lo, f64::MAX),
+                        DVec3::new(f64::MIN, hi, f64::MIN),
+                    ),
+                    |(a, b), p| {
+                        (
+                            a.min(DVec3::new(p.x, lo, p.y)),
+                            b.max(DVec3::new(p.x, hi, p.y)),
+                        )
+                    },
+                )
+            }
+            ObstacleShape::Obb {
+                center,
+                half_extents,
+                yaw_rad,
+            } => {
+                let h = half_extents.xyz();
+                let c = center.xyz();
+                let pose = IslandPose {
+                    translation: *center,
+                    yaw_rad: *yaw_rad,
+                };
+                let projected = pose.local_extents(DVec3::new(add_up(h.x, d), 0., add_up(h.z, d)));
+                // Bound roundoff of both dot products and normalization of the
+                // exact support planes, including subnormal projected extents.
+                let upper = |r: f64| (r * (1. + 16. * f64::EPSILON)).next_up().next_up();
+                let (rx, rz) = (upper(projected.x), upper(projected.z));
+                return (
+                    DVec3::new(
+                        sub_down(c.x, rx),
+                        sub_down(sub_down(c.y, h.y), profile.height()),
+                        sub_down(c.z, rz),
+                    ),
+                    DVec3::new(add_up(c.x, rx), add_up(c.y, h.y), add_up(c.z, rz)),
+                );
+            }
+        };
+        (
+            DVec3::new(
+                sub_down(min.x, d),
+                sub_down(min.y, profile.height()),
+                sub_down(min.z, d),
+            ),
+            DVec3::new(add_up(max.x, d), max.y, add_up(max.z, d)),
+        )
     }
 }
 
@@ -199,6 +363,24 @@ pub struct ReplacementSeam {
     pub edge: (u32, u8),
 }
 
+/// One authored parent per visible triangle, in visible face order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacementFaceOrigins {
+    /// Visible indices are already authored indices.
+    Identity,
+    /// Explicit indices into the immutable selection.
+    Parents(Arc<[u32]>),
+}
+impl ReplacementFaceOrigins {
+    /// Resolve the parent index. The product validates the index bounds.
+    pub fn parent(&self, face: u32) -> Option<u32> {
+        match self {
+            Self::Identity => Some(face),
+            Self::Parents(parents) => parents.get(face as usize).copied(),
+        }
+    }
+}
+
 /// Complete output for one tile. The mounted package remains immutable.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TileReplacement<V> {
@@ -208,15 +390,34 @@ pub enum TileReplacement<V> {
         tile: Arc<NavTile<V>>,
         /// All surviving border fragments in canonical order.
         seams: Vec<ReplacementSeam>,
+        /// Authored triangle provenance.
+        origins: ReplacementFaceOrigins,
     },
     /// One surviving edge per original binding, retaining its face and side.
-    Inherited(Arc<NavTile<V>>),
+    Inherited {
+        /// Replacement geometry.
+        tile: Arc<NavTile<V>>,
+        /// Authored triangle provenance.
+        origins: ReplacementFaceOrigins,
+    },
     /// No walkable face or passable seam remains.
     FullyBlocked,
 }
+impl<V> TileReplacement<V> {
+    /// Parent mapping for a nonempty product.
+    pub fn origins(&self) -> Option<&ReplacementFaceOrigins> {
+        match self {
+            Self::FullyBlocked => None,
+            Self::Surface { origins, .. } | Self::Inherited { origins, .. } => Some(origins),
+        }
+    }
+}
 impl<V> From<Arc<NavTile<V>>> for TileReplacement<V> {
     fn from(tile: Arc<NavTile<V>>) -> Self {
-        Self::Inherited(tile)
+        Self::Inherited {
+            tile,
+            origins: ReplacementFaceOrigins::Identity,
+        }
     }
 }
 /// Control deterministic servicing of the dirty queue.
@@ -240,9 +441,9 @@ impl<V: SurfacePoint> LogicalTile<V> {
         match &self.overlay {
             None => self.selected().clone(),
             Some(TileReplacement::FullyBlocked) => Arc::new(self.selected().blocked()),
-            Some(TileReplacement::Surface { tile, .. } | TileReplacement::Inherited(tile)) => {
-                tile.clone()
-            }
+            Some(
+                TileReplacement::Surface { tile, .. } | TileReplacement::Inherited { tile, .. },
+            ) => tile.clone(),
         }
     }
 }

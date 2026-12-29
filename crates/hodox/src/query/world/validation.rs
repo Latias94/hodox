@@ -21,7 +21,7 @@ fn endpoints<V: SurfacePoint>(
     let p = tile.points(face);
     Ok([p[side as usize], p[(side as usize + 1) % 3]])
 }
-fn parameter([a, b]: [DVec2; 2], p: DVec2) -> Option<f64> {
+pub(super) fn parameter([a, b]: [DVec2; 2], p: DVec2) -> Option<f64> {
     if p == a {
         return Some(0.);
     }
@@ -45,14 +45,16 @@ fn parameter([a, b]: [DVec2; 2], p: DVec2) -> Option<f64> {
 pub(crate) fn check_clearance<V: SurfacePoint>(
     base: &NavTile<V>,
     tile: &mut Arc<NavTile<V>>,
+    origins: &ReplacementFaceOrigins,
     seams: &BTreeSet<Edge>,
 ) -> Result<(), TransactionError> {
-    classify_clearance(base, tile, seams, true)
+    classify_clearance(base, tile, origins, seams, true)
 }
 
 fn classify_clearance<V: SurfacePoint>(
     base: &NavTile<V>,
     tile: &mut Arc<NavTile<V>>,
+    origins: &ReplacementFaceOrigins,
     seams: &BTreeSet<Edge>,
     validate_overrides: bool,
 ) -> Result<(), TransactionError> {
@@ -63,24 +65,22 @@ fn classify_clearance<V: SurfacePoint>(
                 continue;
             };
             let mut expected = WallClearanceConvention::ErodedAgentCenter;
-            base.visit_candidates(
-                V::from_xyz(pair[0].xyz().min(pair[1].xyz())),
-                V::from_xyz(pair[0].xyz().max(pair[1].xyz())),
-                |i| {
-                    for j in 0..3 {
-                        if !seams.contains(&(i, j))
-                            && let Ok(parent) = endpoints(base, (i, j), sheet)
-                            && pair
-                                .iter()
-                                .all(|p| parameter(parent.map(V::plane), p.plane()).is_some())
-                        {
-                            expected = base.edge_clearance(i, j);
-                        }
-                    }
-                },
-            );
+            let i = origins
+                .parent(face)
+                .ok_or(TransactionError::InvalidOverlay)?;
+            for j in 0..3 {
+                if !seams.contains(&(i, j))
+                    && let Ok(parent) = endpoints(base, (i, j), sheet)
+                    && pair
+                        .iter()
+                        .all(|p| parameter(parent.map(V::plane), p.plane()).is_some())
+                {
+                    expected = base.edge_clearance(i, j);
+                }
+            }
             if tile.edge_clearance(face, side) != expected {
-                if validate_overrides && tile.overrides().contains_key(&(face, side)) {
+                if validate_overrides && tile.edge_clearance_overrides().contains_key(&(face, side))
+                {
                     return Err(TransactionError::InvalidOverlay);
                 }
                 Arc::make_mut(tile).set_clearance((face, side), expected);
@@ -123,6 +123,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         key: TileKey,
         tile: &NavTile<V>,
         seams: &[ReplacementSeam],
+        origins: &ReplacementFaceOrigins,
     ) -> Result<(), SurfaceError> {
         let mut claimed = BTreeSet::new();
         let mut previous = None;
@@ -142,7 +143,8 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             .map(V::plane);
             let reverse = key.1 == b.tile_b;
             let fragment = Fragment::new(tile, s.edge, b, parent, reverse)?;
-            if (!reverse && key.1 != b.tile_a)
+            if origins.parent(s.edge.0) != Some(if reverse { b.edge_b.0 } else { b.edge_a.0 })
+                || (!reverse && key.1 != b.tile_a)
                 || !claimed.insert(s.edge)
                 || fragment.span != s.interval
                 || previous.is_some_and(|(border, end)| {
@@ -177,6 +179,11 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     Ok(f)
                 })
                 .collect(),
+            Some(TileReplacement::Inherited { origins, .. })
+                if origins.parent(source.0) != Some(source.0) =>
+            {
+                Err(SurfaceError::InvalidSeam)
+            }
             _ => Ok(alloc::vec![fragment(source)?]),
         }
     }
@@ -273,8 +280,8 @@ impl<V: SurfacePoint> NavSnapshot<V> {
     ) -> Result<(), TransactionError> {
         let mut touched = BTreeSet::new();
         for (id, b) in old.seams.iter().chain(self.seams.iter()) {
-            if id.0 == IslandId(0) && self.seams.get(id) != old.seams.get(id) {
-                touched.extend([static_key(b.tile_a), static_key(b.tile_b)]);
+            if self.seams.get(id) != old.seams.get(id) {
+                touched.extend([(id.0, b.tile_a), (id.0, b.tile_b)]);
             }
         }
         for key in touched {
@@ -305,10 +312,11 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     });
                 }
                 if let Some(
-                    TileReplacement::Surface { tile, .. } | TileReplacement::Inherited(tile),
+                    TileReplacement::Surface { tile, origins, .. }
+                    | TileReplacement::Inherited { tile, origins },
                 ) = &mut m.overlay
                 {
-                    classify_clearance(&base, tile, &edges, false)?;
+                    classify_clearance(&base, tile, origins, &edges, false)?;
                 }
             }
             self.tiles.insert(key, m.product());

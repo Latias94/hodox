@@ -1,8 +1,7 @@
-//! Logical names, physical handles and branch-local publication authority.
+//! Persistent logical keys and branch-local publication authority.
 //!
-//! Persist [`SurfaceKey`] for rebinding. Resolve a [`PolyHandle`] only in the
-//! view that issued it. Keep [`PublicationToken`] with its work item and reject
-//! late results after restore, even when all logical keys still match.
+//! Rebind a saved `SurfaceKey` in the current view. Retain the publication
+//! token with each work item so rollback rejects late results.
 
 use alloc::sync::Arc;
 
@@ -104,15 +103,6 @@ impl SurfaceKey {
     }
 }
 
-/// Opaque allocation identity retained for as long as a view handle exists.
-#[derive(Debug, Clone, Default)]
-pub struct ViewEpoch(pub(crate) Arc<()>);
-
-/// Compact physical index. Only the view can pair it with an epoch and resolve it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct PolyHandle(pub(crate) u64);
-
 /// Branch-local authorization, deliberately excluded from logical state hashes.
 #[derive(Debug, Clone)]
 pub struct PublicationToken(pub(crate) Arc<()>);
@@ -185,13 +175,6 @@ pub enum WallClearanceConvention {
     ErodedAgentCenter,
 }
 
-impl PartialEq for ViewEpoch {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for ViewEpoch {}
 impl PartialEq for PublicationToken {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)

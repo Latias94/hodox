@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     TileKey,
-    filter::{NavTraversalKind, OffMeshLinkPolicy},
+    filter::{NavAreaId, NavQueryFilter, OffMeshKind, OffMeshLinkPolicy},
     identity::*,
     surface::SurfacePoint,
 };
@@ -18,12 +18,14 @@ pub enum NavPathStep<V> {
     OffMeshLink {
         /// Allocated link identity.
         id: OffMeshLinkId,
+        /// Directed face pair used by this traversal.
+        crossing: LinkCrossingKey,
         /// Departure position.
         start: V,
         /// Arrival position.
         end: V,
         /// Host traversal implementation.
-        traversal: NavTraversalKind,
+        traversal: OffMeshKind,
         /// Authored tag.
         tag: u32,
     },
@@ -37,11 +39,12 @@ pub(super) enum Crossing {
         crease: bool,
     },
     Link {
-        id: OffMeshLinkId,
+        crossing: LinkCrossingKey,
+        rate: f64,
         start: DVec3,
         end: DVec3,
         world: [DVec3; 2],
-        traversal: NavTraversalKind,
+        traversal: OffMeshKind,
         tag: u32,
         policy: OffMeshLinkPolicy,
     },
@@ -49,6 +52,8 @@ pub(super) enum Crossing {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Visit {
     pub key: SurfaceKey,
+    pub area: NavAreaId,
+    pub rate: f64,
     pub entry: DVec3,
     pub via: Option<RegionalPortal>,
     pub crossing: Option<Crossing>,
@@ -59,6 +64,18 @@ struct Product {
     epoch: TileEpoch,
     stamp: [u8; 32],
     last: usize,
+}
+/// Result of checking the unconsumed route against a view and filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorridorStatus {
+    /// All dependencies and costs still match.
+    Valid,
+    /// The route is usable but its policy or price changed.
+    CostChanged,
+    /// A mask, filter or traversal policy prevents travel.
+    Blocked,
+    /// The geometry, crossing or occupant changed.
+    TopologyChanged,
 }
 /// Logical face sequence and per-visit dependencies, independent of physical slots.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -117,18 +134,23 @@ impl PathCorridor {
         self.products.dedup_by_key(|p| p.coord);
         Ok(())
     }
-    /// Unique products still referenced, in canonical tile order.
-    pub fn tiles(&self) -> impl Iterator<Item = (TileCoord, TileEpoch)> + '_ {
-        self.products.iter().map(|p| (p.coord.1, p.epoch))
-    }
     /// Island-scoped product dependencies in canonical order.
     pub fn tile_keys(&self) -> impl Iterator<Item = (TileKey, TileEpoch)> + '_ {
         self.products.iter().map(|p| (p.coord, p.epoch))
     }
+    /// Remaining directed crossings in route order, including repeated traversals.
+    pub fn link_crossings(&self) -> impl Iterator<Item = LinkCrossingKey> + '_ {
+        self.visits.iter().filter_map(|v| match v.crossing {
+            Some(Crossing::Link { crossing, .. }) => Some(crossing),
+            _ => None,
+        })
+    }
     /// Remaining link commitments and required admission policy.
     pub fn links(&self) -> impl Iterator<Item = (OffMeshLinkId, OffMeshLinkPolicy)> + '_ {
         self.visits.iter().filter_map(|v| match v.crossing {
-            Some(Crossing::Link { id, policy, .. }) => Some((id, policy)),
+            Some(Crossing::Link {
+                crossing, policy, ..
+            }) => Some((crossing.link, policy)),
             _ => None,
         })
     }
@@ -147,7 +169,7 @@ impl PathCorridor {
             .iter()
             .enumerate()
             .find_map(|(i, v)| match v.crossing {
-                Some(Crossing::Link { id, .. }) => Some((i, id)),
+                Some(Crossing::Link { crossing, .. }) => Some((i, crossing.link)),
                 _ => None,
             });
         next.is_some_and(|(i, id)| id == link_id && self.advance_to_visit(i))
@@ -179,26 +201,90 @@ impl PathCorridor {
         changes: Option<&NavChangeSet>,
         view: &NavView<V>,
     ) -> bool {
+        self.status(changes, view, None) == CorridorStatus::Valid
+    }
+    /// Recheck all remaining visits and crossings with the caller's current filter.
+    pub fn revalidate<V: SurfacePoint>(
+        &self,
+        view: &NavView<V>,
+        filter: impl core::borrow::Borrow<NavQueryFilter>,
+    ) -> CorridorStatus {
+        self.status(None, view, Some(filter.borrow()))
+    }
+    fn status<V: SurfacePoint>(
+        &self,
+        changes: Option<&NavChangeSet>,
+        view: &NavView<V>,
+        filter: Option<&NavQueryFilter>,
+    ) -> CorridorStatus {
+        use CorridorStatus::*;
         let graph = view.regional_graph();
         let touched = |coord| changes.is_none_or(|c| c.tile_keys.binary_search(&coord).is_ok());
-        for p in &self.products {
-            if touched(p.coord) && graph.product(p.coord) != Some(&p.stamp) {
-                return false;
-            }
+        if self.visits.is_empty()
+            || self
+                .products
+                .iter()
+                .any(|p| touched(p.coord) && graph.product(p.coord) != Some(&p.stamp))
+        {
+            return TopologyChanged;
         }
+        let mut status = Valid;
         for v in &self.visits {
-            if touched(v.key.tile_key()) && view.is_masked(v.key) {
-                return false;
-            }
-            if let Some(edge) = v.via {
-                if edge.from.island != edge.to.island
-                    && let Some(Crossing::Link { id, world, .. }) = v.crossing
+            if touched(v.key.tile_key()) {
+                let Some(face) = view.resolve_surface(v.key) else {
+                    return TopologyChanged;
+                };
+                if face.masked
+                    || filter.is_some_and(|f| {
+                        f.profile != face.tile.profile() || !f.areas.contains(face.area)
+                    })
                 {
-                    let Some(link) = view.link(id) else {
-                        return false;
+                    return Blocked;
+                }
+                if face.area != v.area
+                    || filter.is_some_and(|f| {
+                        f.effective_cost(face.area, face.tile.cooked_costs()) != v.rate
+                    })
+                {
+                    status = CostChanged;
+                }
+            }
+            let Some(edge) = v.via else { continue };
+            let mut check = touched(edge.from.tile_key()) || touched(edge.to.tile_key());
+            if let Some(Crossing::Link {
+                crossing,
+                world,
+                rate,
+                ..
+            }) = v.crossing
+            {
+                let id = crossing.link;
+                check |= changes.is_none_or(|c| c.links.binary_search(&id).is_ok());
+                if !check {
+                    continue;
+                }
+                let Some(link) = view.link(id) else {
+                    return TopologyChanged;
+                };
+                if view.policy(id) != Some(OffMeshLinkPolicy::Open)
+                    || filter.is_some_and(|f| !f.admits_link(link.desc.area, link.desc.traversal))
+                {
+                    return Blocked;
+                }
+                if let Some(f) = filter {
+                    let Some(face) = view.resolve_surface(crossing.from) else {
+                        return TopologyChanged;
                     };
+                    if link.desc.cost_multiplier
+                        * f.effective_cost(link.desc.area, face.tile.cooked_costs())
+                        != rate
+                    {
+                        status = CostChanged;
+                    }
+                }
+                if edge.from.island != edge.to.island {
                     let mut current = link.points.map(V::xyz);
-                    if matches!(edge.id, PortalId::Link(_, true)) {
+                    if crossing.reverse {
                         current.swap(0, 1);
                     }
                     if current
@@ -206,29 +292,29 @@ impl PathCorridor {
                         .zip(world)
                         .any(|(a, b)| (a - b).length() > link.desc.max_snap_distance)
                     {
-                        return false;
+                        return TopologyChanged;
                     }
-                }
-                let link_changed = match edge.id {
-                    PortalId::Link(id, _) => {
-                        changes.is_none_or(|c| c.links.binary_search(&id).is_ok())
+                    if filter.is_some()
+                        && (current[0] - current[1]).length() != (world[0] - world[1]).length()
+                    {
+                        status = CostChanged;
                     }
-                    PortalId::Seam(..) | PortalId::IslandSeam(..) | PortalId::Segment(..) => false,
-                };
-                // The displacement check above owns pose tolerance. A distance-only
-                // price update does not revoke a usable crossing.
-                if (link_changed || touched(edge.from.tile_key()) || touched(edge.to.tile_key()))
-                    && graph.portals().get(&edge.id).is_none_or(|p| {
-                        p.from != edge.from
-                            || p.to != edge.to
-                            || p.dependency_stamp != edge.dependency_stamp
-                    })
-                {
-                    return false;
                 }
             }
+            if check
+                && graph.portals().get(&edge.id).is_none_or(|p| {
+                    p.from != edge.from
+                        || p.to != edge.to
+                        || p.dependency_stamp != edge.dependency_stamp
+                })
+            {
+                if view.is_surface_masked(edge.from) || view.is_surface_masked(edge.to) {
+                    return Blocked;
+                }
+                return TopologyChanged;
+            }
         }
-        !self.visits.is_empty()
+        status
     }
 }
 

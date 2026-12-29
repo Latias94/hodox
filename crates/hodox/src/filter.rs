@@ -59,6 +59,8 @@ pub struct NavQueryFilter {
     pub profile: AgentProfile,
     /// Traversable areas.
     pub areas: NavAreaMask,
+    /// Restrict off-mesh traversal to one host implementation, or admit all kinds.
+    pub off_mesh_kind: Option<OffMeshKind>,
     /// Optional per-area multipliers. `None` uses the cooked cost.
     overrides: [Option<f64>; AREA_COUNT],
 }
@@ -73,10 +75,21 @@ impl NavQueryFilter {
         Self {
             profile,
             areas,
+            off_mesh_kind: None,
             overrides: [None; AREA_COUNT],
         }
     }
 
+    /// Require this traversal implementation for off-mesh crossings.
+    #[must_use]
+    pub const fn with_off_mesh_kind(mut self, kind: OffMeshKind) -> Self {
+        self.off_mesh_kind = Some(kind);
+        self
+    }
+    /// Check the authored traversal area and host implementation together.
+    pub fn admits_link(&self, area: NavAreaId, kind: OffMeshKind) -> bool {
+        self.areas.contains(area) && self.off_mesh_kind.is_none_or(|required| required == kind)
+    }
     /// Return a copy with one valid override installed.
     pub fn with_area_cost(mut self, area: NavAreaId, cost: f64) -> Option<Self> {
         self.set_area_cost(area, cost).then_some(self)
@@ -126,11 +139,6 @@ impl OffMeshLinkPolicy {
     }
 }
 
-/// How the host advances along a route segment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NavTraversalKind {
-    /// Continuous motion over a surface.
-    Surface,
-    /// Host-defined link type tag.
-    OffMesh(u32),
-}
+/// Host-defined off-mesh traversal implementation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OffMeshKind(pub u32);

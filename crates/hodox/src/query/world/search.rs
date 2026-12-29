@@ -34,7 +34,10 @@ impl<V: SurfacePoint> NavSnapshot<V> {
     }
     fn face_cost(&self, key: SurfaceKey, f: &NavQueryFilter) -> f64 {
         let t = &self.tiles[&key.tile_key()];
-        f.effective_cost(t.areas()[t.index(key) as usize], t.cooked_costs())
+        f.effective_cost(
+            self.effective_area_by_index(key.tile_key(), t.index(key)),
+            t.cooked_costs(),
+        )
     }
     fn link_cost(&self, coord: TileKey, id: OffMeshLinkId, f: &NavQueryFilter) -> f64 {
         let d = self.resolved[&id].desc;
@@ -43,10 +46,10 @@ impl<V: SurfacePoint> NavSnapshot<V> {
     fn lower_bound(&self, f: &NavQueryFilter) -> f64 {
         let mut scale = self.tiles.min_cost(f);
         for (&id, edge) in self.graph.external() {
-            if let PortalId::Link(link, _) = id
+            if let PortalId::Link(link) = id
                 && self.admits(id, f)
             {
-                scale = scale.min(self.link_cost(edge.from.tile_key(), link, f));
+                scale = scale.min(self.link_cost(edge.from.tile_key(), link.link, f));
             }
         }
         scale
@@ -100,15 +103,17 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             },
         }
     }
-    fn through(&self, id: OffMeshLinkId, reverse: bool) -> Transition {
-        let link = self.resolved[&id];
+    fn through(&self, crossing: LinkCrossingKey, filter: &NavQueryFilter) -> Transition {
+        let id = crossing.link;
+        let link = &self.resolved[&id];
         let d = link.desc;
-        let i = usize::from(reverse);
+        let i = usize::from(crossing.reverse);
         Transition {
-            key: StateKey(link.faces[1 - i], Arrival::Link(id, reverse)),
-            via: Some(self.graph.portals()[&PortalId::Link(id, reverse)]),
+            key: StateKey(crossing.to, Arrival::Link(crossing)),
+            via: Some(self.graph.portals()[&PortalId::Link(crossing)]),
             crossing: Crossing::Link {
-                id,
+                crossing,
+                rate: self.link_cost(crossing.from.tile_key(), id, filter),
                 start: link.local_points[i].xyz(),
                 end: link.local_points[1 - i].xyz(),
                 world: [link.points[i].xyz(), link.points[1 - i].xyz()],
@@ -129,10 +134,10 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 (0..portal.intervals.len()).map(move |i| self.across(key, side, portal, i))
             })
             .chain(self.graph.links(key).filter_map(move |id| {
-                let PortalId::Link(link, reverse) = id else {
+                let PortalId::Link(link) = id else {
                     return None;
                 };
-                self.admits(id, f).then(|| self.through(link, reverse))
+                self.admits(id, f).then(|| self.through(link, f))
             }))
     }
     fn visit(
@@ -152,7 +157,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 portal.intervals.get(interval_index).ok_or(Invalidated)?;
                 Some(self.across(source, side, portal, interval_index))
             }
-            Arrival::Link(id, reverse) => Some(self.through(id, reverse)),
+            Arrival::Link(key) => Some(self.through(key, f)),
             Arrival::Goal => return Err(Invalidated),
         };
         if t.is_some_and(|edge| edge.key != key) {
@@ -160,6 +165,11 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
         Ok(Visit {
             key: key.0,
+            area: self.effective_area_by_index(
+                key.0.tile_key(),
+                self.tiles[&key.0.tile_key()].index(key.0),
+            ),
+            rate: self.face_cost(key.0, f),
             entry,
             via: t.and_then(|edge| edge.via),
             crossing: t.map(|edge| edge.crossing),
@@ -285,8 +295,8 @@ impl<V: SurfacePoint> Planner<'_, V> {
                     continue;
                 }
                 let [a, b] = edge.anchors();
-                let rate = match edge.key.1 {
-                    Arrival::Link(id, _) => root.link_cost(key.tile_key(), id, f),
+                let rate = match edge.crossing {
+                    Crossing::Link { rate, .. } => rate,
                     _ => unit,
                 };
                 let span = match edge.crossing {
@@ -451,7 +461,8 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         let face = tile.index(key);
         !self.masked(key.tile_key(), face)
             && tile.profile() == f.profile
-            && f.areas.contains(tile.areas()[face as usize])
+            && f.areas
+                .contains(self.effective_area_by_index(key.tile_key(), face))
     }
     pub(super) fn admits(&self, id: PortalId, f: &NavQueryFilter) -> bool {
         let e = self.graph.portals()[&id];
@@ -459,7 +470,10 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             && self.allowed(e.to, f)
             && match id {
                 PortalId::Seam(..) | PortalId::IslandSeam(..) | PortalId::Segment(..) => true,
-                PortalId::Link(link, _) => f.areas.contains(self.resolved[&link].desc.area),
+                PortalId::Link(link) => {
+                    let d = self.resolved[&link.link].desc;
+                    f.admits_link(d.area, d.traversal)
+                }
             }
     }
     // Reverse BFS. Exhausting this queue gives a conservative set of regions

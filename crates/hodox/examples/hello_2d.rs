@@ -15,7 +15,7 @@ fn main() {
     .unwrap();
     let mut world = NavWorld2d::new();
     let mut tx = world.begin_transaction();
-    tx.mount_tile(TileCoord(0, 0), tile.into());
+    tx.mount_tile(TileCoord(0, 0), tile);
     world.commit(tx).unwrap();
 
     let view = world.view();

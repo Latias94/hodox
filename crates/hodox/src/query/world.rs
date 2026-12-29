@@ -14,6 +14,8 @@ use core::borrow::Borrow;
 use verim::DVec3;
 
 mod anchors;
+mod areas;
+pub use areas::ResolvedSurface;
 mod dependencies;
 mod digest;
 mod funnel;
@@ -62,34 +64,12 @@ struct BorderRef {
     intervals: Arc<[[f64; 2]]>,
 }
 
-/// The physical index and its unforgeable view binding travel together.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ViewPoly {
-    epoch: ViewEpoch,
-    handle: PolyHandle,
-}
-
-/// Immutable read of a published root. Clones share a view epoch.
+/// Immutable read of a published root.
 #[derive(Debug, Clone)]
 pub struct NavView<O> {
-    epoch: ViewEpoch,
     root: Arc<NavSnapshot<O>>,
 }
 impl<O> NavView<O> {
-    /// Bind physical indices to this view for later resolution.
-    pub fn bind(&self, tile_slot: u32, poly_index: u32) -> ViewPoly {
-        ViewPoly {
-            epoch: self.epoch.clone(),
-            handle: PolyHandle((u64::from(tile_slot) << 32) | u64::from(poly_index)),
-        }
-    }
-
-    /// Recover indices only for a handle issued by this view.
-    pub fn resolve(&self, bound: &ViewPoly) -> Option<(u32, u32)> {
-        (self.epoch == bound.epoch)
-            .then_some(((bound.handle.0 >> 32) as u32, bound.handle.0 as u32))
-    }
-
     /// Published admission policy, or `None` for an unallocated link.
     pub fn policy(&self, id: OffMeshLinkId) -> Option<OffMeshLinkPolicy> {
         self.root.links.get(&id).copied()
@@ -171,9 +151,14 @@ impl<O> NavView<O> {
     }
     /// Resolved traversal and its two surface anchors.
     pub fn link(&self, id: OffMeshLinkId) -> Option<&ResolvedLink<O>> {
+        self.link_binding(id)
+            .filter(|l| l.state == LinkBindingState::Active)
+    }
+    /// Inspect a structural binding even while its landing is unavailable.
+    pub fn link_binding(&self, id: OffMeshLinkId) -> Option<&ResolvedLink<O>> {
         self.root.resolved.get(&id)
     }
-    /// Rebind an ordered traversal. A bidirectional link also accepts reversed
+    /// Rebind an ordered traversal by its structural pair or an open visible pair. A bidirectional link also accepts reversed
     /// endpoints after exact matches. The smallest ID breaks remaining ties.
     pub fn find_link_by_endpoints(
         &self,
@@ -188,11 +173,26 @@ impl<O> NavView<O> {
             .iter()
             .filter_map(|(&id, l)| {
                 let d = &l.desc;
-                if (d.bidirectional, d.tag, d.area) != (bidirectional, tag, area) {
+                if l.state != LinkBindingState::Active
+                    || (d.bidirectional, d.tag, d.area) != (bidirectional, tag, area)
+                {
                     return None;
                 }
-                let reverse = l.faces != [start, end];
-                (!reverse || (bidirectional && l.faces == [end, start])).then_some((reverse, id))
+                let matches = |a, b| {
+                    let crossing = LinkCrossingKey {
+                        link: id,
+                        reverse: false,
+                        from: a,
+                        to: b,
+                    };
+                    self.root
+                        .graph
+                        .portals()
+                        .contains_key(&PortalId::Link(crossing))
+                        || (l.incident_faces[0].contains(&a) && l.incident_faces[1].contains(&b))
+                };
+                let reverse = !matches(start, end);
+                (!reverse || (bidirectional && matches(end, start))).then_some((reverse, id))
             })
             .min()
             .map(|(_, id)| id)
@@ -207,10 +207,13 @@ impl<O> NavView<O> {
     ) -> Option<OffMeshLinkId> {
         let mut matches = self.root.resolved.iter().filter(|(_, l)| {
             let d = &l.desc;
-            (d.bidirectional, d.tag, d.area) == (bidirectional, tag, area)
+            l.state == LinkBindingState::Active
+                && (d.bidirectional, d.tag, d.area) == (bidirectional, tag, area)
         });
         let (&first, link) = matches.next()?;
-        matches.all(|(_, l)| l.faces == link.faces).then_some(first)
+        matches
+            .all(|(_, l)| l.incident_faces == link.incident_faces)
+            .then_some(first)
     }
     /// Published regional graph shared with search and portal changes.
     pub fn regional_graph(&self) -> &RegionalGraph {
@@ -230,14 +233,14 @@ impl<O> NavView<O> {
     }
 }
 
-impl<V: SurfacePoint> NavView<V> {
-    pub(super) fn is_masked(&self, key: SurfaceKey) -> bool {
-        self.root
-            .masked(key.tile_key(), self.root.tiles[&key.tile_key()].index(key))
-    }
-}
-
 impl<V: SurfacePoint> NavSnapshot<V> {
+    fn index_overlay(&mut self, key: TileKey) {
+        if let Some(m) = self.mounted.get(&key).filter(|m| m.overlay.is_some()) {
+            self.overlay_bases.insert(key, m.selected().clone());
+        } else if self.overlay_bases.contains_key(&key) {
+            self.overlay_bases.remove(&key);
+        }
+    }
     fn key(&self, coord: TileKey, face: u32) -> SurfaceKey {
         SurfaceKey {
             island: coord.0,
@@ -264,7 +267,11 @@ pub struct NavSnapshot<O> {
     islands: PagedCowMap<IslandId, IslandRecord<O>>,
     retired: PagedCowMap<IslandId, IslandIncarnation>,
     tiles: crate::cow::TileDirectory<O>,
+    // The visible bounds of an overlay may shrink or vanish. Index just the
+    // hidden selections separately for structural endpoint projection.
+    overlay_bases: crate::cow::TileDirectory<O>,
     mounted: PagedCowMap<TileKey, LogicalTile<O>>,
+    area_overrides: PagedCowMap<TileProductKey, areas::AreaOverrides>,
     obstacles: PagedCowMap<ObstacleId, DynamicObstacle<O>>,
     masks: PagedCowMap<TileKey, Arc<[u32]>>,
     dirty: PagedCowMap<TileKey, DirtyWork<O>>,
@@ -274,8 +281,6 @@ pub struct NavSnapshot<O> {
     openings: PagedCowMap<SeamKey, Arc<[[f64; 2]]>>,
     borders: PagedCowMap<HalfEdge, BorderRef>,
     resolved: PagedCowMap<OffMeshLinkId, ResolvedLink<O>>,
-    // Last bindings retained for retirement and rebinding when a carve hides an anchor.
-    dormant: PagedCowMap<OffMeshLinkId, ResolvedLink<O>>,
     face_count: usize,
     graph: Arc<RegionalGraph>,
     incomplete: bool,
@@ -295,7 +300,9 @@ impl<O: Default + Clone> Default for NavSnapshot<O> {
             islands,
             retired: Default::default(),
             tiles: Default::default(),
+            overlay_bases: Default::default(),
             mounted: Default::default(),
+            area_overrides: Default::default(),
             obstacles: Default::default(),
             masks: Default::default(),
             dirty: Default::default(),
@@ -305,7 +312,6 @@ impl<O: Default + Clone> Default for NavSnapshot<O> {
             openings: Default::default(),
             borders: Default::default(),
             resolved: Default::default(),
-            dormant: Default::default(),
             face_count: Default::default(),
             graph: Default::default(),
             incomplete: Default::default(),
@@ -364,7 +370,6 @@ impl<O: Clone> NavWorld<O> {
     /// Create an immutable read epoch for the current root.
     pub fn view(&self) -> NavView<O> {
         NavView {
-            epoch: ViewEpoch::default(),
             root: self.root.clone(),
         }
     }
@@ -384,10 +389,6 @@ impl<O: Clone> NavWorld<O> {
         self.root.clone()
     }
 
-    /// Release a retained root. Shared pages stay alive for outstanding readers.
-    pub fn recycle(&self, snapshot: Arc<NavSnapshot<O>>) {
-        drop(snapshot);
-    }
     /// Restore the retained state on a new branch.
     pub fn restore(&mut self, snapshot: &Arc<NavSnapshot<O>>) {
         self.root = snapshot.clone();
@@ -397,7 +398,7 @@ impl<O: Clone> NavWorld<O> {
             .map(|_| ProvisionalToken::fresh());
         self.authority = Arc::new(());
     }
-    // Origin and allocator edits are independent of the streaming decision.
+    // Origin shifts must also apply to a pending successor.
     fn edit_metadata(&mut self, edit: impl Fn(&mut NavSnapshot<O>)) {
         self.authority = Arc::new(());
         let state = Arc::make_mut(&mut self.root);
@@ -410,8 +411,12 @@ impl<O: Clone> NavWorld<O> {
         }
     }
 
-    /// Allocate an initially closed link. Exhaustion leaves state unchanged.
+    /// Reserve a closed slot immediately outside a provisional gate. Returns `None`
+    /// while a decision is pending or on exhaustion. Prefer [`NavTransaction::create_link`].
     pub fn allocate_link_id(&mut self) -> Option<OffMeshLinkId> {
+        if self.root.provisional.is_some() {
+            return None;
+        }
         let id = OffMeshLinkId(self.root.next_link);
         let next = id.0.checked_add(1)?;
         self.edit_metadata(|state| {
@@ -485,7 +490,7 @@ dimension!(
     NavQuery2d,
     NavSnapshot2d,
     verim::DVec2,
-    "hodox.world.2d.v1"
+    "hodox.world.2d.v2"
 );
 #[cfg(feature = "3d")]
 dimension!(
@@ -495,5 +500,8 @@ dimension!(
     NavQuery3d,
     NavSnapshot3d,
     verim::DVec3,
-    "hodox.world.3d.v1"
+    "hodox.world.3d.v2"
 );
+
+#[cfg(all(test, feature = "2d"))]
+mod tests;

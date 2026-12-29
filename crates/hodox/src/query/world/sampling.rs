@@ -81,13 +81,11 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         let t = rng.unit();
         let p = a * (1. - s) + b * (s * (1. - t)) + c * (s * t);
         let point = V::from_xyz(projection::lift(tile, face, p));
-        let slot = self.0.root.tiles.rank(&key.tile_key()).unwrap();
         Ok(Some(SurfaceProjection {
             key,
-            poly: self.0.bind(slot as u32, face),
             point: self.0.root.frame(key.island).local_to_world(point),
             distance_squared: 0.,
-            area: tile.areas()[face as usize],
+            area: self.0.root.effective_area_by_index(key.tile_key(), face),
         }))
     }
     /// Smallest eligible logical face outside the directed reachability set.

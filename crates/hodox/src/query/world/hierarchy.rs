@@ -4,7 +4,7 @@ use crate::{
     cow::{DiffItem, diff_sorted},
     hash::CanonicalHasher,
 };
-use alloc::collections::BTreeSet;
+use alloc::{boxed::Box, collections::BTreeSet};
 
 /// Region in the island-scoped tile hierarchy.
 pub type RegionKey = (IslandId, TileCoord, SurfaceSheetId);
@@ -22,8 +22,8 @@ pub enum PortalId {
     IslandSeam(IslandId, u64, bool),
     /// Additional ordered fragment of a carved source seam.
     Segment(SeamKey, u32, bool),
-    /// World link and reverse flag.
-    Link(OffMeshLinkId, bool),
+    /// World link, direction and visible face pair.
+    Link(LinkCrossingKey),
 }
 impl PortalId {
     pub(super) fn segment(r: &BorderRef) -> Self {
@@ -52,23 +52,26 @@ pub struct RegionalPortal {
     pub to: SurfaceKey,
     /// Geometry, cost and endpoint product fingerprint.
     pub stamp: [u8; 32],
+    /// Effective policy on both adjacent products.
+    pub policy_stamp: [u8; 32],
     pub(in crate::query) dependency_stamp: [u8; 32],
 }
 impl RegionalPortal {
     fn price(&mut self, distance: f64) {
         let mut cost = CanonicalHasher::new("hodox.crossing.v1");
         cost.field(&self.dependency_stamp);
+        cost.field(&self.policy_stamp);
         cost.field(&distance.to_le_bytes());
         self.stamp = cost.finish();
     }
 }
 /// Regional graph change, ordered by directed portal identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortalChange {
     /// Newly admitted edge.
     Added(RegionalPortal),
     /// Previous and replacement edges.
-    Updated(RegionalPortal, RegionalPortal),
+    Updated(Box<RegionalPortal>, RegionalPortal),
     /// Retired or closed edge.
     Removed(RegionalPortal),
 }
@@ -85,6 +88,7 @@ struct SurfaceHierarchy {
     next_id: usize,
     nodes: PagedCowMap<RegionKey, Region>,
     products: PagedCowMap<TileKey, [u8; 32]>,
+    policies: PagedCowMap<TileKey, [u8; 32]>,
     seams: PagedCowMap<PortalId, RegionalPortal>,
 }
 // Number classes by first occurrence in region key order for logical equality.
@@ -100,6 +104,7 @@ impl PartialEq for SurfaceHierarchy {
             partition(s.nodes.values().map(|n| n.component))
         }
         self.products == other.products
+            && self.policies == other.policies
             && self.seams == other.seams
             && self.nodes.len() == other.nodes.len()
             && self
@@ -139,17 +144,23 @@ impl SurfaceHierarchy {
         to: SurfaceKey,
         mut h: CanonicalHasher,
     ) -> RegionalPortal {
+        let mut policy = CanonicalHasher::new("hodox.portal.policy.v2");
         for k in [from, to] {
+            policy.field(&self.policies[&k.tile_key()]);
+            h.key(k);
             h.field(&self.products[&k.tile_key()]);
         }
         let stamp = h.finish();
-        RegionalPortal {
+        let mut edge = RegionalPortal {
+            policy_stamp: policy.finish(),
             id,
             from,
             to,
             stamp,
             dependency_stamp: stamp,
-        }
+        };
+        edge.price(0.);
+        edge
     }
     fn labels_for(&self, edges: &BTreeMap<PortalId, RegionalPortal>) -> Vec<usize> {
         let component = |k| self.nodes[&region(k)].component;
@@ -186,13 +197,18 @@ impl SurfaceHierarchy {
             h.tile(tile);
             h.field(&root.mounted[&coord].variant.0.to_le_bytes());
             self.products.insert(coord, h.finish());
-            for (face, area) in tile.areas().iter().enumerate() {
+            let mut policy = CanonicalHasher::new("hodox.tile.policy.v2");
+            for face in 0..tile.triangles().len() {
+                let area = root.effective_area_by_index(coord, face as u32);
+                policy.field(&[area.index() as u8]);
                 if !root.masked(coord, face as u32) {
                     let key = (coord.0, coord.1, tile.sheets()[face]);
                     *areas.entry(key).or_default() |= 1 << area.index();
                 }
             }
+            self.policies.insert(coord, policy.finish());
         } else {
+            self.policies.remove(&coord);
             self.products.remove(&coord);
         }
         let mut dirty = false;
@@ -424,14 +440,14 @@ impl RegionalGraph {
     pub(super) fn links(&self, key: SurfaceKey) -> impl Iterator<Item = PortalId> + '_ {
         self.links.get(&key).into_iter().flatten().copied()
     }
-    pub(super) fn build<V: SurfacePoint>(root: &NavSnapshot<V>) -> Self {
+    pub(super) fn build<V: SurfacePoint>(root: &NavSnapshot<V>) -> Result<Self, TransactionError> {
         Self::with_links(root, Arc::new(SurfaceHierarchy::build(root)))
     }
     pub(super) fn update<V: SurfacePoint>(
         old: &NavSnapshot<V>,
         root: &NavSnapshot<V>,
         changed: Option<&BTreeSet<TileKey>>,
-    ) -> Self {
+    ) -> Result<Self, TransactionError> {
         let surface = &old.graph.portals.surface;
         let surface = match changed {
             Some(tiles) => Arc::new(SurfaceHierarchy::update(surface, old, root, tiles)),
@@ -439,7 +455,10 @@ impl RegionalGraph {
         };
         Self::with_links(root, surface)
     }
-    fn with_links<V: SurfacePoint>(root: &NavSnapshot<V>, surface: Arc<SurfaceHierarchy>) -> Self {
+    fn with_links<V: SurfacePoint>(
+        root: &NavSnapshot<V>,
+        surface: Arc<SurfaceHierarchy>,
+    ) -> Result<Self, TransactionError> {
         let mut graph = Self {
             portals: PortalDirectory {
                 surface,
@@ -450,12 +469,11 @@ impl RegionalGraph {
             components: None,
         };
         for (&id, link) in root.resolved.iter() {
-            if link
-                .faces
-                .iter()
-                .any(|&key| root.masked(key.tile_key(), root.tiles[&key.tile_key()].index(key)))
-                || root.links[&id] != OffMeshLinkPolicy::Open
-            {
+            if link.state != LinkBindingState::Active {
+                continue;
+            }
+            let ends = [root.visible_faces(link, 0)?, root.visible_faces(link, 1)?];
+            if root.links[&id] != OffMeshLinkPolicy::Open {
                 continue;
             }
             for reverse in [false, true] {
@@ -463,26 +481,31 @@ impl RegionalGraph {
                     continue;
                 }
                 let i = usize::from(reverse);
-                let mut h = CanonicalHasher::new("hodox.link.v1");
-                h.resolved_link(link);
-                let mut edge = graph.portals.surface.edge(
-                    PortalId::Link(id, reverse),
-                    link.faces[i],
-                    link.faces[1 - i],
-                    h,
-                );
-                if edge.from.island != edge.to.island {
-                    edge.price(link.distance());
+                for &from in &ends[i] {
+                    for &to in &ends[1 - i] {
+                        let key = LinkCrossingKey {
+                            link: id,
+                            reverse,
+                            from,
+                            to,
+                        };
+                        let mut h = CanonicalHasher::new("hodox.link.v2");
+                        h.resolved_link(link);
+                        let mut edge = graph.portals.surface.edge(PortalId::Link(key), from, to, h);
+                        if edge.from.island != edge.to.island {
+                            edge.price(link.distance());
+                        }
+                        Arc::make_mut(&mut graph.incoming)
+                            .entry(region(edge.to))
+                            .or_default()
+                            .push(edge.id);
+                        Arc::make_mut(&mut graph.links)
+                            .entry(edge.from)
+                            .or_default()
+                            .push(edge.id);
+                        graph.portals.external.insert(edge.id, edge);
+                    }
                 }
-                Arc::make_mut(&mut graph.incoming)
-                    .entry(region(edge.to))
-                    .or_default()
-                    .push(edge.id);
-                Arc::make_mut(&mut graph.links)
-                    .entry(edge.from)
-                    .or_default()
-                    .push(edge.id);
-                graph.portals.external.insert(edge.id, edge);
             }
         }
         if !graph.portals.external.is_empty() {
@@ -490,7 +513,7 @@ impl RegionalGraph {
                 graph.portals.surface.labels_for(&graph.portals.external),
             ));
         }
-        graph
+        Ok(graph)
     }
     // Pose-only repricing leaves connectivity and every local index shared.
     pub(super) fn reprice<V: SurfacePoint>(
@@ -498,27 +521,24 @@ impl RegionalGraph {
         changed: &[OffMeshLinkId],
     ) -> Vec<PortalChange> {
         let mut result = Vec::new();
-        for &id in changed {
-            let Some(link) = root.resolved.get(&id) else {
+        for (&key, &old) in &root.graph.portals.external {
+            let PortalId::Link(crossing) = key else {
                 continue;
             };
-            if link.faces[0].island == link.faces[1].island {
-                continue;
-            }
-            for reverse in [false, true] {
-                let key = PortalId::Link(id, reverse);
-                let Some(&old) = root.graph.portals.external.get(&key) else {
-                    continue;
-                };
+            if old.from.island != old.to.island && changed.binary_search(&crossing.link).is_ok() {
                 let mut edge = old;
-                edge.price(link.distance());
+                edge.price(root.resolved[&crossing.link].distance());
                 if edge != old {
-                    Arc::make_mut(&mut root.graph)
-                        .portals
-                        .external
-                        .insert(key, edge);
-                    result.push(PortalChange::Updated(old, edge));
+                    result.push(PortalChange::Updated(Box::new(old), edge));
                 }
+            }
+        }
+        for change in &result {
+            if let PortalChange::Updated(_, edge) = change {
+                Arc::make_mut(&mut root.graph)
+                    .portals
+                    .external
+                    .insert(edge.id, *edge);
             }
         }
         result
@@ -529,7 +549,7 @@ impl RegionalGraph {
             changes.push(match item {
                 DiffItem::Added(_, &edge) => PortalChange::Added(edge),
                 DiffItem::Removed(_, &edge) => PortalChange::Removed(edge),
-                DiffItem::Updated(_, &a, &b) => PortalChange::Updated(a, b),
+                DiffItem::Updated(_, &a, &b) => PortalChange::Updated(Box::new(a), b),
             })
         };
         old.portals

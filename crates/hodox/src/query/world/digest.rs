@@ -1,7 +1,5 @@
 use super::*;
-use crate::{
-    filter::NavTraversalKind, hash::CanonicalHasher, math::canonicalize_f64, seam::SeamProvenance,
-};
+use crate::{hash::CanonicalHasher, math::canonicalize_f64, seam::SeamProvenance};
 
 impl CanonicalHasher {
     fn number(&mut self, value: u64) {
@@ -26,15 +24,17 @@ impl CanonicalHasher {
         self.number(k.sheet.0.into());
         self.number(k.face.0);
     }
-    pub(super) fn tile<V: SurfacePoint>(&mut self, t: &NavTile<V>) {
-        self.number(t.epoch().0);
-        let p = t.profile();
+    fn profile(&mut self, p: AgentProfile) {
         for v in [p.radius(), p.height(), p.max_climb(), p.max_slope_rad()] {
             self.scalar(v);
         }
+    }
+    pub(super) fn tile<V: SurfacePoint>(&mut self, t: &NavTile<V>) {
+        self.number(t.epoch().0);
+        self.profile(t.profile());
         self.field(&[t.wall_convention() as u8]);
-        self.number(t.overrides().len() as u64);
-        for (&(face, side), &c) in t.overrides() {
+        self.number(t.edge_clearance_overrides().len() as u64);
+        for (&(face, side), &c) in t.edge_clearance_overrides() {
             self.number(face.into());
             self.field(&[side, c as u8]);
         }
@@ -56,13 +56,24 @@ impl CanonicalHasher {
         }
     }
     fn replacement<V: SurfacePoint>(&mut self, r: &TileReplacement<V>) {
+        match r.origins() {
+            None => self.field(&[0]),
+            Some(ReplacementFaceOrigins::Identity) => self.field(&[1]),
+            Some(ReplacementFaceOrigins::Parents(parents)) => {
+                self.field(&[2]);
+                self.number(parents.len() as u64);
+                for &parent in parents.iter() {
+                    self.number(parent.into());
+                }
+            }
+        }
         match r {
             TileReplacement::FullyBlocked => self.field(&[0]),
-            TileReplacement::Inherited(tile) => {
+            TileReplacement::Inherited { tile, .. } => {
                 self.field(&[1]);
                 self.tile(tile);
             }
-            TileReplacement::Surface { tile, seams } => {
+            TileReplacement::Surface { tile, seams, .. } => {
                 self.field(&[2]);
                 self.tile(tile);
                 self.number(seams.len() as u64);
@@ -77,9 +88,39 @@ impl CanonicalHasher {
             }
         }
     }
-    fn obstacle<V: SurfacePoint>(&mut self, o: &DynamicObstacle<V>) {
-        self.point(o.min);
-        self.point(o.max);
+    pub(super) fn obstacle<V: SurfacePoint>(&mut self, o: &DynamicObstacle<V>) {
+        self.number(o.island.0);
+        match &o.shape {
+            ObstacleShape::Aabb { min, max } => {
+                self.field(&[0]);
+                self.point(*min);
+                self.point(*max);
+            }
+            ObstacleShape::Obb {
+                center,
+                half_extents,
+                yaw_rad,
+            } => {
+                self.field(&[1]);
+                self.point(*center);
+                self.point(*half_extents);
+                self.scalar(*yaw_rad);
+            }
+            ObstacleShape::Convex {
+                footprint,
+                height_span,
+            } => {
+                self.field(&[2]);
+                self.number(footprint.vertices().len() as u64);
+                for v in footprint.vertices() {
+                    self.scalar(v.x);
+                    self.scalar(v.y);
+                }
+                for &y in height_span {
+                    self.scalar(y);
+                }
+            }
+        }
         self.scalar(o.padding);
         self.field(&[o.active as u8]);
     }
@@ -113,25 +154,31 @@ impl CanonicalHasher {
     }
     pub(super) fn resolved_link<V: SurfacePoint>(&mut self, link: &ResolvedLink<V>) {
         let d = link.desc;
-        self.point(d.start);
-        self.point(d.end);
+        self.field(&[link.state as u8]);
         self.field(&[d.bidirectional as u8, d.area.index() as u8]);
         self.scalar(d.cost_multiplier);
         self.scalar(d.max_snap_distance);
         self.field(&d.tag.to_le_bytes());
-        match d.traversal {
-            NavTraversalKind::Surface => self.field(&[0]),
-            NavTraversalKind::OffMesh(tag) => self.field(&tag.to_le_bytes()),
-        }
-        for anchor in link.anchors {
+        self.field(&d.traversal.0.to_le_bytes());
+        for anchor in [d.start, d.end] {
+            self.point(anchor.parts().1);
             let island = anchor.parts().0;
             self.field(&[island.is_some() as u8]);
             if let Some(id) = island {
                 self.number(id.0);
             }
         }
-        for (key, point) in link.faces.into_iter().zip(link.local_points) {
-            self.key(key);
+        for profile in link.profiles {
+            self.field(&[profile.is_some() as u8]);
+            if let Some(p) = profile {
+                self.profile(p);
+            }
+        }
+        for (faces, point) in link.incident_faces.iter().zip(link.local_points) {
+            self.number(faces.len() as u64);
+            for &key in faces.iter() {
+                self.key(key);
+            }
             self.point(point);
         }
     }
@@ -188,6 +235,17 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 h.field(&[0]);
             }
         }
+        h.number(self.area_overrides.len() as u64);
+        for (key, entries) in self.area_overrides.iter() {
+            h.number(key.island.0);
+            h.coord(key.coord);
+            h.number(key.variant.0.into());
+            h.number(entries.len() as u64);
+            for &(face, area) in entries.iter() {
+                h.number(face.into());
+                h.field(&[area.index() as u8]);
+            }
+        }
         h.number(self.seams.len() as u64);
         for (&(island, _), b) in self.seams.iter() {
             h.number(island.0);
@@ -198,9 +256,8 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             h.number(id.0);
             h.field(&[policy as u8]);
             let link = self.resolved.get(&id);
-            let dormant = self.dormant.get(&id);
-            h.field(&[link.is_some() as u8, dormant.is_some() as u8]);
-            if let Some(l) = link.or(dormant) {
+            h.field(&[link.is_some() as u8]);
+            if let Some(l) = link {
                 h.resolved_link(l);
                 for point in l.points {
                     h.point(point);

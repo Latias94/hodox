@@ -47,7 +47,7 @@
 //! ).unwrap();
 //! let mut world = NavWorld2d::new();
 //! let mut tx = world.begin_transaction();
-//! tx.mount_tile(TileCoord(0, 0), tile.into());
+//! tx.mount_tile(TileCoord(0, 0), tile);
 //! world.commit(tx).unwrap();
 //!
 //! let view = world.view();
@@ -79,7 +79,7 @@
 //! ).unwrap();
 //! let mut world = NavWorld3d::new();
 //! let mut tx = world.begin_transaction();
-//! tx.mount_tile(TileCoord(0, 0), ramp.into());
+//! tx.mount_tile(TileCoord(0, 0), ramp);
 //! world.commit(tx).unwrap();
 //!
 //! let view = world.view();
@@ -103,7 +103,7 @@
 //! | [`cow`] | Inspect page sharing and diff persistent maps. |
 //! | [`seam`] | Prove border connectivity and test climb intervals. |
 //! | [`filter`] | Set areas, costs and traversal policy. |
-//! | [`identity`] | Separate persistent keys from view handles and publication rights. |
+//! | [`identity`] | Separate persistent keys from publication rights. |
 //! | [`wire`] | Bound HODX frames and cumulative decoding work. |
 //! | [`hash`] | Frame canonical fields for domain-separated BLAKE3 digests. |
 //! | [`math`] | Canonicalize scalars and evaluate orientation. |
@@ -178,7 +178,9 @@ pub use verim;
 pub mod prelude {
     #[cfg(any(feature = "2d", feature = "3d"))]
     pub use crate::{
-        CarveBudget, NavPathStep, PathCorridor, QueryScratch, RebasedWall, SurfaceLocation,
+        CarveBudget, CarveFailure, CorridorStatus, DeferredCarve, LinkBindingState, NavPathStep,
+        NavPublication, PathCorridor, QueryScratch, RebasedWall, ReplacementFaceOrigins,
+        SurfaceLocation, TileKey,
     };
     #[cfg(feature = "2d")]
     pub use crate::{
@@ -194,10 +196,10 @@ pub mod prelude {
     };
     pub use crate::{
         NavRaycastOutcome, PathRequest, QueryBudget, SearchOutcome,
-        filter::{NavAreaId, NavAreaMask, NavQueryFilter, NavTraversalKind, OffMeshLinkPolicy},
+        filter::{NavAreaId, NavAreaMask, NavQueryFilter, OffMeshKind, OffMeshLinkPolicy},
         identity::{
-            AgentProfile, IslandId, ObstacleId, OffMeshLinkId, SurfaceKey, TileCoord,
-            TileVariantId, WallClearanceConvention,
+            AgentProfile, BaseFaceRef, IslandId, LinkCrossingKey, ObstacleId, OffMeshLinkId,
+            SurfaceKey, TileCoord, TileProductKey, TileVariantId, WallClearanceConvention,
         },
     };
     pub use verim::fp_guard::DeterministicFpGuard;
