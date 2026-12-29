@@ -28,6 +28,8 @@ pub enum ReferenceState {
         /// Direction of travel.
         direction: u8,
     },
+    /// Arrival at one member of a multi-goal request, in input order.
+    GoalAt(usize),
     /// Terminal destination arrival.
     Goal,
 }
@@ -121,4 +123,28 @@ pub fn solve_dijkstra(
         }
     }
     None
+}
+
+/// Settle all directed arrivals once. Each `GoalAt(i)` must include the
+/// last in-face walk. A zero-cost edge joins those arrivals to a common sink.
+/// Heap order settles equal-cost goal indices in input order before the sink.
+pub fn solve_dijkstra_to_any(
+    mut graph: BTreeMap<ReferenceState, Vec<ReferenceEdge>>,
+    start: ReferenceState,
+    goal_count: usize,
+) -> Option<(usize, ReferenceRoute)> {
+    for index in 0..goal_count {
+        graph.insert(
+            ReferenceState::GoalAt(index),
+            vec![ReferenceEdge {
+                to: ReferenceState::Goal,
+                cost: 0.,
+            }],
+        );
+    }
+    let route = solve_dijkstra(&graph, start)?;
+    let [.., ReferenceState::GoalAt(index), ReferenceState::Goal] = route.states.as_slice() else {
+        return None;
+    };
+    Some((*index, route))
 }

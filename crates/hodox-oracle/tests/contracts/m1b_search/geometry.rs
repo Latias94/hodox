@@ -337,11 +337,11 @@ fn narrow_seam_forces_an_endpoint_and_replacement_invalidates_the_crossing() {
     tx.remove_seam(5);
     b.seam.interval = [0.375, 0.625];
     tx.register_seam(b);
-    let (changes, delta) = w.commit(tx).unwrap();
-    assert_eq!(delta.1.len(), 2);
+    let NavPublication { changes, delta } = w.commit(tx).unwrap();
+    assert_eq!(delta.portals.len(), 2);
     assert!(
         delta
-            .1
+            .portals
             .iter()
             .all(|p| matches!(p, PortalChange::Updated(..)))
     );

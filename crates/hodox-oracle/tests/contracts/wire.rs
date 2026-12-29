@@ -17,7 +17,12 @@ fn canonical_frames_and_all_truncated_prefixes() {
         };
         let bytes = frame.encode().unwrap();
         assert_eq!(&bytes[..6], magic);
-        assert_eq!(&bytes[6..16], &[1, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+        let version = if protocol == WireProtocol::Bundle {
+            1
+        } else {
+            2
+        };
+        assert_eq!(&bytes[6..16], &[version, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
         let mut budget = BinaryBudget::default();
         for n in 0..bytes.len() {
             assert_eq!(

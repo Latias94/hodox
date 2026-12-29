@@ -61,13 +61,13 @@ fn seam(y: f64) -> SeamBinding {
 }
 fn link<V>(start: V, end: V, rate: f64) -> OffMeshLinkDesc<V> {
     OffMeshLinkDesc {
-        start,
-        end,
+        start: start.into(),
+        end: end.into(),
         bidirectional: false,
         cost_multiplier: rate,
         area: area(2),
         tag: 17,
-        traversal: NavTraversalKind::OffMesh(8),
+        traversal: OffMeshKind(8),
         max_snap_distance: 0.01,
     }
 }
@@ -79,7 +79,7 @@ fn pair(connected: bool) -> (NavWorld2d, NavChangeSet, PortalDelta) {
     if connected {
         tx.register_seam(seam(0.));
     }
-    let (changes, delta) = world.commit(tx).unwrap();
+    let NavPublication { changes, delta } = world.commit(tx).unwrap();
     (world, changes, delta)
 }
 
@@ -172,8 +172,8 @@ fn outcome_evidence_survives_streaming_and_capacity_pressure() {
 #[test]
 fn published_portal_delta_and_corridor_track_only_remaining_dependencies() {
     let (mut world, _, delta) = pair(true);
-    assert_eq!(delta.1.len(), 2);
-    for change in delta.1 {
+    assert_eq!(delta.portals.len(), 2);
+    for change in delta.portals {
         let PortalChange::Added(p) = change else {
             panic!()
         };
@@ -191,20 +191,24 @@ fn published_portal_delta_and_corridor_track_only_remaining_dependencies() {
     let mut suffix = path.corridor.clone();
     let reached = suffix.surfaces().find(|k| k.tile == B).unwrap();
     assert!(suffix.advance(reached));
-    assert!(suffix.tiles().all(|v| v == (B, TileEpoch(2))));
+    assert!(
+        suffix
+            .tile_keys()
+            .all(|v| v == ((IslandId(0), B), TileEpoch(2)))
+    );
     let mut tx = world.begin_transaction();
     tx.mount_tile(C, tile(4., 0));
-    let (changes, delta) = world.commit(tx).unwrap();
-    assert!(delta.1.is_empty());
+    let NavPublication { changes, delta } = world.commit(tx).unwrap();
+    assert!(delta.portals.is_empty());
     assert!(path.corridor.validate(&changes, &world.view()));
     let mut tx = world.begin_transaction();
     tx.mount_tile(A, tile(0., 7));
     tx.register_seam(seam(0.));
-    let (changes, delta) = world.commit(tx).unwrap();
-    assert_eq!(delta.1.len(), 2);
+    let NavPublication { changes, delta } = world.commit(tx).unwrap();
+    assert_eq!(delta.portals.len(), 2);
     assert!(
         delta
-            .1
+            .portals
             .iter()
             .all(|d| matches!(d, PortalChange::Updated(..)))
     );
@@ -212,8 +216,8 @@ fn published_portal_delta_and_corridor_track_only_remaining_dependencies() {
     assert!(suffix.validate(&changes, &world.view()));
     let mut tx = world.begin_transaction();
     tx.remove_seam(5);
-    let (changes, delta) = world.commit(tx).unwrap();
-    let removed = delta.1;
+    let NavPublication { changes, delta } = world.commit(tx).unwrap();
+    let removed = delta.portals;
     assert_eq!(removed.len(), 2);
     for (change, reverse) in removed.iter().zip([false, true]) {
         let PortalChange::Removed(portal) = change else {
@@ -224,7 +228,7 @@ fn published_portal_delta_and_corridor_track_only_remaining_dependencies() {
     assert!(suffix.validate(&changes, &world.view()));
     let mut tx = world.begin_transaction();
     tx.mount_tile(B, tile(1., 3));
-    let changes = world.commit(tx).unwrap().0;
+    let changes = world.commit(tx).unwrap().changes;
     let view = world.view();
     assert!(!suffix.validate(&changes, &view));
     assert_eq!(
@@ -240,8 +244,8 @@ fn directed_links_affect_admission_components_and_diagnostics() {
     let id = world.allocate_link_id().unwrap();
     let mut tx = world.begin_transaction();
     tx.upsert_link(id, link(START, GOAL, 0.5), OffMeshLinkPolicy::Open);
-    let delta = world.commit(tx).unwrap().1;
-    assert!(matches!(delta.1.as_slice(), [PortalChange::Added(_)]));
+    let delta = world.commit(tx).unwrap().delta;
+    assert!(matches!(delta.portals.as_slice(), [PortalChange::Added(_)]));
     let view = world.view();
     let q = view.query();
     let mut s = scratch();
@@ -294,8 +298,11 @@ fn directed_links_affect_admission_components_and_diagnostics() {
     );
     let mut tx = world.begin_transaction();
     tx.set_link_policy(id, OffMeshLinkPolicy::Closed);
-    let (changes, delta) = world.commit(tx).unwrap();
-    assert!(matches!(delta.1.as_slice(), [PortalChange::Removed(_)]));
+    let NavPublication { changes, delta } = world.commit(tx).unwrap();
+    assert!(matches!(
+        delta.portals.as_slice(),
+        [PortalChange::Removed(_)]
+    ));
     let v = world.view();
     let counts = allocation_counter::measure(|| {
         assert!(!out.corridor.validate(&changes, &v));
@@ -409,7 +416,7 @@ fn spatial_success_and_capacity_errors_use_only_caller_storage() {
         );
     }
     tx.register_seam(seam(0.25));
-    let (changes, _) = w.commit(tx).unwrap();
+    let changes = w.commit(tx).unwrap().changes;
     let v = w.view();
     let q = v.query();
     let mut s = scratch();

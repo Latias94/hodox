@@ -6,8 +6,8 @@ fn twenty_clean_slate_rebuilds_and_removal_recover_the_same_arc() {
     let mut world = mount(base.clone());
     for step in 0..20u32 {
         let x = 1. + f64::from(step) * 0.5;
-        let obstacle = DynamicObstacle::new(P::new(x, 4.), P::new(x + 0.5, 4.5));
-        edit(&mut world, 2 + u64::from(step) * 2, Some(obstacle));
+        let obstacle = DynamicObstacle::aabb(P::new(x, 4.), P::new(x + 0.5, 4.5));
+        edit(&mut world, 2 + u64::from(step) * 2, Some(obstacle.clone()));
         assert!(Arc::ptr_eq(world.next_dirty_tile().unwrap().base, &base));
         assert_eq!(
             world
@@ -47,7 +47,7 @@ fn fully_occluded_tile_publishes_and_recovers_without_stranding_its_peer() {
     edit(
         &mut world,
         2,
-        Some(DynamicObstacle::new(P::splat(-1.), P::new(1., 2.))),
+        Some(DynamicObstacle::aabb(P::splat(-1.), P::new(1., 2.))),
     );
     assert_eq!(
         world
@@ -109,7 +109,7 @@ fn tight_budgets_defer_and_keep_the_conservative_mask() {
             Err(CarveError::BudgetExceeded)
         );
         let report = world.step_tier1_carving(2, budget).unwrap();
-        assert_eq!(report.deferred, [group]);
+        assert!(report.deferred.iter().map(|d| d.group).eq([group]));
         assert!(report.publications.is_empty());
         pending(&world.view());
         assert_eq!(world.digest(), digest);
@@ -131,13 +131,16 @@ fn huge_triangle_tiny_intrusion_touching_corners_and_overlapping_boxes() {
         vec![P::ZERO, P::new(extent, 0.), P::splat(extent)],
         vec![[0, 1, 2]],
     );
-    let touch = DynamicObstacle::new(P::new(-1., -1.), P::splat(-0.125));
+    let touch = DynamicObstacle::aabb(P::new(-1., -1.), P::splat(-0.125));
     let default = CarveBudget::default();
     assert_eq!(
         carve_tile(&base, [touch], default),
-        Ok(TileReplacement::Inherited(base.clone()))
+        Ok(TileReplacement::Inherited {
+            tile: base.clone(),
+            origins: ReplacementFaceOrigins::Identity
+        })
     );
-    let needle = DynamicObstacle::new(P::new(0.05, 0.2999999996), P::new(0.1, 0.4));
+    let needle = DynamicObstacle::aabb(P::new(0.05, 0.2999999996), P::new(0.1, 0.4));
     let profile = AgentProfile::new(0.1, 0.5, 0.5, 1.).unwrap();
     let base = Arc::new(
         NavTile2d::new(
@@ -152,7 +155,7 @@ fn huge_triangle_tiny_intrusion_touching_corners_and_overlapping_boxes() {
     assert_eq!(
         carve_tile(
             &base,
-            [needle],
+            [needle.clone()],
             CarveBudget {
                 max_limbs: 1,
                 ..default
@@ -165,7 +168,7 @@ fn huge_triangle_tiny_intrusion_touching_corners_and_overlapping_boxes() {
     tx.upsert_obstacle(ID, needle);
     tx.upsert_obstacle(
         ObstacleId(20),
-        DynamicObstacle::new(P::new(0.15, 0.15), P::new(0.4, 0.35)),
+        DynamicObstacle::aabb(P::new(0.15, 0.15), P::new(0.4, 0.35)),
     );
     world.commit(tx).unwrap();
     let report = world.step_tier1_carving(1, default).unwrap();
@@ -238,7 +241,7 @@ fn failed_attempts_are_charged_to_the_tier1_tile_budget() {
         let offset = P::X * f64::from(2 * i);
         tx.mount_tile(TileCoord(i, 0), square(offset, offset + P::ONE));
         let p = offset + P::splat(0.5);
-        tx.upsert_obstacle(ObstacleId(i as u64), DynamicObstacle::new(p, p));
+        tx.upsert_obstacle(ObstacleId(i as u64), DynamicObstacle::aabb(p, p));
     }
     world.commit(tx).unwrap();
     let digest = world.digest();
@@ -248,7 +251,7 @@ fn failed_attempts_are_charged_to_the_tier1_tile_budget() {
         ..CarveBudget::default()
     };
     let report = world.step_tier1_carving_at(2, 1, budget).unwrap();
-    assert_eq!(report.deferred, [group]);
+    assert!(report.deferred.iter().map(|d| d.group).eq([group]));
     assert!(report.publications.is_empty());
     assert_eq!(world.digest(), digest);
 }
@@ -256,15 +259,15 @@ fn failed_attempts_are_charged_to_the_tier1_tile_budget() {
 #[test]
 fn remote_extremes_are_filtered_and_overflowing_commits_are_atomic() {
     let base = square(P::ZERO, P::ONE);
-    let local = DynamicObstacle::new(P::splat(0.5), P::splat(0.5));
-    let remote = |x| DynamicObstacle::new(P::splat(x), P::splat(x));
+    let local = DynamicObstacle::aabb(P::splat(0.5), P::splat(0.5));
+    let remote = |x| DynamicObstacle::aabb(P::splat(x), P::splat(x));
     let budget = CarveBudget {
         max_limbs: 8,
         ..CarveBudget::default()
     };
-    let expected = carve_tile(&base, [local], budget).unwrap();
+    let expected = carve_tile(&base, [local.clone()], budget).unwrap();
     assert_eq!(
-        carve_tile(&base, [remote(f64::MAX), local], budget).unwrap(),
+        carve_tile(&base, [remote(f64::MAX), local.clone()], budget).unwrap(),
         expected
     );
     let mut world = mount(base);

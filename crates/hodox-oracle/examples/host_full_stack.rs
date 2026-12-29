@@ -4,13 +4,13 @@
 
 use hodox::{NavChangeSet, NavView2d, d2::prelude::*};
 use hodox_avoid::{
-    self as avoid, AvoidAgentId, AvoidAgentInput, AvoidOutcome, AvoidParams, AvoidScratch,
-    WallSegment, verim::Vec2,
+    self as avoid, AvoidAgentId, AvoidAgentInput, AvoidOutcome, AvoidScratch, WallSegment,
+    verim::Vec2,
 };
 use hodox_cook::{
-    BinaryBudget, CookedBundle2d, PortableCheckpoint, RawMesh2d, SparseDelta, TileGridSpec,
-    apply_delta, compute_delta, diff::diff_checkpoints, export_checkpoint_2d, mount_bundle_2d,
-    restore_checkpoint_2d,
+    BinaryBudget, CaptureScope, CookedBundle2d, PortableCheckpoint, RawMesh2d, RootProductSource,
+    SparseDelta, TileGridSpec, apply_delta, capture_portable_2d, compute_delta,
+    diff::diff_checkpoints, mount_bundle_2d, restore_portable_2d,
 };
 
 const ORIGIN: DVec2 = DVec2::new(16_777_216., 0.);
@@ -60,7 +60,7 @@ impl Planner {
             filter: NavQueryFilter::all(profile),
             route: PathOutput2d::with_capacity(128),
             search: QueryScratch::with_capacity(512, 128),
-            solver: AvoidScratch::with_batch_capacities(1, 0, WALLS),
+            solver: AvoidScratch::with_capacity(0, 0, WALLS),
             walls: Vec::with_capacity(WALLS),
             fragments: [NavWallSegment2d::default(); WALLS],
         }
@@ -79,10 +79,10 @@ impl Planner {
             let half = DVec2::splat(0.5);
             tx.upsert_obstacle(
                 ObstacleId(frame),
-                DynamicObstacle2d::new(center - half, center + half),
+                DynamicObstacle2d::aabb(center - half, center + half),
             );
         }
-        let (masks, _) = world.commit(tx).unwrap();
+        let masks = world.commit(tx).unwrap().changes;
         let valid_at =
             |changes: &NavChangeSet, view: &NavView2d| self.route.corridor.validate(changes, view);
         let mut valid = valid_at(&masks, &world.view());
@@ -174,20 +174,20 @@ impl Planner {
             walker.position.sub_to_f32(batch_origin),
             radius,
             1.,
+            1.,
         )
         .velocity(walker.velocity)
         .preferred_velocity(desired);
-        let mut output = [AvoidOutcome::Feasible(Vec2::ZERO)];
-        avoid::solve_orca_batch(
-            &[agent],
+        let proposed = match avoid::solve_orca_agent(
+            &agent,
+            &[],
             &[],
             &self.walls,
-            AvoidParams::new(1.),
+            DT as f32,
             &mut self.solver,
-            &mut output,
         )
-        .unwrap();
-        let proposed = match output[0] {
+        .unwrap()
+        {
             AvoidOutcome::Feasible(v) => v,
             AvoidOutcome::Infeasible { .. } => {
                 self.route.clear();
@@ -196,11 +196,41 @@ impl Planner {
         };
         // A velocity is a proposal. Commit only displacement on this connected surface.
         let start = walker.position;
-        let ray = query.nav_raycast(start, start + DVec2::from(proposed) * DT, self.filter);
-        walker.position = ray.position;
-        walker.velocity = ((ray.position - start) / DT).sub_to_f32(DVec2::ZERO);
-        if !ray.last.is_some_and(|key| self.route.corridor.advance(key))
-            || ray.outcome != NavRaycastOutcome::Clear
+        let Some(key) = self.route.corridor.current_surface() else {
+            walker.velocity = Vec2::ZERO;
+            return;
+        };
+        let mut visits = [SurfaceVisit::default(); 16];
+        let motion = query.move_along_surface(
+            SurfaceMotionRequest::stop(
+                SurfaceLocation { key, point: start },
+                DVec2::from(proposed) * DT,
+                QueryBudget(512),
+            ),
+            self.filter,
+            &mut self.search,
+            &mut visits,
+        );
+        walker.position = motion.location.point;
+        walker.velocity = ((walker.position - start) / DT).sub_to_f32(DVec2::ZERO);
+        if motion.outcome != SurfaceMotionOutcome::Complete
+            || !matches!(
+                self.route.corridor.move_position(
+                    motion.location,
+                    &visits[..motion.visited_count],
+                    view,
+                    self.filter
+                ),
+                CorridorMoveOutcome::Valid | CorridorMoveOutcome::Spliced
+            )
+            || query.pull_funnel_from(
+                motion.location,
+                &self.route.corridor,
+                128,
+                QueryBudget(8192),
+                &mut self.search,
+                &mut self.route.steps,
+            ) != SearchOutcome::Complete
         {
             self.route.clear(); // Replan on the next tick.
         }
@@ -216,7 +246,17 @@ fn main() {
         goal: ORIGIN + DVec2::new(7., 1.),
     };
     let snapshot = world.capture();
-    let base = export_checkpoint_2d(&world, &bundle).unwrap();
+    let capture = |world: &NavWorld2d| {
+        capture_portable_2d(
+            world,
+            RootProductSource::Installed(&bundle),
+            None,
+            CaptureScope::Full,
+        )
+        .unwrap()
+    };
+    let installed = capture(&world);
+    let base = installed.checkpoint;
     let replay = |world: &mut NavWorld2d| {
         let mut walker = start;
         let mut planner = Planner::new(bundle.profiles[0].profile);
@@ -227,13 +267,15 @@ fn main() {
         (world.digest(), walker)
     };
     let expected = replay(&mut world);
-    let target = export_checkpoint_2d(&world, &bundle).unwrap();
+    let target = capture(&world).checkpoint;
     world.restore(&snapshot);
     assert_eq!(replay(&mut world), expected);
 
     // The receiver already has this bundle. Send the base once, then a sparse update.
     let cp = base.encode().unwrap();
     let dl = compute_delta(&base, &target).encode().unwrap();
+    assert_eq!(&cp[..8], b"HODXCP\x02\0");
+    assert_eq!(&dl[..8], b"HODXDL\x02\0");
     let mut budget = BinaryBudget::default();
     let remote = PortableCheckpoint::decode_with_budget(&cp, &mut budget).unwrap();
     let delta = SparseDelta::decode_with_budget(&dl, &mut budget).unwrap();
@@ -249,7 +291,7 @@ fn main() {
     let updated = apply_delta(&remote, &delta).unwrap();
     assert!(diff_checkpoints(&updated, &target).is_empty());
     assert_eq!(updated.encode().unwrap(), target.encode().unwrap());
-    let restored = restore_checkpoint_2d(&updated, &bundle).unwrap();
+    let restored = restore_portable_2d(&updated, &installed.bundles, &mut budget).unwrap();
     assert_eq!(restored.digest(), expected.0);
     println!(
         "Replayed four ticks. HODXCP {} bytes, HODXDL {} bytes. Digests match.",

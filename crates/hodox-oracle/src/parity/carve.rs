@@ -41,33 +41,24 @@ fn single_radius(trace: &mut Trace<'_>, cut: &NavWallSegment2d) {
         clearance: avoid::WallClearanceConvention::ErodedAgentCenter,
     };
     let x = wall.ends[0].x;
-    let agent = avoid::AvoidAgentInput {
-        id: avoid::AvoidAgentId(1),
-        position: Vec2::new(x - 0.25, 0.5),
-        velocity: Vec2::ZERO,
-        preferred_velocity: Vec2::X,
-        radius: profile().radius() as f32,
-        max_speed: 1.,
-        height_span: [0., 0.5],
-    };
-    let mut scratch = avoid::AvoidScratch::with_batch_capacities(1, 0, 1);
+    let agent = avoid::AvoidAgentInput::new(
+        avoid::AvoidAgentId(1),
+        Vec2::new(x - 0.25, 0.5),
+        profile().radius() as f32,
+        1.,
+        1.,
+    )
+    .preferred_velocity(Vec2::X)
+    .height_span([0., 0.5]);
+    let mut scratch = avoid::AvoidBatchScratch::with_capacity(1, 0, 1);
     let mut out = [avoid::AvoidOutcome::Feasible(Vec2::ZERO)];
     trace
-        .hot(|| {
-            avoid::solve_orca_batch(
-                &[agent],
-                &[],
-                &[wall],
-                avoid::AvoidParams { horizon: 1. },
-                &mut scratch,
-                &mut out,
-            )
-        })
+        .hot(|| avoid::solve_orca_batch(&[agent], &[], &[wall], 1. / 60., &mut scratch, &mut out))
         .unwrap();
     let avoid::AvoidOutcome::Feasible(v) = out[0] else {
         panic!("infeasible cut wall")
     };
-    assert_eq!(agent.position.x + v.x, x);
+    assert_eq!(agent.agent.position.x + v.x, x);
     for value in [v.x, v.y] {
         trace.hash.field(&value.to_bits().to_le_bytes());
     }
@@ -157,15 +148,15 @@ fn replay(trace: &mut Trace<'_>, yard: &mut NavWorld2d, span: &mut NavWorld3d) {
             let mut tx = yard.begin_transaction_at(tick);
             tx.upsert_obstacle(
                 ID,
-                DynamicObstacle::new(P::new(0.9375, 0.4375), P::new(1.0625, 0.5625)),
+                DynamicObstacle::aabb(P::new(0.9375, 0.4375), P::new(1.0625, 0.5625)),
             );
-            trace.delta(&yard.commit(tx).unwrap().1);
+            trace.delta(&yard.commit(tx).unwrap().delta);
             let mut tx = span.begin_transaction_at(tick);
             tx.upsert_obstacle(
                 ID,
-                DynamicObstacle::new(Q::new(1., 3.25, 0.75), Q::new(1.5, 4.25, 1.25)),
+                DynamicObstacle::aabb(Q::new(1., 3.25, 0.75), Q::new(1.5, 4.25, 1.25)),
             );
-            trace.delta(&span.commit(tx).unwrap().1);
+            trace.delta(&span.commit(tx).unwrap().delta);
         } else {
             let report = yard
                 .step_tier1_carving_at(tick, 1, CarveBudget::default())
@@ -182,7 +173,13 @@ fn replay(trace: &mut Trace<'_>, yard: &mut NavWorld2d, span: &mut NavWorld3d) {
                 inspect_deck(trace, &span.view(), before.tile(A).unwrap());
             } else {
                 assert_eq!(report.publications.len(), 1);
-                assert_eq!(report.publications[0].changes.tiles, [A, B]);
+                assert_eq!(
+                    report.publications[0]
+                        .changes
+                        .static_tiles()
+                        .collect::<Vec<_>>(),
+                    [A, B]
+                );
                 trace.delta(&report.publications[0].delta);
                 inspect_box(trace, &yard.view());
             }
@@ -198,6 +195,7 @@ fn replay(trace: &mut Trace<'_>, yard: &mut NavWorld2d, span: &mut NavWorld3d) {
 }
 
 pub(super) fn run(trace: &mut Trace<'_>) {
+    folded_motion(trace);
     let mut yard = courtyard();
     let mut span = bridge();
     let (yard_root, yard_digest) = yard.capture_with_digest();
@@ -214,4 +212,173 @@ pub(super) fn run(trace: &mut Trace<'_>) {
     trace.hash = initial;
     replay(trace, &mut yard, &mut span);
     assert_eq!(trace.hash.finish(), expected, "carving replay diverged");
+}
+
+// A V-shaped valley with a continuous fold at x = 0. A long advance
+// crosses the fold and strikes the diagonal wall on the opposite slope.
+fn folded_motion(trace: &mut Trace<'_>) {
+    let mut world = NavWorld3d::new();
+    let mut tx = world.begin_transaction();
+    tx.mount_tile(
+        A,
+        NavTile3d::from_triangles(
+            [
+                Q::new(-2., 1., 0.),
+                Q::new(0., 0., -2.),
+                Q::new(0., 0., 2.),
+                Q::new(2., 1., 0.),
+            ],
+            [[0, 1, 2], [1, 3, 2]],
+            profile(),
+            SOLID,
+        )
+        .unwrap(),
+    );
+    world.commit(tx).unwrap();
+    let view = trace.hot(|| world.view());
+    let q = view.query();
+    let locate = |p| q.nearest_surface(p, Q::ZERO, filter()).unwrap().location();
+    let start = locate(Q::new(-0.5, 0.25, 0.25));
+    let goals = [locate(Q::new(1., 0.5, 0.)), locate(Q::new(-1., 0.5, 0.25))];
+    let mut scratch = QueryScratch::with_capacity(128, 32);
+    let mut output = PathOutput::with_capacity(32);
+    let found = trace.hot(|| {
+        q.find_path_to_any(
+            start.point,
+            &goals,
+            filter(),
+            WORK,
+            &mut scratch,
+            &mut output,
+        )
+    });
+    assert_eq!(found.outcome, SearchOutcome::Complete);
+    assert_eq!(found.selected_goal, Some(1));
+    assert_eq!(found.goal_location, Some(goals[1]));
+    trace
+        .hash
+        .field(&(found.selected_goal.unwrap() as u32).to_le_bytes());
+    trace.hash.field(&output.cost.to_bits().to_le_bytes());
+    trace.steps(&output.steps);
+    let mut steps = Vec::with_capacity(32);
+    let mut visits = [SurfaceVisit::default(); 8];
+    let mut contacts = [Q::ZERO; 2];
+    for (i, mode) in [SurfaceMotionMode::Stop, SurfaceMotionMode::Slide]
+        .into_iter()
+        .enumerate()
+    {
+        let short = trace.hot(|| {
+            q.move_along_surface(
+                SurfaceMotionRequest {
+                    start,
+                    mode,
+                    displacement: Q::X,
+                    budget: WORK,
+                },
+                filter(),
+                &mut scratch,
+                &mut visits,
+            )
+        });
+        assert_eq!(short.outcome, SurfaceMotionOutcome::Complete);
+        assert_eq!(short.visited_count, 2);
+        let reached = short.location.point;
+        assert!((0.5 - reached.x - 0.105573).abs() < 1e-6);
+        assert!((reached.y - reached.x * 0.5).abs() < 1e-12);
+        trace.point(reached);
+        let motion = trace.hot(|| {
+            q.move_along_surface(
+                SurfaceMotionRequest {
+                    start,
+                    mode,
+                    displacement: Q::X * 3.,
+                    budget: WORK,
+                },
+                filter(),
+                &mut scratch,
+                &mut visits,
+            )
+        });
+        assert_eq!(
+            motion.outcome,
+            [
+                SurfaceMotionOutcome::StoppedAtWall,
+                SurfaceMotionOutcome::SlidToStop
+            ][i]
+        );
+        assert_eq!(motion.visited_count, 2);
+        let p = motion.location.point;
+        assert!(p.x > 0. && (p.y - p.x * 0.5).abs() < 1e-12);
+        contacts[i] = p;
+        trace.hash.field(&[mode as u8, motion.outcome as u8]);
+        trace
+            .hash
+            .field(&motion.remaining_distance.to_bits().to_le_bytes());
+        trace.point(p);
+        trace.point(motion.wall_normal.unwrap());
+        for visit in &visits[..motion.visited_count] {
+            trace.surface(visit.surface);
+        }
+        let mut route = PathOutput::with_capacity(32);
+        assert_eq!(
+            trace.hot(|| q.find_path(
+                start.point,
+                goals[1].point,
+                filter(),
+                WORK,
+                &mut scratch,
+                &mut route
+            )),
+            SearchOutcome::Complete
+        );
+        let moved = trace.hot(|| {
+            route.corridor.move_position(
+                motion.location,
+                &visits[..motion.visited_count],
+                &view,
+                filter(),
+            )
+        });
+        assert_eq!(moved, CorridorMoveOutcome::Spliced);
+        assert!(
+            route
+                .corridor
+                .surfaces()
+                .eq([motion.location.key, start.key])
+        );
+        trace.hash.field(&[moved as u8]);
+        assert_eq!(
+            trace.hot(|| q.pull_funnel_from(
+                motion.location,
+                &route.corridor,
+                32,
+                WORK,
+                &mut scratch,
+                &mut steps
+            )),
+            SearchOutcome::Complete
+        );
+        assert_eq!(steps.last(), Some(&NavPathStep::Surface(goals[1].point)));
+        trace.steps(&steps);
+    }
+    assert_ne!(contacts[0], contacts[1]);
+    let wall = trace.hot(|| q.distance_to_wall(start, 4., filter(), WORK, &mut scratch));
+    assert_eq!(wall.outcome, LocalQueryOutcome::Complete);
+    trace
+        .hash
+        .field(&wall.distance.unwrap().to_bits().to_le_bytes());
+    trace.surface(wall.surface.unwrap());
+    trace.point(wall.point.unwrap());
+    trace.point(wall.normal.unwrap());
+    let mut samples = [start; 8];
+    let sample = trace.hot(|| {
+        q.sample_reachable_in_radius(start, 2., filter(), WORK, &mut scratch, 17, &mut samples)
+    });
+    assert_eq!(sample.outcome, LocalQueryOutcome::Complete);
+    assert_eq!(sample.count, samples.len());
+    for s in samples {
+        assert!((s.point - start.point).length() <= 2.);
+        trace.surface(s.key);
+        trace.point(s.point);
+    }
 }

@@ -3,7 +3,7 @@ use super::*;
 const FAR: TileCoord = TileCoord(5, 0);
 const BOX: ObstacleId = ObstacleId(1);
 fn obstacle(p: DVec2, radius: f64) -> DynamicObstacle2d {
-    let mut o = DynamicObstacle2d::new(p, p);
+    let mut o = DynamicObstacle2d::aabb(p, p);
     o.padding = radius - PROFILE.radius();
     o
 }
@@ -17,9 +17,10 @@ fn rebuild(w: &mut NavWorld2d) {
     );
     assert!(w.next_dirty_tile().is_none());
 }
-fn crossing(w: &NavWorld2d, id: OffMeshLinkId, a: DVec2, b: DVec2, open: bool) {
+fn crossing(w: &NavWorld2d, id: OffMeshLinkId, a: DVec2, b: DVec2, pairs: usize) {
     let v = w.view();
-    assert_eq!(v.regional_graph().portals().len(), if open { 2 } else { 0 });
+    let open = pairs != 0;
+    assert_eq!(v.regional_graph().portals().len(), 2 * pairs);
     for (from, to) in [(a, b), (b, a)] {
         let (status, out) = path(&v, from, to);
         if open {
@@ -61,7 +62,11 @@ fn recast_113_dormant_departure_tracks_carved_faces() {
     tx.unmount_tile(FAR);
     tx.upsert_link(id, desc, OffMeshLinkPolicy::Open);
     w.commit(tx).unwrap();
-    let old = w.logical_state().links[&id].binding.unwrap().faces[0];
+    let old = w.logical_state().links[&id]
+        .binding
+        .as_ref()
+        .unwrap()
+        .incident_faces[0][0];
     let mut tx = w.begin_transaction();
     tx.upsert_obstacle(BOX, obstacle(DVec2::new(0.875, 0.125), 0.375));
     w.commit(tx).unwrap();
@@ -73,14 +78,17 @@ fn recast_113_dormant_departure_tracks_carved_faces() {
         .unwrap();
     assert_ne!(old, hit.key);
     let link = w.logical_state().links[&id].clone();
-    assert!(link.dormant);
-    assert_eq!(link.binding.unwrap().faces, [hit.key; 2]);
-    assert_eq!(link.binding.unwrap().local_points, [a; 2]);
+    let binding = link.binding.as_ref().unwrap();
+    assert_eq!(binding.state, LinkBindingState::WaitingForDestination);
+    assert_eq!(&*binding.incident_faces[0], &[old]);
+    assert!(binding.incident_faces[1].is_empty());
+    assert_eq!(w.view().base_face(hit.key).unwrap().face, 0);
+    assert_eq!(binding.local_points, [a, DVec2::ZERO]);
     let mut w = roundtrip(&w, &bundle);
     let root = w.capture();
     let mut tx = w.begin_transaction();
     tx.upsert_link(id, desc, OffMeshLinkPolicy::Open);
-    assert!(w.commit(tx).unwrap().0.links.is_empty());
+    assert!(w.commit(tx).unwrap().changes.links.is_empty());
     assert!(Arc::ptr_eq(&root, &w.capture()));
 }
 
@@ -100,12 +108,12 @@ fn recast_139_195_link_masks_carves_and_recovers_through_delta() {
                 OffMeshLinkPolicy::Open,
             );
             w.commit(tx).unwrap();
-            crossing(&w, id, a, b, true);
+            crossing(&w, id, a, b, 4);
             let mut tx = w.begin_transaction();
             tx.upsert_obstacle(BOX, obstacle(p, if full { 1. } else { 0.375 }));
             w.commit(tx).unwrap();
             assert!(!w.view().masked_faces(key).is_empty());
-            crossing(&w, id, a, b, false);
+            crossing(&w, id, a, b, 0);
             w = roundtrip(&w, &bundle);
             let before = cook::export_checkpoint_2d(&w, &bundle).unwrap();
             rebuild(&mut w);
@@ -117,8 +125,8 @@ fn recast_139_195_link_masks_carves_and_recovers_through_delta() {
                 ),
                 full
             );
-            assert!(state.links[&id].dormant && w.view().link(id).is_none());
-            crossing(&w, id, a, b, false);
+            crate::assert_no_crossings(&w.view(), id);
+            crossing(&w, id, a, b, 0);
             let after = cook::export_checkpoint_2d(&w, &bundle).unwrap();
             let bytes = cook::compute_delta(&before, &after).encode().unwrap();
             let applied =
@@ -132,7 +140,7 @@ fn recast_139_195_link_masks_carves_and_recovers_through_delta() {
             tx.remove_obstacle(BOX);
             w.commit(tx).unwrap();
             rebuild(&mut w);
-            crossing(&roundtrip(&w, &bundle), id, a, b, true);
+            crossing(&roundtrip(&w, &bundle), id, a, b, 4);
         }
     }
 }
@@ -148,7 +156,7 @@ fn recast_400_797_exact_link_vertices_survive_variant_switches() {
         package
             .variants
             .insert(TileVariantId(1), tile(square(x), [[1, 2, 3]]));
-        tx.mount_tile_package(key, package);
+        tx.mount_tile(key, package);
     }
     let (a, b) = (DVec2::ZERO, DVec2::X * 5.);
     tx.upsert_link(
@@ -157,14 +165,18 @@ fn recast_400_797_exact_link_vertices_survive_variant_switches() {
         OffMeshLinkPolicy::Open,
     );
     w.commit(tx).unwrap();
-    crossing(&w, id, a, b, true);
+    crossing(&w, id, a, b, 4);
     for key in [A, FAR] {
         for variant in [1, 0] {
             let mut tx = w.begin_transaction();
             tx.set_tile_variant(key, TileVariantId(variant));
             w.commit(tx).unwrap();
-            assert_eq!(w.logical_state().links[&id].dormant, variant == 1);
-            crossing(&w, id, a, b, variant == 0);
+            assert_eq!(
+                w.logical_state().links[&id].binding.as_ref().unwrap().state
+                    != hodox::LinkBindingState::Active,
+                variant == 1
+            );
+            crossing(&w, id, a, b, if variant == 0 { 4 } else { 0 });
         }
     }
 }
@@ -177,7 +189,7 @@ fn recast_237_501_859_zero_tile_obstacles_never_queue() {
     for value in [Some(30.), Some(-30.), None] {
         let mut tx = w.begin_transaction();
         let o = value.map(|x| obstacle(DVec2::splat(x), 1.));
-        if let Some(o) = o {
+        if let Some(o) = o.clone() {
             tx.upsert_obstacle(BOX, o);
         } else {
             tx.remove_obstacle(BOX);
@@ -207,7 +219,7 @@ fn recast_113_dormant_snaps_follow_variants_and_replacements() {
     let a = DVec2::new(0.25, 0.125);
     let b = a + DVec2::X * 5.;
     let mut tx = w.begin_transaction();
-    tx.mount_tile_package(A, package);
+    tx.mount_tile(A, package);
     tx.upsert_link(id, OffMeshLinkDesc2d::new(a, b), OffMeshLinkPolicy::Open);
     w.commit(tx).unwrap();
     for x in [0.375, 0.5] {
@@ -217,16 +229,21 @@ fn recast_113_dormant_snaps_follow_variants_and_replacements() {
         } else {
             tx.mount_tile(A, tile(square(x), QUAD));
         }
-        assert_eq!(w.commit(tx).unwrap().0.links, [id]);
+        assert_eq!(w.commit(tx).unwrap().changes.links, [id]);
         let state = w.logical_state();
         let link = &state.links[&id];
-        assert!(link.dormant);
-        assert_eq!(link.binding.unwrap().local_points, [DVec2::new(x, a.y); 2]);
+        assert!(
+            link.binding.as_ref().unwrap().state == hodox::LinkBindingState::WaitingForDestination
+        );
+        assert_eq!(
+            link.binding.as_ref().unwrap().local_points,
+            [DVec2::new(x, a.y), DVec2::ZERO]
+        );
     }
     let mut tx = w.begin_transaction();
     tx.mount_tile(FAR, tile(square(5.), QUAD));
     w.commit(tx).unwrap();
-    crossing(&w, id, DVec2::new(0.5, a.y), b, true);
+    crossing(&w, id, DVec2::new(0.5, a.y), b, 1);
 }
 
 #[test]
@@ -244,7 +261,7 @@ fn replacing_a_bound_link_requires_two_snaps_and_is_atomic() {
     tx.upsert_link(
         id,
         OffMeshLinkDesc2d {
-            end: DVec2::splat(5.),
+            end: DVec2::splat(5.).into(),
             ..desc
         },
         OffMeshLinkPolicy::Closed,
@@ -279,7 +296,7 @@ fn a_carved_departure_does_not_freeze_the_local_landing() {
     tx.mount_tile(A, tile(square(0.), QUAD));
     tx.mount_island(ship, IslandPose2d::new(DVec2::X * 5., 0.).unwrap());
     tx.mount_tile_on_island(ship, A, tile(square(0.), QUAD));
-    tx.upsert_anchored_link(
+    tx.upsert_link(
         id,
         OffMeshLinkDesc::new(
             World(p),
@@ -293,7 +310,7 @@ fn a_carved_departure_does_not_freeze_the_local_landing() {
     );
     w.commit(tx).unwrap();
     let loc = SurfaceLocation {
-        key: w.view().link(id).unwrap().faces[0],
+        key: w.view().link(id).unwrap().incident_faces[0][0],
         point: p,
     };
     let mut tx = w.begin_transaction();
@@ -306,15 +323,18 @@ fn a_carved_departure_does_not_freeze_the_local_landing() {
     tx.mount_tile_on_island(ship, B, tile(square(0.), QUAD));
     w.commit(tx).unwrap();
     let state = w.logical_state();
-    assert!(state.links[&id].dormant);
-    assert_eq!(state.links[&id].binding.unwrap().faces[1].tile, B);
+    crate::assert_no_crossings(&w.view(), id);
+    assert_eq!(
+        state.links[&id].binding.as_ref().unwrap().incident_faces[1][0].tile,
+        B
+    );
     let mut w = NavWorld2d::from_logical_state(state).unwrap();
     let mut tx = w.begin_transaction();
     tx.unmount_tile_on_island(ship, A);
     tx.remove_obstacle(BOX);
     w.commit(tx).unwrap();
     rebuild(&mut w);
-    assert_eq!(w.view().link(id).unwrap().faces[1].tile, B);
+    assert_eq!(w.view().link(id).unwrap().incident_faces[1][0].tile, B);
 }
 
 #[test]
@@ -338,7 +358,7 @@ fn dormant_policy_changes_report_the_same_tiles_through_both_commit_paths() {
     };
     let direct = w.commit(edit(&w)).unwrap();
     let token = other.publish_provisional(edit(&other)).unwrap();
-    assert_eq!(direct.0.tile_keys, [(IslandId(0), A)]);
+    assert_eq!(direct.changes.tile_keys, [(IslandId(0), A)]);
     assert_eq!(direct, other.finalize_provisional(&token).unwrap());
 }
 
@@ -373,7 +393,7 @@ fn a_custom_replacement_cannot_weld_unlinked_walls_on_the_same_sheet() {
     let before = w.capture();
     let token = w.issue_publication_token();
     assert_eq!(
-        w.stage_tile_replacement(&token, group, A, tile(square(0.), QUAD)),
+        w.stage_tile_replacement(&token, group, (IslandId(0), A), tile(square(0.), QUAD)),
         Err(hodox::TransactionError::InvalidOverlay)
     );
     assert!(Arc::ptr_eq(&before, &w.capture()));
@@ -427,11 +447,14 @@ fn provisional_motion_can_bind_a_dormant_world_landing_on_another_island() {
         OffMeshLinkPolicy::Open,
     );
     w.commit(tx).unwrap();
-    assert!(w.logical_state().links[&id].dormant);
+    assert!(
+        w.logical_state().links[&id].binding.as_ref().unwrap().state
+            != hodox::LinkBindingState::Active
+    );
     let mut tx = w.begin_transaction();
     tx.set_island_pose(ship, IslandPose2d::new(DVec2::X * 5., 0.).unwrap());
     let token = w.publish_provisional(tx).unwrap();
     verify_gate(&w);
     w.finalize_provisional(&token).unwrap();
-    assert_eq!(w.view().link(id).unwrap().faces[1].island, ship);
+    assert_eq!(w.view().link(id).unwrap().incident_faces[1][0].island, ship);
 }

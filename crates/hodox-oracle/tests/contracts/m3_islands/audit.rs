@@ -13,7 +13,7 @@ fn provisional_motion_and_independent_rebase_advance_distinct_pose_ticks() {
     assert_eq!(w.view().pose_revision(), PoseRevision(1));
     assert_eq!(ship(&w.view()), pose(3., FRAC_PI_4));
     w.restore(&saved);
-    let (changes, _) = w
+    let NavPublication { changes, .. } = w
         .finalize_provisional(&w.provisional_token().unwrap())
         .unwrap();
     assert_eq!(changes.pose, PoseRevision(2));
@@ -44,9 +44,9 @@ fn ship_local_link_and_corridor_follow_the_same_rigid_motion() {
     let route = plan(&before, a, b);
     assert_eq!(route.corridor.links().count(), 1);
     let p = pose(100., -FRAC_PI_2);
-    let (changes, delta) = w.set_island_pose(SHIP, p).unwrap();
+    let NavPublication { changes, delta } = w.set_island_pose(SHIP, p).unwrap();
     let v = w.view();
-    assert!(delta.1.is_empty());
+    assert!(delta.portals.is_empty());
     assert!(route.corridor.validate(&changes, &v));
     let [a, b] = v.link(id).unwrap().points;
     assert_eq!([a, b], [BOARD, CABIN].map(|x| p.local_to_world(x)));
@@ -69,14 +69,14 @@ fn cross_island_cost_updates_only_external_portals() {
     let (mut w, id) = dock(Open);
     w.set_island_pose(SHIP, pose(4., 0.)).unwrap();
     let old = w.view();
-    let (_, delta) = w.set_island_pose(SHIP, pose(6., 0.)).unwrap();
+    let delta = w.set_island_pose(SHIP, pose(6., 0.)).unwrap().delta;
     let new = w.view();
-    assert_eq!(delta.1.len(), 2);
-    for change in delta.1 {
+    assert_eq!(delta.portals.len(), 2);
+    for change in delta.portals {
         let PortalChange::Updated(before, after) = change else {
             panic!("{change:?}")
         };
-        assert!(matches!(before.id,PortalId::Link(i,_) if i==id));
+        assert!(matches!(before.id,PortalId::Link(i) if i.link==id));
         assert_eq!(
             (before.id, before.from, before.to),
             (after.id, after.from, after.to)

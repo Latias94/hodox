@@ -20,7 +20,7 @@ fn huge_triangle_tiny_overlap_masks_and_rejects_unchanged_overlay() {
     );
     tx.upsert_obstacle(
         ID,
-        DynamicObstacle2d::new(P::new(0.05, 0.2999999996), P::new(0.1, 0.4)),
+        DynamicObstacle2d::aabb(P::new(0.05, 0.2999999996), P::new(0.1, 0.4)),
     );
     w.commit(tx).unwrap();
     assert_eq!(w.view().masked_faces(A), [0]);
@@ -113,7 +113,7 @@ fn rect(lo: P, hi: P, agent: AgentProfile) -> Arc<NavTile2d> {
 }
 fn point(x: f64, y: f64) -> DynamicObstacle2d {
     let p = P::new(x, y);
-    DynamicObstacle2d::new(p, p)
+    DynamicObstacle2d::aabb(p, p)
 }
 fn route(w: &NavWorld2d) -> PathCorridor {
     let mut out = PathOutput2d::with_capacity(32);
@@ -133,11 +133,11 @@ fn route(w: &NavWorld2d) -> PathCorridor {
 fn invalidated(
     w: &NavWorld2d,
     corridor: PathCorridor,
-    (changes, delta): (NavChangeSet, PortalDelta),
+    NavPublication { changes, delta }: NavPublication,
 ) {
     assert!(
         delta
-            .1
+            .portals
             .iter()
             .any(|p| matches!(p,PortalChange::Removed(e) if e.id==PortalId::Seam(7,false)))
     );
@@ -168,10 +168,13 @@ fn transitive_group_merge_invalidates_both_untouched_border_endpoints() {
     let mut tx = w.begin_transaction();
     tx.upsert_obstacle(
         ID,
-        DynamicObstacle2d::new(P::new(0.2, 1.6), P::new(1.8, 1.6)),
+        DynamicObstacle2d::aabb(P::new(0.2, 1.6), P::new(1.8, 1.6)),
     );
     let event = w.commit(tx).unwrap();
-    assert_eq!(event.0.tiles, [A, B, C, D]);
+    assert_eq!(
+        event.changes.static_tiles().collect::<Vec<_>>(),
+        [A, B, C, D]
+    );
     invalidated(&w, corridor, event);
 }
 #[test]
@@ -293,7 +296,7 @@ fn upper_sheet_stays_open_during_ground_floor_carve() {
     tx.register_seam(upper);
     tx.upsert_obstacle(
         ID,
-        DynamicObstacle3d::new(Q::new(0.95, 0., 0.45), Q::new(1.05, 0.5, 0.55)),
+        DynamicObstacle3d::aabb(Q::new(0.95, 0., 0.45), Q::new(1.05, 0.5, 0.55)),
     );
     w.commit(tx).unwrap();
     let v = w.view();
@@ -325,7 +328,7 @@ fn restore_logical(w: &NavWorld2d) -> NavWorld2d {
     assert!(!restored.validate_publication_token(&w.issue_publication_token()));
     restored
 }
-fn anchored(island: IslandId) -> OffMeshLinkDesc<LinkAnchor2d> {
+fn anchored(island: IslandId) -> OffMeshLinkDesc2d {
     OffMeshLinkDesc {
         start: LinkAnchor::World(START),
         end: LinkAnchor::IslandLocal { island, point: END },
@@ -333,7 +336,7 @@ fn anchored(island: IslandId) -> OffMeshLinkDesc<LinkAnchor2d> {
         cost_multiplier: 2.,
         area: area(),
         tag: 11,
-        traversal: NavTraversalKind::OffMesh(1),
+        traversal: OffMeshKind(1),
         max_snap_distance: 0.01,
     }
 }
@@ -346,7 +349,7 @@ fn logical_roundtrip_replays_staged_work_gate_and_dormant_links() {
     inactive.active = false;
     inactive.padding = 0.5;
     tx.upsert_obstacle(ObstacleId(42), inactive);
-    tx.upsert_anchored_link(link, anchored(IslandId(0)), OffMeshLinkPolicy::Open);
+    tx.upsert_link(link, anchored(IslandId(0)), OffMeshLinkPolicy::Open);
     w.commit(tx).unwrap();
     block(&mut w);
     w.step_dirty_queue(10, 1, strip).unwrap();
@@ -374,7 +377,7 @@ fn logical_roundtrip_replays_staged_work_gate_and_dormant_links() {
         restored.step_dirty_queue(11, 1, strip)
     );
     assert_eq!(restored.digest(), w.digest());
-    assert!(w.logical_state().links[&link].dormant);
+    crate::assert_no_crossings(&w.view(), link);
     let mut tx = w.begin_transaction_at(12);
     tx.remove_obstacle(ID);
     w.commit(tx).unwrap();
@@ -412,7 +415,7 @@ fn exact_ramp_plane_distinguishes_corner_contact_from_positive_area() {
         let mut tx = w.begin_transaction();
         tx.mount_tile(A, tile.clone());
         let p = Q::new(1.125, bottom, 1.125);
-        tx.upsert_obstacle(ID, DynamicObstacle3d::new(p, p));
+        tx.upsert_obstacle(ID, DynamicObstacle3d::aabb(p, p));
         w.commit(tx).unwrap();
         assert_eq!(!w.view().masked_faces(A).is_empty(), masked);
         if masked {
@@ -484,11 +487,10 @@ fn incremental_hierarchy_matches_logical_rebuild() {
                     let mut report = w
                         .step_tier1_carving_at(10, 2, CarveBudget::default())
                         .unwrap();
-                    let event = report.publications.pop().unwrap();
-                    return (event.changes, event.delta);
+                    return report.publications.pop().unwrap();
                 }
                 6 => tx.unmount_tile(TileCoord(20, 0)),
-                7 => tx.upsert_anchored_link(link, anchored(ship), OffMeshLinkPolicy::Open),
+                7 => tx.upsert_link(link, anchored(ship), OffMeshLinkPolicy::Open),
                 // Mask both triangles of a single sheet, then restore it with a new ID.
                 8 => tx.upsert_obstacle(ObstacleId(2), obstacle(2.5)),
                 10 => tx.set_link_policy(link, OffMeshLinkPolicy::Closed),
@@ -497,8 +499,14 @@ fn incremental_hierarchy_matches_logical_rebuild() {
             w.commit(tx).unwrap()
         };
         let prior = reference.view();
-        let (changes, delta) = run(&mut w);
-        let (replayed, portals) = run(&mut reference);
+        let before = w.capture();
+        let NavPublication { changes, delta } = run(&mut w);
+        let NavPublication {
+            changes: replayed,
+            delta: portals,
+        } = run(&mut reference);
+        let diff = NavSnapshot::diff(&before, &w.capture());
+        assert_eq!(diff.delta, delta, "step {step}");
         assert_eq!(changes, replayed);
         assert_eq!(delta, portals);
         reference = restore_logical(&reference);
@@ -511,12 +519,12 @@ fn incremental_hierarchy_matches_logical_rebuild() {
         let expected = ids
             .into_iter()
             .filter_map(|id| match (a.get(id), b.get(id)) {
-                (Some(&x), Some(&y)) if x != y => Some(PortalChange::Updated(x, y)),
+                (Some(&x), Some(&y)) if x != y => Some(PortalChange::Updated(Box::new(x), y)),
                 (Some(&x), None) => Some(PortalChange::Removed(x)),
                 (None, Some(&y)) => Some(PortalChange::Added(y)),
                 _ => None,
             });
-        assert!(expected.eq(delta.1), "step {step}");
+        assert!(expected.eq(delta.portals), "step {step}");
     }
 }
 
@@ -534,9 +542,9 @@ fn retained_variant_switch_detaches_bounded_storage() {
     let cost = allocation_counter::measure(|| {
         let mut tx = w.begin_transaction();
         tx.set_tile_variant(A, TileVariantId(1));
-        let (changes, delta) = w.commit(tx).unwrap();
-        assert_eq!(changes.tiles, [A]);
-        assert!(delta.0.is_empty() && delta.1.is_empty());
+        let NavPublication { changes, delta } = w.commit(tx).unwrap();
+        assert!(changes.static_tiles().eq([A]));
+        assert!(delta.link_policies.is_empty() && delta.portals.is_empty());
     });
     assert!(
         cost.count_total <= 48 && cost.bytes_total <= 12_288,

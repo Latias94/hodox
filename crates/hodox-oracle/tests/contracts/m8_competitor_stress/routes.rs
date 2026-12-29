@@ -143,7 +143,7 @@ fn recast_515_collinear_portals_have_no_extra_corners() {
         for (start, end) in [(a, b), (b, a)] {
             let (status, out) = path(&w.view(), start, end);
             assert_eq!(status, Complete);
-            assert_eq!(out.corridor.tiles().count(), 6);
+            assert_eq!(out.corridor.tile_keys().count(), 6);
             assert_eq!(out.steps, [Surface(start), Surface(end)]);
         }
     }

@@ -8,9 +8,9 @@ fn replacing_even_an_identical_border_requires_fresh_evidence() {
     let prior = w.view();
     let mut tx = w.begin_transaction();
     tx.mount_tile(B, tile(1.));
-    let (changes, delta) = w.commit(tx).unwrap();
-    assert_eq!(changes.tiles, [A, B]);
-    assert_eq!(delta.1.len(), 2);
+    let NavPublication { changes, delta } = w.commit(tx).unwrap();
+    assert_eq!(changes.static_tiles().collect::<Vec<_>>(), [A, B]);
+    assert_eq!(delta.portals.len(), 2);
     assert!(w.view().seams().is_empty());
     for (view, expected) in [(prior, Clear), (w.view(), Hit)] {
         assert_eq!(
@@ -189,7 +189,7 @@ fn source_keys_survive_sparse_ids_and_reordered_triangles() {
     let (a, b) = (P::new(0.25, 0.75), P::new(1.75, 0.25));
     let hit = q.nearest_surface(b, P::ZERO, filter()).unwrap();
     assert_eq!((hit.key.sheet, hit.key.face), (sheet, ids[0]));
-    assert_eq!(view.resolve(&hit.poly), Some((1, 1)));
+    assert_eq!(crate::resolved_rank(&view, hit.key), Some((1, 1)));
     assert_eq!(q.nav_raycast(a, b, filter()).last, Some(hit.key));
     let mut scratch = QueryScratch::with_capacity(32, 16);
     let mut out = PathOutput2d::with_capacity(16);
@@ -209,7 +209,7 @@ fn source_keys_survive_sparse_ids_and_reordered_triangles() {
         .sample_reachable(a, filter(), 7, QueryBudget(100), &mut scratch)
         .unwrap()
         .unwrap();
-    let (_, face) = view.resolve(&sample.poly).unwrap();
+    let face = view.resolve_surface(sample.key).unwrap().face;
     assert_eq!(
         view.tile(sample.key.tile).unwrap().logical_faces()[face as usize],
         sample.key.face
@@ -226,7 +226,7 @@ fn saved_links_match_endpoints_before_id() {
     tx.upsert_link(
         second,
         OffMeshLinkDesc {
-            start: P::new(0.75, 0.25),
+            start: P::new(0.75, 0.25).into(),
             ..desc()
         },
         OffMeshLinkPolicy::Open,
@@ -235,7 +235,12 @@ fn saved_links_match_endpoints_before_id() {
     let view = w.view();
     assert_eq!(view.find_link(true, 77, area(3)), None);
     for id in [first, second] {
-        let [a, b] = view.link(id).unwrap().faces;
+        let [a, b] = view
+            .link(id)
+            .unwrap()
+            .incident_faces
+            .each_ref()
+            .map(|f| f[0]);
         assert_eq!(
             view.find_link_by_endpoints(a, b, true, 77, area(3)),
             Some(id)
@@ -262,20 +267,20 @@ fn stale_retire_and_empty_commit_keep_the_published_root_without_allocations() {
     };
     for owner in [old, current] {
         let mut tx = w.begin_transaction();
-        tx.mount_tile_owned(A, tile(0.), owner);
+        tx.mount_tile(A, TilePackage2d::new(tile(0.)).with_owner(owner));
         w.commit(tx).unwrap();
     }
     let snapshot = w.capture();
     let mut stale = w.begin_transaction();
     stale.retire_tile(A, old);
     let mut same = w.begin_transaction();
-    same.mount_tile_owned(A, tile(0.), current);
+    same.mount_tile(A, TilePackage2d::new(tile(0.)).with_owner(current));
     same.set_connectivity_complete(true);
     let edits = [stale, same, w.begin_transaction()];
     let counts = allocation_counter::measure(|| {
         for tx in edits {
-            let (changes, delta) = w.commit(tx).unwrap();
-            assert!(changes.tiles.is_empty() && delta.1.is_empty());
+            let NavPublication { changes, delta } = w.commit(tx).unwrap();
+            assert!(changes.tile_keys.is_empty() && delta.portals.is_empty());
             assert!(Arc::ptr_eq(&snapshot, &w.capture()));
         }
     });
@@ -307,13 +312,13 @@ fn signed_zero_worlds_have_identical_height_and_endpoint_bits() {
         tx.upsert_link(
             id,
             OffMeshLinkDesc {
-                start: Q::splat(zero),
-                end: Q::new(1., zero, zero),
+                start: Q::splat(zero).into(),
+                end: Q::new(1., zero, zero).into(),
                 bidirectional: true,
                 cost_multiplier: 1.,
                 area: area(0),
                 tag: 0,
-                traversal: NavTraversalKind::OffMesh(0),
+                traversal: OffMeshKind(0),
                 max_snap_distance: zero,
             },
             OffMeshLinkPolicy::Open,
@@ -324,7 +329,10 @@ fn signed_zero_worlds_have_identical_height_and_endpoint_bits() {
         let link = view.link(id).unwrap();
         let profile = SeamHeightProfile::new(vec![(zero, zero), (1., zero)]).unwrap();
         assert_eq!(profile.height(0.).unwrap().to_bits(), 0);
-        assert_eq!(link.desc.start.to_array().map(f64::to_bits), [0; 3]);
+        let LinkAnchor::World(start) = link.desc.start else {
+            panic!()
+        };
+        assert_eq!(start.to_array().map(f64::to_bits), [0; 3]);
         assert_eq!(link.points[1].y.to_bits(), 0);
         (w.capture_with_digest().1, h.to_bits())
     };
@@ -363,9 +371,9 @@ fn unchanged_seam_and_policy_skip_root_cloning() {
     tx.upsert_link(id, desc(), OffMeshLinkPolicy::Open);
     let root = w.capture();
     let counts = allocation_counter::measure(|| {
-        let (changes, delta) = w.commit(tx).unwrap();
-        assert!(changes.tiles.is_empty() && changes.links.is_empty());
-        assert!(delta.0.is_empty() && delta.1.is_empty());
+        let NavPublication { changes, delta } = w.commit(tx).unwrap();
+        assert!(changes.tile_keys.is_empty() && changes.links.is_empty());
+        assert!(delta.link_policies.is_empty() && delta.portals.is_empty());
     });
     assert_eq!(counts.count_total, 0);
     assert!(Arc::ptr_eq(&root, &w.capture()));
