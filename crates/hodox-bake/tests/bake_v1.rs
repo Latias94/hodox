@@ -73,9 +73,12 @@ fn assert_avoids(p: [f64; 2], end: [f64; 2], bounds: [f64; 4]) {
 
 #[cfg(feature = "2d")]
 mod planar {
+    mod arrangement;
+    mod oracle;
     mod stress;
     use super::*;
     use hodox_cook::{CookedBundle2d, DVec2 as P, orient_2d};
+    use oracle::{checked_bundle, checked_grid, checked_surface};
     fn flood(mask: u16, start: usize) -> u16 {
         let mut seen = 1 << start;
         let mut queue = std::collections::VecDeque::from([start]);
@@ -102,7 +105,7 @@ mod planar {
                 width: 3,
                 height: 3,
                 origin: [0.; 2],
-                cell_size: 0.5,
+                cell_size: [0.5; 2],
                 cells: (0..9)
                     .map(|i| (mask & (1 << i) != 0).then_some(area(i)))
                     .collect(),
@@ -110,7 +113,7 @@ mod planar {
                 area_costs: [1.; AREA_COUNT],
                 wall_clearance: WallClearanceConvention::SolidBoundary,
             };
-            let raw = bake_tilemap_2d(&map);
+            let raw = checked_grid(&map);
             if mask == 0 {
                 assert_eq!(raw, Err(BakeError::EmptySurface));
                 continue;
@@ -167,14 +170,14 @@ mod planar {
         }
     }
     fn rect(x: f64, y: f64, w: f64, h: f64) -> Contour2d {
-        [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
-            .map(|(x, y)| Point2::new(x, y))
-            .to_vec()
+        vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
     }
     fn room() -> RawSurface2d {
         let mut room = RawSurface2d {
-            contour: rect(-0., 0., 12., 8.),
-            holes: vec![rect(2., 3., 2., 2.), rect(8., 3., 2., 2.)],
+            domains: vec![
+                WalkableDomain2d::new(rect(-0., 0., 12., 8.))
+                    .with_holes(vec![rect(2., 3., 2., 2.), rect(8., 3., 2., 2.)]),
+            ],
             regions: vec![
                 AreaRegion2d {
                     contour: rect(5., 1., 2., 6.),
@@ -195,22 +198,13 @@ mod planar {
     #[test]
     fn holes_priority_costs_and_repeatable_routes() {
         let mut r = room();
-        let bytes = bake_surface_2d_to_bundle(&r, grid(3.))
-            .unwrap()
-            .encode()
-            .unwrap();
-        r.contour.rotate_left(2);
-        r.contour.reverse();
-        r.holes.reverse();
-        let p = r.holes[0][0];
-        r.holes[0].push(p);
-        assert_eq!(
-            bytes,
-            bake_surface_2d_to_bundle(&r, grid(3.))
-                .unwrap()
-                .encode()
-                .unwrap()
-        );
+        let bytes = checked_bundle(&r, grid(3.)).encode().unwrap();
+        r.domains[0].outer.rotate_left(2);
+        r.domains[0].outer.reverse();
+        r.domains[0].holes.reverse();
+        let p = r.domains[0].holes[0][0];
+        r.domains[0].holes[0].push(p);
+        assert_eq!(bytes, checked_bundle(&r, grid(3.)).encode().unwrap());
         let b = CookedBundle2d::decode(&bytes).unwrap();
         assert!(!b.seams.is_empty());
         let world = mount!(NavWorld2d, b);
@@ -246,7 +240,7 @@ mod planar {
                 ),
                 SearchOutcome::Complete
             );
-            assert!(out.corridor.tiles().count() > 1);
+            assert!(out.corridor.tile_keys().count() > 1);
             assert_eq!(
                 out.corridor.surfaces().any(|k| {
                     let tile = view.tile(k.tile).unwrap();
@@ -275,20 +269,21 @@ mod planar {
     #[test]
     fn validation_and_separate_domains() {
         let mut r = room();
-        r.holes.push(rect(20., 4., 1., 1.));
-        assert_eq!(bake_surface_2d(&r), Err(BakeError::OutsideContour));
+        let original = checked_surface(&r);
+        r.domains[0].holes.push(rect(20., 4., 1., 1.));
+        assert_eq!(checked_surface(&r), original);
         let mut r = room();
-        r.contour.swap(1, 2);
+        r.domains[0].outer.swap(1, 2);
         assert!(bake_surface_2d(&r).is_err());
         let mut r = room();
-        r.holes[0][1].x = f64::NAN;
+        r.domains[0].holes[0][1][0] = f64::NAN;
         assert!(bake_surface_2d(&r).is_err());
         let mut r = room();
         r.regions[0].contour = rect(1., 2., 2., 3.);
-        assert_eq!(bake_surface_2d(&r), Err(BakeError::InvalidConstraint));
+        assert!(checked_surface(&r).areas.contains(&area(3)));
         let mut r = room();
-        r.additional_contours.push(rect(16., 0., 2., 2.));
-        let b = bake_surface_2d_to_bundle(&r, grid(3.)).unwrap();
+        r.domains.push(WalkableDomain2d::new(rect(16., 0., 2., 2.)));
+        let b = checked_bundle(&r, grid(3.));
         let world = mount!(NavWorld2d, b);
         assert_eq!(
             world.view().query().find_path(
@@ -311,6 +306,16 @@ mod spatial {
     mod volumes;
     use super::*;
     use hodox_cook::{CookedBundle3d, DVec3 as P};
+
+    // Keep the v1 spatial fixtures on the same corridor dependency iterator.
+    trait SpatialCorridor {
+        fn tiles(&self) -> impl Iterator<Item = (TileKey, identity::TileEpoch)> + '_;
+    }
+    impl SpatialCorridor for PathCorridor {
+        fn tiles(&self) -> impl Iterator<Item = (TileKey, identity::TileEpoch)> + '_ {
+            self.tile_keys()
+        }
+    }
     fn settings() -> Bake3dSettings {
         let mut s = Bake3dSettings {
             profile: AgentProfile::new(0.25, 1.75, 0.5, core::f64::consts::FRAC_PI_4).unwrap(),
