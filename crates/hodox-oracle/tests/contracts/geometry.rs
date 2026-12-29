@@ -204,12 +204,19 @@ fn scalar_contracts_preserve_finite_detail_and_detect_overflow() {
         None
     );
     for i in 0..4 {
-        for bad in [0., -1., f64::NAN, f64::INFINITY] {
+        let bads: &[f64] = if i == 2 {
+            &[-1., -f64::MIN_POSITIVE, f64::NAN, f64::INFINITY]
+        } else {
+            &[0., -1., f64::NAN, f64::INFINITY]
+        };
+        for &bad in bads {
             let mut v = [1.; 4];
             v[i] = bad;
             assert!(AgentProfile::new(v[0], v[1], v[2], v[3]).is_none());
         }
     }
+    let flat = AgentProfile::new(0.35, 1.8, -0.0, 0.5).unwrap();
+    assert_eq!(flat.max_climb().to_bits(), 0.0_f64.to_bits());
 }
 
 #[test]

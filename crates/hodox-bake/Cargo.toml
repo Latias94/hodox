@@ -19,10 +19,11 @@ workspace = true
 [features]
 default = []
 2d = ["dep:spade", "hodox-cook/2d"]
-3d-rerecast = ["dep:rerecast", "hodox-cook/3d"]
+3d-rerecast = ["dep:rerecast", "dep:blake3", "hodox-cook/3d"]
 
 [dependencies]
 hodox-cook.workspace = true
+blake3 = { workspace = true, optional = true }
 spade = { workspace = true, optional = true, features = ["std"] }
 rerecast = { workspace = true, optional = true, features = ["std"] }
 

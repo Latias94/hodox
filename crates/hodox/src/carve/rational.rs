@@ -5,13 +5,13 @@ use core::cmp::Ordering;
 use integer::ExactInt;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct ExactRat {
+pub(crate) struct ExactRat {
     negative: bool,
     numerator: ExactInt,
     denominator: ExactInt,
 }
 
-pub(super) struct Rounded {
+pub(crate) struct Rounded {
     pub nearest: f64,
     pub down: f64,
     pub up: f64,
@@ -38,7 +38,7 @@ impl ExactRat {
         })
     }
 
-    pub(super) fn word(value: u64, limit: usize) -> CarveResult<Self> {
+    pub(crate) fn word(value: u64, limit: usize) -> CarveResult<Self> {
         Ok(Self {
             negative: false,
             numerator: ExactInt::word(value, limit)?,
@@ -46,7 +46,7 @@ impl ExactRat {
         })
     }
 
-    pub(super) fn from_f64(value: f64, limit: usize) -> CarveResult<Self> {
+    pub(crate) fn from_f64(value: f64, limit: usize) -> CarveResult<Self> {
         if !value.is_finite() {
             return Err(CarveError::PrecisionLoss);
         }
@@ -66,7 +66,7 @@ impl ExactRat {
         })
     }
 
-    pub(super) fn sign(&self) -> i8 {
+    pub(crate) fn sign(&self) -> i8 {
         if self.numerator.zero() {
             0
         } else if self.negative {
@@ -76,7 +76,7 @@ impl ExactRat {
         }
     }
 
-    pub(super) fn negated(&self) -> Self {
+    pub(crate) fn negated(&self) -> Self {
         let mut result = self.clone();
         if !result.numerator.zero() {
             result.negative = !result.negative;
@@ -84,7 +84,7 @@ impl ExactRat {
         result
     }
 
-    pub(super) fn compare(&self, rhs: &Self, limit: usize) -> CarveResult<Ordering> {
+    pub(crate) fn compare(&self, rhs: &Self, limit: usize) -> CarveResult<Ordering> {
         let sign = self.sign().cmp(&rhs.sign());
         if !sign.is_eq() || self == rhs {
             return Ok(sign);
@@ -103,7 +103,7 @@ impl ExactRat {
         })
     }
 
-    pub(super) fn add(&self, rhs: &Self, limit: usize) -> CarveResult<Self> {
+    pub(crate) fn add(&self, rhs: &Self, limit: usize) -> CarveResult<Self> {
         if self.numerator.zero() {
             return Ok(rhs.clone());
         }
@@ -136,11 +136,11 @@ impl ExactRat {
         Self::new(negative, magnitude, denominator, limit)
     }
 
-    pub(super) fn sub(&self, rhs: &Self, limit: usize) -> CarveResult<Self> {
+    pub(crate) fn sub(&self, rhs: &Self, limit: usize) -> CarveResult<Self> {
         self.add(&rhs.negated(), limit)
     }
 
-    pub(super) fn mul(&self, rhs: &Self, limit: usize) -> CarveResult<Self> {
+    pub(crate) fn mul(&self, rhs: &Self, limit: usize) -> CarveResult<Self> {
         if self.numerator.zero() || rhs.numerator.zero() {
             return Self::word(0, limit);
         }
@@ -161,7 +161,7 @@ impl ExactRat {
         })
     }
 
-    pub(super) fn div(&self, rhs: &Self, limit: usize) -> CarveResult<Self> {
+    pub(crate) fn div(&self, rhs: &Self, limit: usize) -> CarveResult<Self> {
         if rhs.numerator.zero() {
             return Err(CarveError::PrecisionLoss);
         }
@@ -175,7 +175,7 @@ impl ExactRat {
         )
     }
 
-    pub(super) fn round(&self, limit: usize) -> CarveResult<Rounded> {
+    pub(crate) fn round(&self, limit: usize) -> CarveResult<Rounded> {
         if self.numerator.zero() {
             return Ok(Rounded {
                 nearest: 0.,

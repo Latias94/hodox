@@ -145,11 +145,15 @@ pub mod dynamic;
 #[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub use dynamic::*;
 pub mod filter;
+#[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
+pub mod geometry;
 pub mod hash;
 pub mod identity;
 pub mod math;
 pub mod query;
 pub mod seam;
+pub mod spatial;
 pub mod wire;
 
 pub use query::*;
@@ -160,9 +164,6 @@ pub mod island;
 #[cfg(any(feature = "2d", feature = "3d"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub mod link;
-#[cfg(any(feature = "2d", feature = "3d"))]
-#[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
-pub mod spatial;
 #[cfg(any(feature = "2d", feature = "3d"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "2d", feature = "3d"))))]
 pub mod surface;

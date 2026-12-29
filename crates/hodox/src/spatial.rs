@@ -50,12 +50,52 @@ enum Branch {
     Split(u32, u32),
 }
 
+/// Failure to construct a deterministic [`Bvh`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpatialIndexError {
+    /// Coordinate dimension `N` must be positive.
+    ZeroDimension,
+    /// At least one input box had non-finite or inverted coordinates.
+    InvalidBounds,
+    /// Tree node count cannot be represented with `u32` indices.
+    TooManyEntries,
+}
+
 /// Median-split tree with a single triangle per leaf.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bvh<const N: usize>(Vec<Node<N>>);
 
 impl<const N: usize> Bvh<N> {
-    pub(crate) fn bounds(&self) -> Aabb<N> {
+    /// Validate finite ordered bounds and build a deterministic flat BVH.
+    pub fn try_build(boxes: &[Aabb<N>]) -> Result<Self, SpatialIndexError> {
+        if N == 0 {
+            return Err(SpatialIndexError::ZeroDimension);
+        }
+        if boxes.is_empty() {
+            return Ok(Self(Vec::new()));
+        }
+        let max_entries = (u32::MAX as usize) / 2;
+        if boxes.len() > max_entries {
+            return Err(SpatialIndexError::TooManyEntries);
+        }
+        let mut clean = Vec::with_capacity(boxes.len());
+        for b in boxes {
+            let mut min = [0.0; N];
+            let mut max = [0.0; N];
+            for i in 0..N {
+                if !b.min[i].is_finite() || !b.max[i].is_finite() || b.min[i] > b.max[i] {
+                    return Err(SpatialIndexError::InvalidBounds);
+                }
+                min[i] = crate::math::canonicalize_f64(b.min[i]);
+                max[i] = crate::math::canonicalize_f64(b.max[i]);
+            }
+            clean.push(Aabb { min, max });
+        }
+        Ok(Self::build(&clean))
+    }
+
+    /// Bounding box enclosing every indexed entry, or an empty box when empty.
+    pub fn bounds(&self) -> Aabb<N> {
         self.0.last().map_or(Aabb::empty(), |node| node.bounds)
     }
     pub(crate) fn build(boxes: &[Aabb<N>]) -> Self {

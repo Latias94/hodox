@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "hodox"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "verim",
@@ -124,15 +124,16 @@ dependencies = [
 
 [[package]]
 name = "hodox-avoid"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "verim",
 ]
 
 [[package]]
 name = "hodox-bake"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "blake3",
  "hodox-cook",
  "rerecast",
  "spade",
@@ -140,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "hodox-cook"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "hodox",
@@ -149,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "hodox-oracle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "allocation-counter",
  "hodox",

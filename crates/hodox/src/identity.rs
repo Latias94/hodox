@@ -42,6 +42,46 @@ id!(CoupledGroupId, u64, "Coupled rebuild input revision.");
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TileCoord(pub i32, pub i32);
 
+/// Canonical product key identifying one immutable tile variant on an island.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TileProductKey {
+    /// Source island.
+    pub island: IslandId,
+    /// Local tile coordinates.
+    pub coord: TileCoord,
+    /// Package-local variant selection.
+    pub variant: TileVariantId,
+}
+
+impl TileProductKey {
+    /// Island-scoped tile address without variant selection.
+    pub const fn tile_key(self) -> (IslandId, TileCoord) {
+        (self.island, self.coord)
+    }
+}
+
+/// Stable reference to one authored triangle inside an immutable tile product.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BaseFaceRef {
+    /// Owning immutable tile product.
+    pub product: TileProductKey,
+    /// Zero-based authored triangle index inside the product.
+    pub face: u32,
+}
+
+/// Unambiguous identity for one directed off-mesh link crossing between surfaces.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LinkCrossingKey {
+    /// Owning world-local off-mesh link identity.
+    pub link: OffMeshLinkId,
+    /// True when traversing from `end` to `start`.
+    pub reverse: bool,
+    /// Departure surface for this crossing direction.
+    pub from: SurfaceKey,
+    /// Arrival surface for this crossing direction.
+    pub to: SurfaceKey,
+}
+
 /// Lexicographic key for save rebinding and deterministic search ties.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SurfaceKey {
@@ -96,17 +136,23 @@ impl AgentProfile {
             max_slope_rad: core::f64::consts::FRAC_PI_4,
         }
     }
-    /// Accept finite, strictly positive dimensions and slope in radians.
+    /// Accept finite dimensions (`radius > 0`, `height > 0`, `max_climb >= 0`, `max_slope_rad > 0`).
+    /// Canonicalizes `-0.0` climb to `+0.0`.
     pub fn new(radius: f64, height: f64, max_climb: f64, max_slope_rad: f64) -> Option<Self> {
-        [radius, height, max_climb, max_slope_rad]
-            .iter()
-            .all(|v| v.is_finite() && *v > 0.0)
-            .then_some(Self {
-                radius,
-                height,
-                max_climb,
-                max_slope_rad,
-            })
+        let valid = radius.is_finite()
+            && radius > 0.0
+            && height.is_finite()
+            && height > 0.0
+            && max_climb.is_finite()
+            && max_climb >= 0.0
+            && max_slope_rad.is_finite()
+            && max_slope_rad > 0.0;
+        valid.then(|| Self {
+            radius,
+            height,
+            max_climb: crate::math::canonicalize_f64(max_climb),
+            max_slope_rad,
+        })
     }
 
     /// Footprint radius.

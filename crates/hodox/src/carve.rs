@@ -9,7 +9,7 @@ mod containment;
 pub(crate) use containment::contained;
 mod mesh;
 mod planar;
-mod rational;
+pub(crate) mod rational;
 mod scene;
 mod seams;
 mod tile;
