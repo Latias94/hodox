@@ -7,7 +7,11 @@ Use an external `CARGO_TARGET_DIR`. From the repository root, run the stable sui
 cargo test --release --locked --manifest-path fuzz/Cargo.toml --target-dir "$CARGO_TARGET_DIR"
 ```
 
-Each driver receives its original seeds and 1,024 distinct SplitMix64 mutations. The wire seeds include both surface dimensions, a pending carve and forward and reverse checkpoint deltas. Rollback programs consume up to 64 instructions. Each replay checks every tick against logical reconstruction and the prior run.
+Each driver receives its seeds and 1,024 distinct SplitMix64 mutations. Eight nextest cases partition the rollback corpus after deduplication. The five libFuzzer binaries exercise raw input directly. A four-byte input also modifies a shared seed using its seed index, little-endian 16-bit byte offset and XOR mask. Indices wrap within the seed list and the selected input.
+
+- `hodxbn_decode` checks both dimensions of HODXBN v1. `hodxcp_decode` and `hodxdl_decode` check v2 frames, including empty and bound roots, sparse parent labels, pending work, carved geometry and provisional links. Forward and reverse patches use their matching base checkpoints. Successful decodes and restores are retried with one byte less than their measured budget.
+- `tier1_carve` uses the high bit of the first byte to select the policy and shape cases. These compare both orderings of a carve and a parent-label edit on static or moving islands. The remaining inputs exercise planar seam and spatial ramp boxes.
+- `rollback_state_machine` consumes up to 64 instructions. The low nibble selects the operation and the high nibble supplies its argument. Each tick is checked against logical reconstruction and a second replay. Operations include provisional link allocation, surface motion, corridor repair and a checkpoint plus delta restore with a shared budget.
 
 For coverage-guided runs, install `cargo-fuzz` and nightly Rust. Select `hodxbn_decode`, `hodxcp_decode`, `hodxdl_decode`, `tier1_carve` or `rollback_state_machine`. For example, run
 

@@ -3,8 +3,9 @@
 use hodox::{filter::*, identity::*, *};
 use hodox_avoid as avoid;
 use hodox_cook::{
-    CookedBundle2d, PortableCheckpoint, RawMesh2d, SparseDelta, TileGridSpec, apply_delta,
-    compute_delta, export_checkpoint_2d, mount_bundle_2d, restore_checkpoint_2d,
+    BinaryBudget, CaptureScope, CookedBundle2d, PortableCheckpoint, RawMesh2d, RootProductSource,
+    SparseDelta, TileGridSpec, apply_delta, capture_portable_2d, compute_delta,
+    export_checkpoint_2d, mount_bundle_2d, restore_checkpoint_2d, restore_portable_2d,
 };
 use std::{hint::black_box, sync::Arc, time::Instant};
 use verim::{DVec2 as P, DVec3 as Q, Vec2, fp_guard::DeterministicFpGuard};
@@ -137,13 +138,18 @@ fn carve<V: SurfacePoint>(
         },
         |mut w| {
             let mut tx = w.begin_transaction_at(1);
-            tx.upsert_obstacle(ObstacleId(1), obstacle);
+            tx.upsert_obstacle(ObstacleId(1), obstacle.clone());
             w.commit(tx).unwrap();
             let report = w
                 .step_tier1_carving_at(2, 2, CarveBudget::default())
                 .unwrap();
             assert_eq!(report.publications.len(), 1, "{report:?}");
-            assert_eq!(report.publications[0].changes.tiles, expected);
+            assert!(
+                report.publications[0]
+                    .changes
+                    .static_tiles()
+                    .eq(expected.iter().copied())
+            );
             (w, report)
         },
     );
@@ -164,18 +170,18 @@ fn variants(count: i32) -> NavWorld2d {
         if x == 0 {
             pkg.variants.insert(TileVariantId(1), rect(0.75));
         }
-        tx.mount_tile_package(TileCoord(x, 0), pkg);
+        tx.mount_tile(TileCoord(x, 0), pkg);
     }
     w.commit(tx).unwrap();
     assert_eq!(w.view().tiles().len(), count as usize);
     w
 }
 
-fn switch(w: &mut NavWorld2d, id: TileVariantId) -> (NavChangeSet, PortalDelta) {
+fn switch(w: &mut NavWorld2d, id: TileVariantId) -> NavPublication {
     let mut tx = w.begin_transaction();
     tx.set_tile_variant(A, id);
     let result = w.commit(tx).unwrap();
-    assert_eq!(result.0.tiles, [A]);
+    assert!(result.changes.static_tiles().eq([A]));
     result
 }
 
@@ -233,13 +239,11 @@ fn cow(n: usize) {
 fn dock() -> NavWorld3d {
     let deck = |p| tile(vec![p, p + Q::X, p + Q::X + Q::Z, p + Q::Z], QUAD.to_vec());
     let mut w = NavWorld3d::new();
-    let id = w.allocate_link_id().unwrap();
     let mut tx = w.begin_transaction();
     tx.mount_tile(A, deck(BASE));
     tx.mount_island(SHIP, IslandPose3d::new(BASE + Q::X * 2., 0.).unwrap());
     tx.mount_tile_on_island(SHIP, A, deck(Q::ZERO));
-    tx.upsert_anchored_link(
-        id,
+    tx.create_link(
         OffMeshLinkDesc {
             start: LinkAnchor::IslandLocal {
                 island: IslandId(0),
@@ -252,12 +256,13 @@ fn dock() -> NavWorld3d {
             bidirectional: true,
             area: area(),
             tag: 1,
-            traversal: NavTraversalKind::OffMesh(1),
+            traversal: OffMeshKind(1),
             max_snap_distance: 0.05,
             cost_multiplier: 1.,
         },
         OffMeshLinkPolicy::Open,
-    );
+    )
+    .unwrap();
     w.commit(tx).unwrap();
     w
 }
@@ -286,6 +291,23 @@ fn queries(n: usize) {
     let a = P::new(0.25, 0.25);
     let b = P::new(7.75, 0.75);
     paths("find_path_funnel_2d", n, |_| (w.view(), a, b));
+    let mut policy = strip(8);
+    let topology = policy.view().topology_revision();
+    let mut admission = policy.view().admission_revision();
+    measure(
+        "set_face_area_commit",
+        n,
+        |i| NavAreaId::new(1 + (i % 2) as u8).unwrap(),
+        |label| {
+            let mut tx = policy.begin_transaction();
+            tx.set_face_area(BaseFaceRef::default(), label);
+            let publication = policy.commit(tx).unwrap();
+            assert_eq!(publication.changes.topology, topology);
+            assert_eq!(publication.changes.admission.0, admission.0 + 1);
+            admission = publication.changes.admission;
+            publication
+        },
+    );
     let mut ship = dock();
     paths("find_path_funnel_moving_ship", n, |i| {
         let pose = IslandPose3d::new(BASE + Q::X * 2., 0.2 + i as f64 * 0.002).unwrap();
@@ -299,6 +321,50 @@ fn queries(n: usize) {
     let view = w.view();
     let q = view.query();
     let filter = NavQueryFilter::new(profile(), NavAreaMask::ALL);
+    let location = |p| q.nearest_surface(p, P::ZERO, filter).unwrap().location();
+    let start = location(a);
+    let goals = [b, P::new(4.5, 0.25), P::new(6.75, 0.5)].map(location);
+    let mut scratch = QueryScratch::with_capacity(512, 256);
+    let mut out = PathOutput2d::with_capacity(256);
+    let budget = QueryBudget(100_000);
+    measure(
+        "find_path_to_any_3_goals",
+        n,
+        |_| &goals,
+        |goals| {
+            let result = q.find_path_to_any(a, goals, filter, budget, &mut scratch, &mut out);
+            assert_eq!(result.outcome, SearchOutcome::Complete);
+            assert_eq!(result.selected_goal, Some(1));
+            black_box(&out);
+            result
+        },
+    );
+    let displacement = P::new(5., 1.5);
+    let mut visits = [SurfaceVisit::default(); 64];
+    for (name, request, expected) in [
+        (
+            "move_along_surface_stop",
+            SurfaceMotionRequest::stop(start, displacement, budget),
+            SurfaceMotionOutcome::StoppedAtWall,
+        ),
+        (
+            "move_along_surface_slide",
+            SurfaceMotionRequest::slide(start, displacement, budget),
+            SurfaceMotionOutcome::SlidToStop,
+        ),
+    ] {
+        measure(
+            name,
+            n,
+            |_| request,
+            |request| {
+                let result = q.move_along_surface(request, filter, &mut scratch, &mut visits);
+                assert_eq!(result.outcome, expected);
+                black_box(&visits[..result.visited_count]);
+                result
+            },
+        );
+    }
     let mut walls = [NavWallSegment2d::default(); 128];
     measure(
         "nav_raycast_and_walls",
@@ -353,7 +419,7 @@ fn large_world(n: usize, heavy: usize) {
             black_box(&steps);
         },
     );
-    assert!(out.corridor.tiles().count() >= 64);
+    assert!(out.corridor.tile_keys().count() >= 64);
     assert_eq!(steps, out.steps);
 
     // A 4x4 box just inside the southern edge contains real wall fragments.
@@ -388,15 +454,64 @@ fn wire(n: usize) {
         },
     );
 
-    // Keep a pending cross-seam carve in the delta. Time both wire frames
-    // and restore from the decoded base plus the decoded patch.
     let asset = mesh.compile(grid).unwrap();
     let mut world = mount_bundle_2d(&asset).unwrap();
     let base = export_checkpoint_2d(&world, &asset).unwrap();
+    let mut edited = mount_bundle_2d(&asset).unwrap();
+    let mut tx = edited.begin_transaction();
+    tx.set_face_area(BaseFaceRef::default(), NavAreaId::new(1).unwrap());
+    edited.commit(tx).unwrap();
+    let capture = |w: &NavWorld2d| {
+        capture_portable_2d(
+            w,
+            RootProductSource::Installed(&asset),
+            None,
+            CaptureScope::Full,
+        )
+        .unwrap()
+    };
+    let saved = capture(&edited);
+    let patch = compute_delta(&base, &saved.checkpoint);
+    assert_eq!(patch.area_overrides.len(), 1);
+    assert_eq!(
+        patch.area_overrides[&(TileProductKey::default(), 0)],
+        NavAreaId::new(1)
+    );
+    assert!(patch.tiles.is_empty());
+    let bytes = patch.encode().unwrap();
+    let decoded = SparseDelta::decode(&bytes).unwrap();
+    let applied = apply_delta(&base, &decoded).unwrap();
+    assert_eq!(applied, saved.checkpoint);
+    let restore = |cp: &PortableCheckpoint| {
+        restore_portable_2d(cp, &saved.bundles, &mut BinaryBudget::default()).unwrap()
+    };
+    assert_eq!(restore(&applied).digest(), edited.digest());
+    measure(
+        "hodxdl_v2_one_face_encode",
+        n,
+        |_| &patch,
+        |d| d.encode().unwrap(),
+    );
+    measure(
+        "hodxdl_v2_one_face_decode",
+        n,
+        |_| &bytes,
+        |b| SparseDelta::decode(b).unwrap(),
+    );
+    measure(
+        "hodxdl_v2_one_face_apply",
+        n,
+        |_| &decoded,
+        |d| apply_delta(&base, d).unwrap(),
+    );
+    measure("capture_portable_2d", n, |_| &edited, capture);
+    measure("restore_portable_2d", n, |_| &applied, restore);
+
+    // Retain the original end-to-end workload with a pending cross-seam carve.
     let mut tx = world.begin_transaction_at(1);
     tx.upsert_obstacle(
         ObstacleId(1),
-        DynamicObstacle::new(P::new(3.875, 1.25), P::new(4.125, 1.75)),
+        DynamicObstacle::aabb(P::new(3.875, 1.25), P::new(4.125, 1.75)),
     );
     world.commit(tx).unwrap();
     let round_trip = |world: &NavWorld2d| {
@@ -418,18 +533,20 @@ fn orca(n: usize, count: usize) {
     let agents: Vec<_> = (0..count)
         .map(|i| {
             let side = if i % 2 == 0 { 1. } else { -1. };
-            AvoidAgentInput {
-                id: AvoidAgentId(i as u64),
-                position: Vec2::new(
+            // Center the owner in the doorway and keep all 32 peers inside
+            // reciprocal reach. Preserve the wider rows for the scaling runs.
+            let position = if matches!(count, 32 | 33) {
+                let row = [0., 1., -1., 2., -2.][(i / 2) % 5];
+                Vec2::new(side * (0.375 + (i / 10) as f32 * 0.42), row * 0.42)
+            } else {
+                Vec2::new(
                     side * (0.6 + (i / 20) as f32 * 0.55),
                     ((i / 2) % 10) as f32 * 0.55 - 2.475,
-                ),
-                velocity: Vec2::ZERO,
-                preferred_velocity: Vec2::X * (-side),
-                max_speed: 1.,
-                radius: 0.2,
-                height_span: [0., 1.],
-            }
+                )
+            };
+            AvoidAgentInput::new(AvoidAgentId(i as u64), position, 0.2, 1., 1.)
+                .height_span([0., 1.])
+                .preferred_velocity(Vec2::X * (-side))
         })
         .collect();
     let walls = [-1., 1.].map(|s| WallSegment {
@@ -437,22 +554,43 @@ fn orca(n: usize, count: usize) {
         clearance: avoid::WallClearanceConvention::SolidBoundary,
         height_span: [0., 2.],
     });
-    let mut scratch = AvoidScratch::with_batch_capacities(count, 0, 2);
+    let mut scratch = AvoidBatchScratch::with_capacity(count, 0, walls.len());
+    const DT: f32 = 1. / 30.;
     let mut out = vec![AvoidOutcome::Feasible(Vec2::ZERO); count];
+    // 33 owners give the exact same frame as one owner plus 32 peers.
+    if count == 33 {
+        let peers: Vec<_> = agents[1..].iter().map(|input| input.agent).collect();
+        let owner = agents[0].agent;
+        let reach = 2. * (owner.radius + owner.max_speed * owner.horizon);
+        assert!(
+            peers
+                .iter()
+                .all(|p| (p.position - owner.position).length() <= reach)
+        );
+        let mut single = AvoidScratch::with_capacity(peers.len(), 0, walls.len());
+        let mut solve = |owner: &AvoidAgentInput| {
+            solve_orca_agent(owner, &peers, &[], &walls, DT, &mut single).unwrap()
+        };
+        solve_orca_batch(&agents, &[], &walls, DT, &mut scratch, &mut out).unwrap();
+        let bits = |outcome| match outcome {
+            AvoidOutcome::Feasible(v) => ([v.x.to_bits(), v.y.to_bits()], None),
+            AvoidOutcome::Infeasible {
+                fallback,
+                violation,
+            } => (
+                [fallback.x.to_bits(), fallback.y.to_bits()],
+                Some(violation.to_bits()),
+            ),
+        };
+        assert_eq!(bits(solve(&agents[0])), bits(out[0]));
+        measure("orca_agent_32_peers", n, |_| &agents[0], solve);
+    }
     measure(
         &format!("orca_batch_{count}"),
         n,
         |_| &agents,
         |input| {
-            solve_orca_batch(
-                input,
-                &[],
-                &walls,
-                AvoidParams { horizon: 1. },
-                &mut scratch,
-                &mut out,
-            )
-            .unwrap();
+            solve_orca_batch(input, &[], &walls, DT, &mut scratch, &mut out).unwrap();
             black_box(&out);
         },
     );
@@ -480,6 +618,9 @@ fn main() {
         "\nCOW 2,048 tiles · 2D queries 8 and 2,048 tiles · wire 32 tiles · ship at 2²⁴ · ORCA two walls"
     );
     println!(
+        "ORCA comparison uses a supplied 32-peer neighborhood vs full batches of 32 and 33 agents (33 includes the same owner and peers)."
+    );
+    println!(
         "\nSnapshot capture reports µs per operation over batches of {CAPTURES}. Other samples time one operation.\n"
     );
     println!(
@@ -490,20 +631,20 @@ fn main() {
         "tier1_carve_2d_cross_seam",
         heavy,
         strip(2),
-        DynamicObstacle::new(P::new(0.9375, 0.4375), P::new(1.0625, 0.5625)),
+        DynamicObstacle::aabb(P::new(0.9375, 0.4375), P::new(1.0625, 0.5625)),
         &[A, B],
     );
     carve(
         "tier1_carve_3d_sloped_ramp",
         heavy,
         ramp(),
-        DynamicObstacle::new(Q::new(2.75, 1.25, 4.75), Q::new(3.25, 2.5, 5.25)),
+        DynamicObstacle::aabb(Q::new(2.75, 1.25, 4.75), Q::new(3.25, 2.5, 5.25)),
         &[A],
     );
     queries(n);
     large_world(n, heavy);
     wire(heavy);
-    for count in [30, 200, 1000] {
+    for count in [30, 32, 33, 200, 1000] {
         orca(if count == 1000 { heavy } else { n }, count);
     }
 }

@@ -1,32 +1,14 @@
 #![forbid(unsafe_code)]
 
+#[cfg(any(test, feature = "libfuzzer"))]
+pub mod corpus;
+mod portable;
+mod scenarios;
+
 use hodox::{filter::*, identity::*, seam::*, *};
-use hodox_cook::{CookedBundle2d, CookedBundle3d, PortableCheckpoint, SparseDelta};
+pub use portable::{fuzz_hodxbn_decode, fuzz_hodxcp_decode, fuzz_hodxdl_decode};
 use std::sync::Arc;
 use verim::{DVec2 as P, DVec3 as Q, fp_guard::DeterministicFpGuard};
-
-// decode() starts a fresh BinaryLimits::default() budget for each frame.
-pub fn fuzz_hodxbn_decode(data: &[u8]) {
-    if let Ok(b) = CookedBundle2d::decode(data) {
-        assert_eq!(b.encode(), Ok(data.to_vec()));
-    }
-    if let Ok(b) = CookedBundle3d::decode(data) {
-        assert_eq!(b.encode(), Ok(data.to_vec()));
-    }
-}
-
-pub fn fuzz_hodxcp_decode(data: &[u8]) {
-    if let Ok(c) = PortableCheckpoint::decode(data) {
-        assert!(c.validate().is_ok());
-        assert_eq!(c.encode(), Ok(data.to_vec()));
-    }
-}
-
-pub fn fuzz_hodxdl_decode(data: &[u8]) {
-    if let Ok(d) = SparseDelta::decode(data) {
-        assert_eq!(d.encode(), Ok(data.to_vec()));
-    }
-}
 
 const A: TileCoord = TileCoord(0, 0);
 const B: TileCoord = TileCoord(1, 0);
@@ -58,7 +40,19 @@ fn pair() -> NavWorld2d {
     let mut w = NavWorld2d::new();
     let mut tx = w.begin_transaction();
     tx.mount_tile(A, quad(0., 1., 0.));
-    tx.mount_tile(B, quad(1., 2., 0.));
+    // Runtime capture uses vertex indices as source witnesses. Both quads
+    // name the endpoints of the common edge with indices 1 and 2.
+    tx.mount_tile(
+        B,
+        NavTile::new(
+            [P::new(2., 0.), P::X, P::ONE, P::new(2., 1.)],
+            [[1, 0, 3], [1, 3, 2]],
+            [area(); 2],
+            profile(),
+            WallClearanceConvention::SolidBoundary,
+        )
+        .unwrap(),
+    );
     let flat = SeamHeightProfile::new(vec![(0., 0.), (1., 0.)]).unwrap();
     tx.register_seam(SeamBinding {
         tile_a: A,
@@ -69,7 +63,7 @@ fn pair() -> NavWorld2d {
             border: 1,
             interval: [0., 1.],
             sheet: SurfaceSheetId(0),
-            provenance: SeamProvenance::SharedSourceEdge(1),
+            provenance: SeamProvenance::SharedSourceEdge((1 << 32) | 2),
             outgoing: flat.clone(),
             incoming: flat,
         },
@@ -105,7 +99,10 @@ fn verify<V: SurfacePoint>(w: &NavWorld<V>, boxes: &[DynamicObstacle<V>], slope:
     let query = view.query();
     let filter = NavQueryFilter::new(profile(), NavAreaMask::ALL);
     for b in boxes {
-        let (lo, hi) = (b.min.xyz(), b.max.xyz());
+        let ObstacleShape::Aabb { min, max } = b.shape else {
+            unreachable!()
+        };
+        let (lo, hi) = (min.xyz(), max.xyz());
         let (mut left, mut right) = (lo.x.max(0.), hi.x.min(2.));
         if slope > 0. {
             left = left.max(lo.y / slope);
@@ -185,8 +182,8 @@ fn carve<V: SurfacePoint>(
     budget: CarveBudget,
 ) {
     let mut tx = world.begin_transaction_at(1);
-    for (i, &b) in boxes.iter().enumerate() {
-        tx.upsert_obstacle(ObstacleId(i as u64), b);
+    for (i, b) in boxes.iter().enumerate() {
+        tx.upsert_obstacle(ObstacleId(i as u64), b.clone());
     }
     // Outward radius expansion can overflow even for finite input corners.
     let prior = world.capture();
@@ -203,6 +200,10 @@ fn carve<V: SurfacePoint>(
 
 pub fn fuzz_tier1_carve(data: &[u8]) {
     let _fp = DeterministicFpGuard::enter();
+    if data.first().is_some_and(|b| b & 0x80 != 0) {
+        scenarios::commute(data);
+        return;
+    }
     let mut input = Bytes(data);
     let count = 1 + input.byte() % 4;
     let budget = if input.byte() % 4 == 0 {
@@ -226,8 +227,8 @@ pub fn fuzz_tier1_carve(data: &[u8]) {
         };
         let (p, q) = (corner(), corner());
         let (lo, hi) = (p.min(q), p.max(q));
-        flat.push(DynamicObstacle::new(lo.plane(), hi.plane()));
-        spatial.push(DynamicObstacle::new(lo, hi));
+        flat.push(DynamicObstacle::aabb(lo.plane(), hi.plane()));
+        spatial.push(DynamicObstacle::aabb(lo, hi));
     }
     carve(pair(), &flat, 0., budget);
     let mut w = NavWorld3d::new();
@@ -239,44 +240,66 @@ pub fn fuzz_tier1_carve(data: &[u8]) {
 
 fn harbor() -> (NavWorld2d, OffMeshLinkId) {
     let mut w = pair();
-    let link = w.allocate_link_id().unwrap();
     let mut tx = w.begin_transaction();
     tx.mount_island(SHIP, IslandPose2d::new(P::X * 3., 0.).unwrap());
     let mut pkg = TilePackage::new(quad(0., 1., 0.));
-    pkg.variants.insert(TileVariantId(1), quad(0., 1.25, 0.));
+    pkg.variants.insert(TileVariantId(1), quad(0., 0.875, 0.));
     tx.mount_tile_on_island(SHIP, A, pkg);
-    tx.upsert_anchored_link(
-        link,
-        OffMeshLinkDesc {
-            start: LinkAnchor::IslandLocal {
-                island: IslandId(0),
-                point: P::new(1.875, 0.25),
-            },
-            end: LinkAnchor::IslandLocal {
-                island: SHIP,
-                point: P::new(0.125, 0.25),
-            },
-            area: area(),
-            tag: 3,
-            traversal: NavTraversalKind::OffMesh(1),
-            bidirectional: true,
-            max_snap_distance: 0.05,
-            cost_multiplier: 1.,
-        },
-        OffMeshLinkPolicy::Open,
-    );
+    let link = tx.create_link(crossing(), OffMeshLinkPolicy::Open).unwrap();
     w.commit(tx).unwrap();
+    let view = w.view();
+    let bound = view.link(link).unwrap();
+    assert!(bound.incident_faces.iter().all(|faces| faces.len() == 2));
+    for reverse in [false, true] {
+        let i = usize::from(reverse);
+        for &from in bound.incident_faces[i].iter() {
+            for &to in bound.incident_faces[1 - i].iter() {
+                let id = PortalId::Link(LinkCrossingKey {
+                    link,
+                    reverse,
+                    from,
+                    to,
+                });
+                let edge = &view.regional_graph().portals()[&id];
+                assert_eq!((edge.from, edge.to), (from, to));
+            }
+        }
+    }
     (w, link)
 }
 
-fn replay(world: &mut NavWorld2d, link: OffMeshLinkId, data: &[u8]) -> Vec<[u8; 32]> {
+fn crossing() -> OffMeshLinkDesc2d {
+    OffMeshLinkDesc {
+        start: LinkAnchor::IslandLocal {
+            island: IslandId(0),
+            point: P::new(1.5, 0.5),
+        },
+        end: LinkAnchor::IslandLocal {
+            island: SHIP,
+            point: P::splat(0.5),
+        },
+        area: area(),
+        tag: 3,
+        traversal: OffMeshKind(1),
+        bidirectional: true,
+        max_snap_distance: 0.05,
+        cost_multiplier: 1.,
+    }
+}
+
+fn replay(
+    world: &mut NavWorld2d,
+    link: OffMeshLinkId,
+    data: &[u8],
+    portable_restore: bool,
+) -> Vec<[u8; 32]> {
     let mut saved = world.capture_with_digest();
     let mut trace = Vec::new();
     for (i, &byte) in data.iter().take(64).enumerate() {
         let _fp = DeterministicFpGuard::enter();
         let tick = i as u64 + 1;
-        let op = byte % 11;
-        let arg = byte / 11;
+        let op = byte % 16;
+        let arg = byte / 16;
         let id = ObstacleId(u64::from(arg % 3));
         let decision = world.provisional_token();
         match op {
@@ -287,11 +310,24 @@ fn replay(world: &mut NavWorld2d, link: OffMeshLinkId, data: &[u8]) -> Vec<[u8; 
             }
             7 | 8 => {
                 if let Some(token) = decision {
-                    if op == 7 {
-                        world.finalize_provisional(&token).unwrap();
+                    let prior = world.capture();
+                    let state = world.logical_state();
+                    let next = if op == 7 {
+                        let publication = world.finalize_provisional(&token).unwrap();
+                        assert_eq!(publication, NavSnapshot::diff(&prior, &world.capture()));
+                        state.provisional.unwrap().next_link_id
                     } else {
                         world.cancel_provisional(&token).unwrap();
-                    }
+                        state.next_link_id
+                    };
+                    assert_eq!(
+                        world.begin_transaction().allocate_link_id().unwrap().0,
+                        next
+                    );
+                    assert_eq!(
+                        world.cancel_provisional(&token),
+                        Err(TransactionError::StaleToken)
+                    );
                 }
             }
             9 => saved = world.capture_with_digest(),
@@ -299,7 +335,44 @@ fn replay(world: &mut NavWorld2d, link: OffMeshLinkId, data: &[u8]) -> Vec<[u8; 
                 world.restore(&saved.0);
                 assert_eq!(world.digest(), saved.1);
             }
-            2..=6 if decision.is_some() => {}
+            14 => scenarios::motion(world, arg),
+            // Only the second pass switches to a freshly restored world.
+            // All subsequent tick digests must match uninterrupted execution.
+            15 => {
+                if portable_restore {
+                    *world = portable::round_trip(world);
+                }
+            }
+            2..=6 | 11..=13 if decision.is_some() => {}
+            13 => {
+                let mut tx = world.begin_transaction_at(tick);
+                let created = tx.create_link(crossing(), OffMeshLinkPolicy::Open).unwrap();
+                assert!(world.view().link(created).is_none());
+                if arg & 1 != 0 {
+                    world.publish_provisional(tx).unwrap();
+                    assert!(world.provisional_view().unwrap().link(created).is_some());
+                    assert!(world.view().link(created).is_none());
+                } else {
+                    world.commit(tx).unwrap();
+                    assert!(world.view().link(created).is_some());
+                }
+            }
+            11 | 12 => {
+                let island = if arg & 2 == 0 { IslandId(0) } else { SHIP };
+                let product = TileProductKey {
+                    island,
+                    coord: A,
+                    variant: TileVariantId(u16::from(island == SHIP && arg & 4 != 0)),
+                };
+                scenarios::policy(
+                    world,
+                    BaseFaceRef {
+                        product,
+                        face: u32::from(arg & 1),
+                    },
+                    op == 12,
+                );
+            }
             _ => {
                 let mut tx = world.begin_transaction_at(tick);
                 match op {
@@ -309,7 +382,12 @@ fn replay(world: &mut NavWorld2d, link: OffMeshLinkId, data: &[u8]) -> Vec<[u8; 
                             0.25 + f64::from(arg % 5) / 8.,
                         );
                         let half = P::splat(0.0625);
-                        tx.upsert_obstacle(id, DynamicObstacle::new(center - half, center + half));
+                        let obstacle = if arg < 8 {
+                            DynamicObstacle::aabb(center - half, center + half)
+                        } else {
+                            scenarios::shape(arg, P::new(0.5, center.y), f64::from(arg) / 16.)
+                        };
+                        tx.upsert_obstacle(id, obstacle);
                     }
                     1 => tx.remove_obstacle(id),
                     3 => tx.set_island_pose(
@@ -351,18 +429,18 @@ fn replay(world: &mut NavWorld2d, link: OffMeshLinkId, data: &[u8]) -> Vec<[u8; 
 }
 
 pub fn fuzz_rollback_state_machine(data: &[u8]) {
+    let _fp = DeterministicFpGuard::enter();
     let (mut world, link) = harbor();
     let (start, digest) = world.capture_with_digest();
-    let trace = replay(&mut world, link, data);
+    let trace = replay(&mut world, link, data, false);
     world.restore(&start);
     assert_eq!(world.digest(), digest);
-    assert_eq!(replay(&mut world, link, data), trace);
+    assert_eq!(replay(&mut world, link, data, true), trace);
 }
 
 #[cfg(test)]
 mod smoke {
     use super::*;
-    use hodox_cook::{RawMesh, TileGridSpec, compute_delta};
     struct SplitMix64(u64);
     impl SplitMix64 {
         fn next(&mut self) -> u64 {
@@ -386,38 +464,24 @@ mod smoke {
         }
     }
 
-    fn bundle<const D: usize>() -> Vec<u8> {
-        RawMesh::<D> {
-            vertices: vec![
-                [0.; D],
-                std::array::from_fn(|i| if i == 0 { 1. } else { 0. }),
-                std::array::from_fn(|i| if i == D - 1 { 1. } else { 0. }),
-            ],
-            triangles: vec![[0, 1, 2]],
-            areas: vec![area()],
-            profile: profile(),
-            wall_clearance: WallClearanceConvention::SolidBoundary,
-            area_costs: [1.; AREA_COUNT],
-        }
-        .compile(TileGridSpec {
-            origin: [0.; 2],
-            tile_size: 1.,
-        })
-        .unwrap()
-        .encode()
-        .unwrap()
+    fn run(driver: fn(&[u8]), seeds: &[Vec<u8>]) {
+        run_shard(driver, seeds, 0, 1);
     }
 
-    fn run(driver: fn(&[u8]), seeds: &[Vec<u8>]) {
+    // Partition after deduplication so the union is the original deterministic
+    // corpus. Nextest schedules independent CPU work within its thread limit.
+    fn run_shard(driver: fn(&[u8]), seeds: &[Vec<u8>], shard: usize, count: usize) {
         let mut rng = SplitMix64(0xdead_beef);
-        for seed in seeds {
+        for seed in seeds.iter().skip(shard).step_by(count) {
             driver(seed);
         }
         let mut seen = std::collections::BTreeSet::new();
         for seed in seeds.iter().cycle().take(8192) {
             let bytes = rng.mutate(seed);
             if !seen.contains(&bytes) && !seeds.contains(&bytes) {
-                driver(&bytes);
+                if seen.len() % count == shard {
+                    driver(&bytes);
+                }
                 seen.insert(bytes);
                 if seen.len() == 1024 {
                     break;
@@ -429,43 +493,17 @@ mod smoke {
 
     #[test]
     fn hodxbn() {
-        run(fuzz_hodxbn_decode, &[bundle::<2>(), bundle::<3>()]);
-    }
-
-    fn checkpoints() -> (PortableCheckpoint, PortableCheckpoint) {
-        let asset = CookedBundle2d::decode(&bundle::<2>()).unwrap();
-        let mut world = hodox_cook::mount_bundle_2d(&asset).unwrap();
-        let base = hodox_cook::export_checkpoint_2d(&world, &asset).unwrap();
-        let mut tx = world.begin_transaction_at(7);
-        tx.upsert_obstacle(
-            ObstacleId(1),
-            DynamicObstacle::new(P::splat(0.125), P::splat(0.25)),
-        );
-        world.commit(tx).unwrap();
-        let pending = hodox_cook::export_checkpoint_2d(&world, &asset).unwrap();
-        assert!(!pending.dirty_queue.is_empty());
-        (base, pending)
+        run(fuzz_hodxbn_decode, &corpus::hodxbn());
     }
 
     #[test]
     fn hodxcp() {
-        let (base, pending) = checkpoints();
-        run(
-            fuzz_hodxcp_decode,
-            &[base.encode().unwrap(), pending.encode().unwrap()],
-        );
+        run(fuzz_hodxcp_decode, &corpus::hodxcp());
     }
 
     #[test]
     fn hodxdl() {
-        let (base, pending) = checkpoints();
-        run(
-            fuzz_hodxdl_decode,
-            &[
-                compute_delta(&base, &pending).encode().unwrap(),
-                compute_delta(&pending, &base).encode().unwrap(),
-            ],
-        );
+        run(fuzz_hodxdl_decode, &corpus::hodxdl());
     }
 
     #[test]
@@ -473,11 +511,11 @@ mod smoke {
         let mut world = NavWorld3d::new();
         let mut tx = world.begin_transaction();
         tx.mount_tile(A, quad(0., 2., 0.5));
-        let b = DynamicObstacle::new(
+        let b = DynamicObstacle::aabb(
             Q::new(0., 0.23333333333333334, 0.37916666666666665),
             Q::new(1., 0.45416666666666666, 0.5541666666666667),
         );
-        tx.upsert_obstacle(ObstacleId(0), b);
+        tx.upsert_obstacle(ObstacleId(0), b.clone());
         world.commit(tx).unwrap();
         assert_eq!(
             world
@@ -492,20 +530,27 @@ mod smoke {
 
     #[test]
     fn tier1() {
-        run(
-            fuzz_tier1_carve,
-            &[vec![0, 1, 120, 64, 112, 152, 192, 160], vec![3; 32]],
-        );
+        run(fuzz_tier1_carve, &corpus::tier1());
     }
 
-    #[test]
-    fn rollback() {
-        run(
-            fuzz_rollback_state_machine,
-            &[
-                vec![44, 2, 9, 2, 10, 2, 3, 4, 16, 27, 5, 6, 9, 7, 10, 8, 45, 2],
-                (0..32).collect(),
-            ],
-        );
+    fn rollback(shard: usize) {
+        run_shard(fuzz_rollback_state_machine, &corpus::rollback(), shard, 8);
     }
+
+    macro_rules! rollback_tests {
+        ($($name:ident = $index:literal),*) => {$(
+            #[test]
+            fn $name() { rollback($index); }
+        )*};
+    }
+    rollback_tests!(
+        rollback_0 = 0,
+        rollback_1 = 1,
+        rollback_2 = 2,
+        rollback_3 = 3,
+        rollback_4 = 4,
+        rollback_5 = 5,
+        rollback_6 = 6,
+        rollback_7 = 7
+    );
 }

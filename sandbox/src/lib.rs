@@ -58,7 +58,7 @@ pub struct SandboxSim {
     yard: planar::Yard,
     harbor: ship::Harbor,
     host: Host,
-    scratch: hodox_avoid::AvoidScratch,
+    scratch: hodox_avoid::AvoidBatchScratch,
     saved: Saved,
 }
 
@@ -90,7 +90,7 @@ impl SandboxSim {
             yard,
             harbor,
             host,
-            scratch: hodox_avoid::AvoidScratch::with_batch_capacities(30, 0, 6),
+            scratch: hodox_avoid::AvoidBatchScratch::with_capacity(30, 0, 6),
             saved,
         };
         sim.saved.digest = sim.digest();
@@ -251,6 +251,45 @@ mod tests {
         sim.toggle_obstacle(3.2, 2.45);
         advance(&mut sim, 30);
         assert_eq!(state(&sim)["phase"], "Published");
+    }
+
+    fn rotated_box_on_seam(yaw: f64) -> SandboxSim {
+        let _fp = DeterministicFpGuard::enter();
+        let mut sim = SandboxSim::scene(1);
+        sim.toggle_obstacle(8., 4.);
+        // The frontend draws axis-aligned boxes. Rotate the same footprint
+        // through a native transaction to exercise the OBB publication path.
+        let world = &mut sim.yard.world;
+        let mut tx = world.begin_transaction();
+        tx.upsert_obstacle(
+            ObstacleId(0),
+            DynamicObstacle::obb(P::new(8., 4.), P::splat(0.5), yaw),
+        );
+        world.commit(tx).unwrap();
+        advance(&mut sim, 27);
+        sim
+    }
+
+    #[test]
+    fn rotated_box_narrows_both_seam_openings() {
+        let frame = state(&rotated_box_on_seam(0.5));
+        assert_eq!(frame["phase"], "Published");
+        let spans = frame["spans"].as_array().unwrap();
+        assert_eq!(spans.len(), 2);
+        assert!(spans[0][1].as_f64().unwrap() < 3.25);
+        assert!(spans[1][0].as_f64().unwrap() > 4.75);
+    }
+
+    #[test]
+    fn corner_on_seam_stays_masked_on_precision_loss() {
+        let mut sim = rotated_box_on_seam(std::f64::consts::FRAC_PI_4);
+        let frame = state(&sim);
+        assert_eq!(frame["phase"], "Deferred");
+        assert_eq!(frame["spans"], serde_json::json!([]));
+        assert!(!frame["masks"].as_array().unwrap().is_empty());
+        sim.toggle_obstacle(8., 4.);
+        advance(&mut sim, 27);
+        assert_eq!(state(&sim)["spans"], serde_json::json!([[0., 8.]]));
     }
 
     #[test]
