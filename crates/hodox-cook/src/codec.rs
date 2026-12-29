@@ -1,4 +1,4 @@
-//! Shared v1 primitives. The payload starts with a u8 directory count, then
+//! Shared HODX primitives. The payload starts with a u8 directory count, then
 //! (u8 tag, u64 length) entries and tightly packed bodies in ascending tag order.
 //! Integers are little endian. Collection counts are u64, including on Wasm.
 use crate::{BinaryBudget, CookError, CookedEnvelope};
@@ -285,14 +285,20 @@ impl<T: Wire> Wire for Vec<T> {
         }
     }
     fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
-        let n = r.count::<T>(vector_bytes::<T>)?;
-        let mut v = Vec::new();
-        v.try_reserve_exact(n).map_err(|_| WireError::Overflow)?;
-        for _ in 0..n {
-            v.push(T::read(r)?)
-        }
-        Ok(v)
+        read_vec(r, usize::MAX)
     }
+}
+pub(crate) fn read_vec<T: Wire>(r: &mut Reader<'_, '_>, limit: usize) -> Result<Vec<T>> {
+    let n = r.count::<T>(vector_bytes::<T>)?;
+    if n > limit {
+        return Err(CookError::NonCanonical);
+    }
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| WireError::Overflow)?;
+    for _ in 0..n {
+        v.push(T::read(r)?);
+    }
+    Ok(v)
 }
 impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
     const MIN_BYTES: usize = 8;
@@ -358,6 +364,7 @@ macro_rules! ids {
     )*};
 }
 ids!(
+    OffMeshKind: u32,
     IslandId: u64,
     IslandIncarnation: u64,
     SurfaceSheetId: u32,

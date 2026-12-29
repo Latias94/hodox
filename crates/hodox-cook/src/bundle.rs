@@ -5,17 +5,9 @@ use hodox::{
     filter::*, identity::*, math::is_canonical_finite_f64 as finite, seam::*, wire::WireProtocol,
 };
 
-pub use hodox::identity::{CoupledGroupId, ObstacleId, TileVariantId};
+pub use hodox::identity::{CoupledGroupId, ObstacleId, TileProductKey, TileVariantId};
 /// Product location in the tile directory.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TileKey {
-    /// Source island.
-    pub island: IslandId,
-    /// Local grid cell.
-    pub coord: TileCoord,
-    /// Precompiled selection.
-    pub variant: TileVariantId,
-}
+pub type TileKey = TileProductKey;
 record!(TileKey, island: IslandId, coord: TileCoord, variant: TileVariantId);
 /// Profile and clearance are selected together.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,7 +18,7 @@ pub struct ProfileProduct {
     pub wall_clearance: WallClearanceConvention,
 }
 impl ProfileProduct {
-    fn key(self) -> ([u64; 4], bool) {
+    pub(crate) fn key(self) -> ([u64; 4], bool) {
         let p = self.profile;
         (
             [p.radius(), p.height(), p.max_climb(), p.max_slope_rad()].map(f64::to_bits),
@@ -213,7 +205,7 @@ pub struct AuthoredLink {
     /// Stable application tag.
     pub tag: u32,
     /// Host off-mesh traversal kind.
-    pub traversal: NavTraversalKind,
+    pub traversal: OffMeshKind,
     /// Nonnegative snap radius.
     pub max_snap_distance: f64,
 }
@@ -225,22 +217,10 @@ impl AuthoredLink {
             || self.cost_multiplier <= 0.
             || !finite(self.max_snap_distance)
             || self.max_snap_distance < 0.
-            || !matches!(self.traversal, NavTraversalKind::OffMesh(_))
         {
             return Err(CookError::InvalidGeometry);
         }
         Ok(())
-    }
-}
-impl Wire for NavTraversalKind {
-    const MIN_BYTES: usize = 4;
-    fn write(&self, out: &mut Vec<u8>) {
-        if let Self::OffMesh(kind) = self {
-            kind.write(out)
-        }
-    }
-    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
-        Ok(Self::OffMesh(u32::read(r)?))
     }
 }
 record!(
@@ -251,7 +231,7 @@ record!(
     cost_multiplier: f64,
     area: NavAreaId,
     tag: u32,
-    traversal: NavTraversalKind,
+    traversal: OffMeshKind,
     max_snap_distance: f64,
 );
 record!(TileGridSpec, origin: [f64; 2], tile_size: f64);

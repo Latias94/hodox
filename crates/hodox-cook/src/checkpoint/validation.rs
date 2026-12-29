@@ -23,47 +23,99 @@ impl PortableIsland {
 impl PortableLink {
     pub(crate) fn validate(&self, dim: u8) -> Result<()> {
         let Some(binding) = &self.binding else {
-            return if self.dormant {
-                Err(CookError::InvalidReference)
-            } else {
-                Ok(())
-            };
+            return Ok(());
         };
-        binding.desc.validate(dim)?;
-        if [binding.desc.start, binding.desc.end] != binding.anchors.map(PortableAnchor::point)
-            || !binding
-                .anchors
-                .iter()
-                .all(|anchor| point(anchor.point(), dim))
-            || !binding
-                .points
-                .into_iter()
-                .chain(binding.local_points)
-                .all(|value| point(value, dim))
+        let desc = binding.desc;
+        if !finite(desc.cost_multiplier)
+            || desc.cost_multiplier <= 0.
+            || !finite(desc.max_snap_distance)
+            || desc.max_snap_distance < 0.
         {
             return Err(CookError::InvalidGeometry);
         }
-        for (anchor, face) in binding.anchors.into_iter().zip(binding.faces) {
-            if let PortableAnchor::IslandLocal { island, .. } = anchor
-                && island != face.island
+        for (i, anchor) in [desc.start, desc.end].into_iter().enumerate() {
+            let faces = &binding.incident_faces[i];
+            if !point(anchor.point(), dim)
+                || !point(binding.points[i], dim)
+                || !point(binding.local_points[i], dim)
             {
+                return Err(CookError::InvalidGeometry);
+            }
+            if faces.len() > MAX_ENDPOINT_INCIDENT_FACES || !ordered(faces) {
+                return Err(CookError::NonCanonical);
+            }
+            if faces.is_empty() != binding.profiles[i].is_none() {
                 return Err(CookError::InvalidReference);
             }
+            if let Some(first) = faces.first() {
+                if faces.iter().any(|f| f.island != first.island)
+                    || matches!(anchor, PortableAnchor::IslandLocal { island, .. } if island != first.island)
+                {
+                    return Err(CookError::InvalidReference);
+                }
+            } else if binding.points[i] != [0.; 3] || binding.local_points[i] != [0.; 3] {
+                return Err(CookError::NonCanonical);
+            }
+        }
+        let active = binding.profiles[0].is_some() && binding.profiles[0] == binding.profiles[1];
+        if active != (binding.state == LinkBindingState::Active)
+            || binding.state == LinkBindingState::WaitingForDestination
+                && (binding.profiles[0].is_none()
+                    || binding.profiles[1].is_some()
+                    || !matches!(desc.end, PortableAnchor::World(_)))
+        {
+            return Err(CookError::InvalidReference);
         }
         Ok(())
     }
 }
+// A convex CCW ring has one ascending and one descending lexicographic
+// chain. Checking both prevents repeated windings and self-intersecting stars.
+fn convex(ring: &[[f64; 2]]) -> bool {
+    let n = ring.len();
+    if !(3..=MAX_OBSTACLE_VERTICES).contains(&n) || !ring.iter().flatten().copied().all(finite) {
+        return false;
+    }
+    let mut descending = false;
+    let mut turns = false;
+    for i in 0..n {
+        let (a, b, c) = (ring[i], ring[(i + 1) % n], ring[(i + 2) % n]);
+        if a == b || a < ring[0] || (descending && a < b) {
+            return false;
+        }
+        descending |= a > b;
+        let turn = crate::orient_2d([a, b, c]);
+        if turn < 0. || turn.is_nan() || turn == 0. && (a < b) != (b < c) {
+            return false;
+        }
+        turns |= turn > 0.;
+    }
+    turns
+}
 impl PortableObstacle {
     pub(crate) fn valid(&self, dim: u8) -> bool {
-        point(self.min, dim)
-            && point(self.max, dim)
-            && finite(self.padding)
+        finite(self.padding)
             && self.padding >= 0.
-            && self
-                .min
-                .iter()
-                .zip(self.max)
-                .all(|(low, high)| *low <= high)
+            && match &self.shape {
+                PortableObstacleShape::Aabb { min, max } => {
+                    point(*min, dim) && point(*max, dim) && min.iter().zip(max).all(|(a, b)| a <= b)
+                }
+                PortableObstacleShape::Obb {
+                    center,
+                    half_extents,
+                    yaw_rad,
+                } => {
+                    point(*center, dim)
+                        && point(*half_extents, dim)
+                        && half_extents.iter().all(|&x| x >= 0.)
+                        && finite(*yaw_rad)
+                        && (-core::f64::consts::PI..core::f64::consts::PI).contains(yaw_rad)
+                }
+                PortableObstacleShape::Convex {
+                    footprint,
+                    height_span: [lo, hi],
+                } => finite(*lo) && finite(*hi) && lo <= hi && convex(footprint),
+            }
     }
 }
 impl PortableTileState {
@@ -73,13 +125,13 @@ impl PortableTileState {
         {
             return Err(CookError::NonCanonical);
         }
-        for (&id, edges) in &self.variant_overrides {
+        for (&id, edges) in &self.variant_edge_clearance {
             if edges.is_empty() {
                 return Err(CookError::NonCanonical);
             }
             // The zero-epoch base is implicit. Actual boundary membership
             // is checked against the named product when binding the root.
-            if (id.0 != 0 && id != self.variant && !self.package_epochs.contains_key(&id))
+            if self.product_epoch(id).is_none()
                 || edges
                     .keys()
                     .any(|&(face, side)| face >= u32::MAX / 3 || side >= 3)
@@ -115,6 +167,11 @@ impl PortableReplacement {
         let Some(tile) = self.tile() else {
             return Ok(());
         };
+        if let Some(PortableFaceOrigins::Parents(parents)) = self.origins()
+            && parents.len() != tile.triangles.len()
+        {
+            return Err(CookError::InvalidReference);
+        }
         let seams = self.seams();
         if seams
             .iter()
@@ -252,7 +309,8 @@ impl PortableNavTile {
 }
 
 pub(crate) fn valid_seam(key: PortableSeamKey, binding: &SeamBinding) -> bool {
-    key.1 == binding.seam.border
+    binding.seam.provenance != hodox::seam::SeamProvenance::None
+        && key.1 == binding.seam.border
         && binding.tile_a != binding.tile_b
         && binding.edge_a.1 < 3
         && binding.edge_b.1 < 3
@@ -270,7 +328,11 @@ impl PortableCheckpoint {
         if let Some(candidate) = &self.provisional {
             if candidate.provisional.is_some()
                 || candidate.meta.dimension != self.meta.dimension
-                || candidate.meta.bundle_digest != self.meta.bundle_digest
+                || candidate.meta.origin != self.meta.origin
+                || candidate
+                    .links
+                    .keys()
+                    .any(|id| id.0 < self.meta.next_link_id && !self.links.contains_key(id))
                 || candidate.meta.next_link_id < self.meta.next_link_id
                 || candidate.meta.next_group < self.meta.next_group
                 || candidate.meta.topology < self.meta.topology
@@ -291,16 +353,19 @@ impl PortableCheckpoint {
                 .get(id)
                 .is_some_and(|after| after.incarnation == prior.incarnation && after != prior)
         });
-        if self.meta.pose == next.meta.pose && (moved || self.meta.origin != next.meta.origin) {
+        if self.meta.pose == next.meta.pose && moved {
             return Err(CookError::NonCanonical);
         }
-        if self.meta.admission == next.meta.admission && !self.policies().eq(next.policies()) {
+        if self.meta.admission == next.meta.admission
+            && (!self.policies().eq(next.policies()) || self.area_overrides != next.area_overrides)
+        {
             return Err(CookError::NonCanonical);
         }
         // Obstacles outside resident surfaces can change the registry without
         // changing topology. Masks and pending work must still match exactly.
         if self.meta.topology == next.meta.topology
-            && (self.meta.connectivity_complete != next.meta.connectivity_complete
+            && (self.meta.next_group != next.meta.next_group
+                || self.meta.connectivity_complete != next.meta.connectivity_complete
                 || self.tiles != next.tiles
                 || self.seams != next.seams
                 || self.face_masks != next.face_masks
@@ -312,7 +377,7 @@ impl PortableCheckpoint {
                     .iter()
                     .map(|(id, i)| (id, i.incarnation))
                     .eq(next.islands.iter().map(|(id, i)| (id, i.incarnation)))
-                || !self.same_link_topology(next))
+                || !self.same_link_topology(next, moved))
         {
             return Err(CookError::NonCanonical);
         }
@@ -326,50 +391,13 @@ impl PortableCheckpoint {
         })
     }
 
-    fn same_link_topology(&self, next: &Self) -> bool {
-        if self.links.len() != next.links.len() {
-            return false;
-        }
-        let pose = |island: &PortableIsland| (island.translation, island.yaw_rad);
-        let island_moved = self.islands.iter().any(|(id, prior)| {
-            next.islands
-                .get(id)
-                .is_some_and(|after| pose(prior) != pose(after))
-        });
-        let moved = |face: SurfaceKey| {
-            self.islands.get(&face.island).map(pose) != next.islands.get(&face.island).map(pose)
-        };
-        for ((id, a), (other, b)) in self.links.iter().zip(&next.links) {
-            if id != other {
-                return false;
-            }
-            if a.binding == b.binding && a.dormant == b.dormant {
-                continue;
-            }
-            let (Some(old), Some(new)) = (&a.binding, &b.binding) else {
-                return false;
-            };
-            // Pose-only motion may resnap a world anchor or move a pinned
-            // endpoint. The runtime verifies the resulting snaps on restore.
-            if old.desc != new.desc || old.anchors != new.anchors {
-                return false;
-            }
-            // A dormant world anchor can lose a rejected snap candidate
-            // when an island outside both saved endpoint pairs moves away.
-            // WaitingForDestination records repeat the snapped departure.
-            let refresh = a.dormant
-                && island_moved
-                && if b.dormant {
-                    matches!(new.anchors[1], PortableAnchor::World(_))
-                        && new.faces[0] == new.faces[1]
-                        && new.points[0] == new.points[1]
-                        && new.local_points[0] == new.local_points[1]
-                } else {
-                    new.anchors
-                        .iter()
-                        .any(|anchor| matches!(anchor, PortableAnchor::World(_)))
-                };
-            if !refresh && !old.faces.into_iter().chain(new.faces).any(moved) {
+    fn same_link_topology(&self, next: &Self, moved: bool) -> bool {
+        // New closed slots need no topology revision. Motion can change even
+        // a world anchor whose old and new islands stayed in place.
+        for id in self.links.keys().chain(next.links.keys()) {
+            let a = self.links.get(id).and_then(|l| l.binding.as_ref());
+            let b = next.links.get(id).and_then(|l| l.binding.as_ref());
+            if a != b && (!moved || a.map(|l| l.desc) != b.map(|l| l.desc)) {
                 return false;
             }
         }
@@ -380,6 +408,24 @@ impl PortableCheckpoint {
         let dim = self.meta.dimension;
         if !matches!(dim, 2 | 3) || !point(self.meta.origin, dim) {
             return Err(CookError::NonCanonical);
+        }
+        if let ProductBinding::Empty { grid } = self.meta.binding {
+            grid.validate()?;
+            if !self.tiles.is_empty() || !self.seams.is_empty() || !self.area_overrides.is_empty() {
+                return Err(CookError::InvalidReference);
+            }
+        }
+        for (product, entries) in &self.area_overrides {
+            let tile = self
+                .tiles
+                .get(&product.tile_key())
+                .ok_or(CookError::InvalidReference)?;
+            if tile.product_epoch(product.variant).is_none() {
+                return Err(CookError::InvalidReference);
+            }
+            if entries.is_empty() || entries.windows(2).any(|w| w[0].0 >= w[1].0) {
+                return Err(CookError::NonCanonical);
+            }
         }
         if self.islands.get(&IslandId(0)) != Some(&PortableIsland::default())
             || self
@@ -394,7 +440,7 @@ impl PortableCheckpoint {
             return Err(CookError::InvalidReference);
         }
         for (&key, tile) in &self.tiles {
-            if !self.islands.contains_key(&key.0) || (key.0.0 != 0 && tile.overlay.is_some()) {
+            if !self.islands.contains_key(&key.0) {
                 return Err(CookError::InvalidReference);
             }
             tile.validate(dim, budget)?;
@@ -434,22 +480,30 @@ impl PortableCheckpoint {
             }
             link.validate(dim)?;
             if let Some(binding) = &link.binding {
-                for (anchor, face) in binding.anchors.into_iter().zip(binding.faces) {
-                    if (!link.dormant || matches!(anchor, PortableAnchor::IslandLocal { .. }))
-                        && (!self.tiles.contains_key(&face.tile_key())
-                            || self
-                                .islands
-                                .get(&face.island)
-                                .map(|island| island.incarnation)
-                                != Some(face.incarnation))
+                for anchor in [binding.desc.start, binding.desc.end] {
+                    if let PortableAnchor::IslandLocal { island, .. } = anchor
+                        && !self.islands.contains_key(&island)
+                    {
+                        return Err(CookError::InvalidReference);
+                    }
+                }
+                for face in binding.incident_faces.iter().flatten() {
+                    if !self.tiles.contains_key(&face.tile_key())
+                        || self.islands.get(&face.island).map(|i| i.incarnation)
+                            != Some(face.incarnation)
                     {
                         return Err(CookError::InvalidReference);
                     }
                 }
             }
         }
-        if self.obstacles.values().any(|obstacle| !obstacle.valid(dim)) {
-            return Err(CookError::InvalidGeometry);
+        for obstacle in self.obstacles.values() {
+            if !self.islands.contains_key(&obstacle.island) {
+                return Err(CookError::InvalidReference);
+            }
+            if !obstacle.valid(dim) {
+                return Err(CookError::InvalidGeometry);
+            }
         }
         for (key, faces) in &self.face_masks {
             if !self.dirty_queue.contains_key(key) || faces.is_empty() || !ordered(faces) {
@@ -471,7 +525,7 @@ impl PortableCheckpoint {
         )?;
         let mut waiting = BTreeSet::new();
         for (&key, work) in &self.dirty_queue {
-            if key.0.0 != 0
+            if work.footprints.iter().any(|o| o.island != key.0)
                 || !self.tiles.contains_key(&key)
                 || work.group.0 >= self.meta.next_group
             {
@@ -498,7 +552,7 @@ impl PortableCheckpoint {
         key: TileAddress,
         replacement: Option<&PortableReplacement>,
     ) -> Result<()> {
-        if let Some(PortableReplacement::Surface { tile, seams }) = replacement {
+        if let Some(PortableReplacement::Surface { tile, seams, .. }) = replacement {
             for fragment in seams {
                 let binding = self
                     .seams

@@ -1,16 +1,22 @@
 //! Feature-gated translation between portable roots and runtime worlds.
 //!
-//! Mount once at level load. Export against the same [`CookedBundle`] after
-//! publishing edits. Restore checks the bundle digest before binding logical
-//! products and mints fresh authority for the receiving branch.
-use crate::{CookError, CookedBundle, DVec3, TileKey, checkpoint::*, codec::Result};
+//! For a single installed asset, export and restore against the same [`CookedBundle`].
+//! For streaming, choose a [`RootProductSource`] for each captured root. Keep the
+//! returned bundles by stripped digest and pass the same [`BinaryBudget`] through
+//! decoding and restoration. Each restored world receives fresh branch authority.
+use crate::{
+    BinaryBudget, CookError, CookedBundle, DVec3, TileGridSpec, TileKey, checkpoint::*,
+    codec::Result,
+};
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use hodox::{
     IslandPose, IslandRecord, LogicalLink, LogicalTile, NavTile, NavWorld, NavWorldLogicalState,
     SurfacePoint, TilePackage, filter::OffMeshLinkPolicy, identity::*, seam::SeamProvenance,
 };
 
+mod budget;
 mod conversion;
+mod runtime;
 use conversion::*;
 pub(crate) use conversion::{Winding, cooked_nav_tile};
 
@@ -66,7 +72,6 @@ fn mount<V: SurfacePoint, const D: usize>(bundle: &CookedBundle<D>) -> Result<Na
                     LogicalLink {
                         policy: OffMeshLinkPolicy::Closed,
                         binding: None,
-                        dormant: false,
                     },
                 )
             })
@@ -81,15 +86,50 @@ fn mount<V: SurfacePoint, const D: usize>(bundle: &CookedBundle<D>) -> Result<Na
     Ok(world)
 }
 
-fn export<V: SurfacePoint, const D: usize>(
+/// Explicit choice of product source for a single world root.
+#[derive(Clone, Copy, Debug)]
+pub enum RootProductSource<'a, const D: usize> {
+    /// Capture a root with no mounted surfaces.
+    Empty {
+        /// Grid retained for later streaming.
+        grid: TileGridSpec,
+    },
+    /// Verify the immutable products against an installed asset.
+    Installed(&'a CookedBundle<D>),
+    /// Assemble indexed runtime products with verifiable source witnesses.
+    /// Original vertex indices identify runtime vertices. Sliced products requiring
+    /// discarded cut-vertex lineage must use [`Self::Installed`].
+    Runtime {
+        /// Grid containing all mounted vertices.
+        grid: TileGridSpec,
+    },
+}
+/// Choose whether to persist a pending streaming decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureScope {
+    /// Only the cancellation root. Any candidate source is ignored.
+    Committed,
+    /// Include the pending candidate, requiring a matching source when present.
+    Full,
+}
+/// Portable roots and their deduplicated immutable assets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortableCapture<const D: usize> {
+    /// Validated logical state.
+    pub checkpoint: PortableCheckpoint,
+    /// Assets indexed by stripped HODXBN digest.
+    pub bundles: BTreeMap<[u8; 32], Arc<CookedBundle<D>>>,
+}
+
+fn export_root<V: SurfacePoint, const D: usize>(
     state: NavWorldLogicalState<V>,
-    bundle: &CookedBundle<D>,
-    bundle_digest: [u8; 32],
+    bundle: Option<&CookedBundle<D>>,
+    binding: ProductBinding,
 ) -> Result<PortableCheckpoint> {
-    Ok(PortableCheckpoint {
+    let checkpoint = PortableCheckpoint {
         meta: WorldMetadata {
             dimension: D as u8,
-            bundle_digest,
+            binding,
             origin: xyz(state.origin),
             topology: state.topology,
             pose: state.pose,
@@ -117,7 +157,12 @@ fn export<V: SurfacePoint, const D: usize>(
         tiles: state
             .tiles
             .into_iter()
-            .map(|(key, tile)| Ok((key, export_tile(key, &tile, bundle)?)))
+            .map(|(key, tile)| {
+                Ok((
+                    key,
+                    export_tile(key, &tile, bundle.ok_or(CookError::InvalidReference)?)?,
+                ))
+            })
             .collect::<Result<_>>()?,
         seams: state.seams,
         links: state
@@ -128,7 +173,6 @@ fn export<V: SurfacePoint, const D: usize>(
                     id,
                     PortableLink {
                         policy: link.policy,
-                        dormant: link.dormant,
                         binding: link.binding.map(export_link),
                     },
                 )
@@ -161,10 +205,77 @@ fn export<V: SurfacePoint, const D: usize>(
                 )
             })
             .collect(),
-        provisional: state
-            .provisional
-            .map(|candidate| export(*candidate, bundle, bundle_digest).map(Box::new))
-            .transpose()?,
+        provisional: None,
+        area_overrides: state
+            .area_overrides
+            .into_iter()
+            .map(|(key, entries)| (key, entries.to_vec()))
+            .collect(),
+    };
+    if let Some(bundle) = bundle {
+        verify_seams(&checkpoint, bundle)?;
+    }
+    Ok(checkpoint)
+}
+
+fn capture_root<V: SurfacePoint, const D: usize>(
+    state: NavWorldLogicalState<V>,
+    source: RootProductSource<'_, D>,
+    bundles: &mut BTreeMap<[u8; 32], Arc<CookedBundle<D>>>,
+) -> Result<PortableCheckpoint> {
+    let (digest, bundle) = match source {
+        RootProductSource::Empty { grid } => {
+            return export_root::<V, D>(state, None, ProductBinding::Empty { grid });
+        }
+        RootProductSource::Installed(asset) => {
+            let digest = asset.digest()?;
+            (
+                digest,
+                bundles
+                    .entry(digest)
+                    .or_insert_with(|| Arc::new(asset.clone())),
+            )
+        }
+        RootProductSource::Runtime { grid } => {
+            let asset = runtime::assemble(&state, grid)?;
+            let digest = asset.digest().map_err(|e| {
+                if e == CookError::InvalidSeam {
+                    CookError::MissingProvenance
+                } else {
+                    e
+                }
+            })?;
+            (
+                digest,
+                bundles.entry(digest).or_insert_with(|| Arc::new(asset)),
+            )
+        }
+    };
+    export_root(state, Some(bundle), ProductBinding::Bundle { digest })
+}
+fn capture<V: SurfacePoint, const D: usize>(
+    world: &NavWorld<V>,
+    committed: RootProductSource<'_, D>,
+    provisional: Option<RootProductSource<'_, D>>,
+    scope: CaptureScope,
+) -> Result<PortableCapture<D>> {
+    let mut state = world.logical_state();
+    let candidate = state.provisional.take();
+    let mut bundles = BTreeMap::new();
+    let mut checkpoint = capture_root(state, committed, &mut bundles)?;
+    if scope == CaptureScope::Full {
+        checkpoint.provisional = match (candidate, provisional) {
+            (Some(after), Some(source)) => {
+                Some(Box::new(capture_root(*after, source, &mut bundles)?))
+            }
+            (None, None) => None,
+            _ => return Err(CookError::InvalidReference),
+        };
+    }
+    checkpoint.validate()?;
+    Ok(PortableCapture {
+        checkpoint,
+        bundles,
     })
 }
 
@@ -175,7 +286,7 @@ fn export_tile<V: SurfacePoint, const D: usize>(
 ) -> Result<PortableTileState> {
     let mut epoch = TileEpoch(0);
     let mut package_epochs = BTreeMap::new();
-    let mut variant_overrides = BTreeMap::new();
+    let mut variant_edge_clearance = BTreeMap::new();
     for (id, product) in core::iter::once((TileVariantId(0), &tile.package.base)).chain(
         tile.package
             .variants
@@ -204,8 +315,8 @@ fn export_tile<V: SurfacePoint, const D: usize>(
         {
             return Err(CookError::InvalidReference);
         }
-        if !product.overrides().is_empty() {
-            variant_overrides.insert(id, product.overrides().clone());
+        if !product.edge_clearance_overrides().is_empty() {
+            variant_edge_clearance.insert(id, product.edge_clearance_overrides().clone());
         }
         if id == tile.variant {
             epoch = product.epoch();
@@ -218,7 +329,7 @@ fn export_tile<V: SurfacePoint, const D: usize>(
         epoch,
         owner: tile.package.owner,
         package_epochs,
-        variant_overrides,
+        variant_edge_clearance,
         overlay: tile.overlay.as_ref().map(export_replacement),
     })
 }
@@ -255,12 +366,8 @@ fn bind_tile<V: SurfacePoint>(
         .transpose()?;
     let bind = |id| -> Result<Arc<NavTile<V>>> {
         let source = package.select(id).ok_or(CookError::InvalidReference)?;
-        let epoch = if id == state.variant {
-            state.epoch
-        } else {
-            state.package_epochs.get(&id).copied().unwrap_or_default()
-        };
-        let edges = state.variant_overrides.get(&id);
+        let epoch = state.product_epoch(id).ok_or(CookError::InvalidReference)?;
+        let edges = state.variant_edge_clearance.get(&id);
         if source.epoch() == epoch && edges.is_none() {
             return Ok(source.clone());
         }
@@ -334,7 +441,6 @@ fn bind_root<V: SurfacePoint>(
                     id,
                     LogicalLink {
                         policy: link.policy,
-                        dormant: link.dormant,
                         binding: link.binding.as_ref().map(import_link::<V>),
                     },
                 )
@@ -343,8 +449,8 @@ fn bind_root<V: SurfacePoint>(
         obstacles: checkpoint
             .obstacles
             .iter()
-            .map(|(&id, &obstacle)| (id, import_obstacle(obstacle)))
-            .collect(),
+            .map(|(&id, obstacle)| Ok((id, import_obstacle(obstacle)?)))
+            .collect::<Result<_>>()?,
         face_masks: checkpoint
             .face_masks
             .iter()
@@ -356,68 +462,92 @@ fn bind_root<V: SurfacePoint>(
             .iter()
             .map(|(&key, work)| Ok((key, import_work(work)?)))
             .collect::<Result<_>>()?,
-        provisional: checkpoint
-            .provisional
-            .as_ref()
-            .map(|candidate| bind_root(candidate, packages).map(Box::new))
-            .transpose()?,
+        provisional: None,
+        area_overrides: checkpoint
+            .area_overrides
+            .iter()
+            .map(|(&key, entries)| (key, Arc::from(entries.as_slice())))
+            .collect(),
     })
 }
 
-fn verify_seams<const D: usize>(
-    checkpoint: &PortableCheckpoint,
-    bundle: &CookedBundle<D>,
-) -> Result<()> {
-    for root in core::iter::once(checkpoint).chain(checkpoint.provisional.as_deref()) {
-        for (&(island, border), binding) in &root.seams {
-            match binding.seam.provenance {
-                SeamProvenance::ExplicitBorderContract(_) => continue,
-                SeamProvenance::None => return Err(CookError::InvalidReference),
-                SeamProvenance::SharedSourceEdge(_) | SeamProvenance::ContinuousSourceFace(_) => {}
-            }
-            let source = bundle
-                .seams
-                .get(&border)
-                .ok_or(CookError::InvalidReference)?;
-            // Root validation already established both tile references.
-            let selected = |coord| TileKey {
+fn verify_seams<const D: usize>(root: &PortableCheckpoint, bundle: &CookedBundle<D>) -> Result<()> {
+    for (&(island, border), binding) in &root.seams {
+        match binding.seam.provenance {
+            SeamProvenance::ExplicitBorderContract(_) => continue,
+            SeamProvenance::None => return Err(CookError::InvalidReference),
+            SeamProvenance::SharedSourceEdge(_) | SeamProvenance::ContinuousSourceFace(_) => {}
+        }
+        let source = bundle
+            .seams
+            .get(&border)
+            .ok_or(CookError::InvalidReference)?;
+        let selected = |coord| -> Result<TileKey> {
+            Ok(TileKey {
                 island,
                 coord,
-                variant: root.tiles[&(island, coord)].variant,
-            };
-            if source.tile_a != selected(binding.tile_a)
-                || source.tile_b != selected(binding.tile_b)
-                || source.edge_a != binding.edge_a
-                || source.edge_b != binding.edge_b
-                || source.seam != binding.seam
-            {
-                return Err(CookError::InvalidReference);
-            }
+                variant: root
+                    .tiles
+                    .get(&(island, coord))
+                    .ok_or(CookError::InvalidReference)?
+                    .variant,
+            })
+        };
+        if source.tile_a != selected(binding.tile_a)?
+            || source.tile_b != selected(binding.tile_b)?
+            || source.edge_a != binding.edge_a
+            || source.edge_b != binding.edge_b
+            || source.seam != binding.seam
+        {
+            return Err(CookError::InvalidReference);
         }
     }
     Ok(())
 }
 
-fn restore<V: SurfacePoint, const D: usize>(
+fn restore<'a, V: SurfacePoint, const D: usize>(
     checkpoint: &PortableCheckpoint,
-    bundle: &CookedBundle<D>,
+    resolve: impl Fn(&[u8; 32]) -> Option<&'a CookedBundle<D>>,
+    mut budget: Option<&mut BinaryBudget>,
 ) -> Result<NavWorld<V>> {
-    checkpoint.validate()?;
+    checkpoint.validate_budgeted(budget.as_deref_mut())?;
     if usize::from(checkpoint.meta.dimension) != D {
         return Err(CookError::InvalidReference);
     }
-    if checkpoint.meta.bundle_digest != bundle.digest()? {
-        return Err(CookError::BundleDigestMismatch);
-    }
-    verify_seams(checkpoint, bundle)?;
-    let packages = packages(bundle)?;
-    Ok(NavWorld::from_logical_state(bind_root(
-        checkpoint, &packages,
-    )?)?)
+    let mut bind = |root: &PortableCheckpoint| {
+        let asset = match root.meta.binding {
+            ProductBinding::Empty { .. } => None,
+            ProductBinding::Bundle { digest } => Some((
+                digest,
+                resolve(&digest).ok_or(CookError::BundleDigestMismatch)?,
+            )),
+        };
+        if let Some(budget) = budget.as_deref_mut() {
+            budget::charge_root::<V, D>(budget, root, asset.map(|(_, bundle)| bundle))?;
+        }
+        let products = if let Some((digest, bundle)) = asset {
+            if digest != bundle.digest()? {
+                return Err(CookError::BundleDigestMismatch);
+            }
+            verify_seams(root, bundle)?;
+            packages(bundle)?
+        } else {
+            BTreeMap::new()
+        };
+        bind_root(root, &products)
+    };
+    let mut state = bind(checkpoint)?;
+    state.provisional = checkpoint
+        .provisional
+        .as_deref()
+        .map(bind)
+        .transpose()?
+        .map(Box::new);
+    Ok(NavWorld::from_logical_state(state)?)
 }
 
 macro_rules! dimension {
-    ($feat:literal, $dim:literal, $mount:ident, $export:ident, $restore:ident, $world:ty) => {
+    ($feat:literal, $dim:literal, $mount:ident, $export:ident, $restore:ident, $capture:ident, $portable:ident, $world:ty) => {
         /// Mount base selections, alternative packages, matching seams and authored links.
         #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
         pub fn $mount(bundle: &CookedBundle<$dim>) -> Result<$world> {
@@ -426,9 +556,16 @@ macro_rules! dimension {
         /// Verify every mounted product and source seam against the bundle before capture.
         #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
         pub fn $export(world: &$world, bundle: &CookedBundle<$dim>) -> Result<PortableCheckpoint> {
-            let checkpoint = export(world.logical_state(), bundle, bundle.digest()?)?;
+            let binding = ProductBinding::Bundle {
+                digest: bundle.digest()?,
+            };
+            let mut state = world.logical_state();
+            let after = state.provisional.take();
+            let mut checkpoint = export_root(state, Some(bundle), binding)?;
+            checkpoint.provisional = after
+                .map(|root| export_root(*root, Some(bundle), binding).map(Box::new))
+                .transpose()?;
             checkpoint.validate()?;
-            verify_seams(&checkpoint, bundle)?;
             Ok(checkpoint)
         }
         /// Restore with fresh branch-local publication and decision authority.
@@ -437,7 +574,36 @@ macro_rules! dimension {
             checkpoint: &PortableCheckpoint,
             bundle: &CookedBundle<$dim>,
         ) -> Result<$world> {
-            restore(checkpoint, bundle)
+            if core::iter::once(checkpoint)
+                .chain(checkpoint.provisional.as_deref())
+                .any(|root| !matches!(root.meta.binding, ProductBinding::Bundle { .. }))
+            {
+                return Err(CookError::BundleDigestMismatch);
+            }
+            restore(checkpoint, |_| Some(bundle), None)
+        }
+        /// Capture the chosen roots and deduplicate their stripped bundle identities.
+        #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
+        pub fn $capture(
+            world: &$world,
+            committed: RootProductSource<'_, $dim>,
+            provisional: Option<RootProductSource<'_, $dim>>,
+            scope: CaptureScope,
+        ) -> Result<PortableCapture<$dim>> {
+            capture(world, committed, provisional, scope)
+        }
+        /// Verify asset identities and reconstruct each root against the shared stream budget.
+        #[cfg_attr(docsrs, doc(cfg(feature = $feat)))]
+        pub fn $portable(
+            checkpoint: &PortableCheckpoint,
+            bundles: &BTreeMap<[u8; 32], Arc<CookedBundle<$dim>>>,
+            budget: &mut BinaryBudget,
+        ) -> Result<$world> {
+            restore(
+                checkpoint,
+                |digest| bundles.get(digest).map(Arc::as_ref),
+                Some(budget),
+            )
         }
     };
 }
@@ -448,6 +614,8 @@ dimension!(
     mount_bundle_2d,
     export_checkpoint_2d,
     restore_checkpoint_2d,
+    capture_portable_2d,
+    restore_portable_2d,
     hodox::NavWorld2d
 );
 #[cfg(feature = "3d")]
@@ -457,5 +625,7 @@ dimension!(
     mount_bundle_3d,
     export_checkpoint_3d,
     restore_checkpoint_3d,
+    capture_portable_3d,
+    restore_portable_3d,
     hodox::NavWorld3d
 );

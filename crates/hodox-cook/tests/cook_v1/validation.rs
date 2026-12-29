@@ -4,8 +4,9 @@ use super::*;
 fn isolated_seam_mask_clearance_and_staged_geometry_diffs() {
     let mut a = state();
     a.provisional = None;
-    a.dirty_queue.get_mut(&TILE).unwrap().staged =
-        Some(PortableReplacement::Inherited(PortableNavTile {
+    a.dirty_queue.get_mut(&TILE).unwrap().staged = Some(PortableReplacement::Inherited {
+        origins: PortableFaceOrigins::Identity,
+        tile: PortableNavTile {
             vertices: vec![[0.; 3], [1., 0., 0.], [0., 0., 1.]],
             triangles: vec![[0, 1, 2]],
             areas: vec![area(0)],
@@ -16,7 +17,8 @@ fn isolated_seam_mask_clearance_and_staged_geometry_diffs() {
             wall_clearance: WallClearanceConvention::SolidBoundary,
             edge_clearance: BTreeMap::new(),
             epoch: TileEpoch(0),
-        }));
+        },
+    });
     let check = |b: PortableCheckpoint, section, path, kind| {
         let diff = diff_checkpoints(&a, &b);
         assert_eq!(diff.0.len(), 1);
@@ -45,15 +47,19 @@ fn isolated_seam_mask_clearance_and_staged_geometry_diffs() {
         DiffKind::MissingRight,
     );
     let mut b = a.clone();
-    b.tiles.get_mut(&TILE).unwrap().variant_overrides.clear();
+    b.tiles
+        .get_mut(&TILE)
+        .unwrap()
+        .variant_edge_clearance
+        .clear();
     check(
         b,
         "TILES",
-        "[(IslandId(0), TileCoord(0, 0))].variant_overrides[TileVariantId(0)][(0, 2)]",
+        "[(IslandId(0), TileCoord(0, 0))].variant_edge_clearance[TileVariantId(0)][(0, 2)]",
         DiffKind::MissingRight,
     );
     let mut b = a.clone();
-    let Some(PortableReplacement::Inherited(tile)) =
+    let Some(PortableReplacement::Inherited { tile, .. }) =
         &mut b.dirty_queue.get_mut(&TILE).unwrap().staged
     else {
         unreachable!()
@@ -76,7 +82,8 @@ fn reject_successor(prior: &PortableCheckpoint, change: impl FnOnce(&mut Portabl
     let after = root.provisional.as_mut().unwrap();
     change(after);
     let encoded = after.encode().unwrap();
-    bytes[start..].copy_from_slice(&encoded[section(&encoded, 1)..]);
+    let end = section(&bytes, 12);
+    bytes[start..end].copy_from_slice(&encoded[section(&encoded, 1)..]);
     assert_eq!(root.validate(), Err(CookError::NonCanonical));
     assert_eq!(
         PortableCheckpoint::decode(&bytes),
@@ -117,16 +124,24 @@ fn candidate_revisions_and_allocators_are_monotonic() {
     });
     reject_successor(&root, |c| {
         c.meta.pose.0 += 1;
-        c.islands.get_mut(&IslandId(1)).unwrap().translation[0] += 1.;
-        // Neither endpoint is on the moving island.
-        c.links.get_mut(&LINK).unwrap().dormant = true;
+        c.meta.origin[0] += 1.;
+    });
+    reject_successor(&root, |c| c.meta.next_group += 1);
+    reject_successor(&root, |c| {
+        c.links
+            .get_mut(&LINK)
+            .unwrap()
+            .binding
+            .as_mut()
+            .unwrap()
+            .points[0][0] += 1.;
     });
     let after = root.provisional.as_mut().unwrap();
     after.links.get_mut(&LINK).unwrap().policy = OffMeshLinkPolicy::Closed;
     after.meta.admission.0 += 1;
     after.meta.next_group += 1;
     after.meta.next_link_id += 1;
-    after.meta.origin[0] += 1.;
+    after.meta.topology.0 += 1;
     after.meta.pose.0 += 1;
     assert_eq!(
         PortableCheckpoint::decode(&root.encode().unwrap()).unwrap(),
@@ -139,7 +154,11 @@ fn override_maps_are_canonical_and_charged_in_both_protocols() {
     let mut target = state();
     target.provisional = None;
     let mut base = target.clone();
-    base.tiles.get_mut(&TILE).unwrap().variant_overrides.clear();
+    base.tiles
+        .get_mut(&TILE)
+        .unwrap()
+        .variant_edge_clearance
+        .clear();
     let empty = PortableCheckpoint::default();
     let storage = |cp: &PortableCheckpoint| {
         let mut budget = BinaryBudget::default();
@@ -176,7 +195,7 @@ fn override_maps_are_canonical_and_charged_in_both_protocols() {
         bad.tiles
             .get_mut(&TILE)
             .unwrap()
-            .variant_overrides
+            .variant_edge_clearance
             .insert(TileVariantId(id), map);
         assert_eq!(bad.encode(), Err(error));
         assert_eq!(compute_delta(&base, &bad).encode(), Err(error));
@@ -190,7 +209,7 @@ fn invalid_override_keys_and_labels_fail_during_decode() {
     root.tiles
         .get_mut(&TILE)
         .unwrap()
-        .variant_overrides
+        .variant_edge_clearance
         .get_mut(&TileVariantId(0))
         .unwrap()
         .insert((1, 0), WallClearanceConvention::ErodedAgentCenter);
@@ -227,11 +246,12 @@ fn dual_roots_keep_independent_monotonic_group_counters() {
     root.meta.next_group = 4;
     let prior = root.meta;
     root.provisional.as_mut().unwrap().meta.next_group = prior.next_group + 2;
+    root.provisional.as_mut().unwrap().meta.topology.0 += 1;
     let decoded = PortableCheckpoint::decode(&root.encode().unwrap()).unwrap();
     assert_eq!(decoded, root);
     assert_eq!(decoded.meta, prior);
     let after = decoded.provisional.as_ref().unwrap();
-    assert_eq!(after.meta.topology, prior.topology);
+    assert!(after.meta.topology > prior.topology);
     assert_eq!(after.meta.next_group, prior.next_group + 2);
     reject_successor(&root, |c| c.meta.next_group = prior.next_group - 1);
 }

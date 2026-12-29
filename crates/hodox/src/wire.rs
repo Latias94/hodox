@@ -1,12 +1,10 @@
-//! HODX v1 framing. A frame has six magic bytes, a little-endian u16 version,
+//! HODX framing. A frame has six magic bytes, a little-endian u16 version,
 //! a little-endian u64 payload length, then exactly that many payload bytes.
 //!
 //! Decode one exact frame with [`EnvelopeHeader::decode_frame`]. Share a
 //! [`BinaryBudget`] across the stream, including nested collections. The
 //! `hodox-cook` crate validates the typed payload for each [`WireProtocol`].
 
-/// Canonical protocol version.
-pub const WIRE_VERSION: u16 = 1;
 /// Distinct portable representations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireProtocol {
@@ -19,6 +17,14 @@ pub enum WireProtocol {
 }
 
 impl WireProtocol {
+    /// Supported payload version for this protocol.
+    pub const fn version(self) -> u16 {
+        match self {
+            Self::Bundle => 1,
+            Self::Checkpoint | Self::Delta => 2,
+        }
+    }
+
     /// Six-byte wire identifier.
     pub const fn magic(self) -> [u8; 6] {
         match self {
@@ -95,7 +101,7 @@ pub enum WireError {
     TrailingBytes,
 }
 
-/// Canonical header for one v1 frame.
+/// Canonical header for one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvelopeHeader {
     /// Payload schema.
@@ -105,13 +111,13 @@ pub struct EnvelopeHeader {
 }
 
 impl EnvelopeHeader {
-    /// Fixed v1 header size.
+    /// Fixed header size.
     pub const LEN: usize = 16;
     /// Encode the header without allocating.
     pub fn encode(self) -> [u8; Self::LEN] {
         let mut bytes = [0; Self::LEN];
         bytes[..6].copy_from_slice(&self.protocol.magic());
-        bytes[6..8].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+        bytes[6..8].copy_from_slice(&self.protocol.version().to_le_bytes());
         bytes[8..].copy_from_slice(&self.payload_len.to_le_bytes());
         bytes
     }
@@ -125,7 +131,7 @@ impl EnvelopeHeader {
             b"HODXDL" => WireProtocol::Delta,
             _ => return Err(WireError::InvalidMagic),
         };
-        if h[6..8] != WIRE_VERSION.to_le_bytes() {
+        if h[6..8] != protocol.version().to_le_bytes() {
             return Err(WireError::UnsupportedVersion);
         }
         let mut len = [0; 8];
