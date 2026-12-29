@@ -14,19 +14,9 @@ impl TiledBaker3d {
         limits: Limits,
     ) -> Result<Option<(TileInput, Config, RasterFrame)>, BakeError> {
         let mut c = self.config.clone();
-        // Every padded plane uses its owning tile's arithmetic, even when
-        // reached from a different tile or a negative coordinate.
         let planes: [Vec<f64>; 2] = core::array::from_fn(|axis| {
-            let n = i64::from(c.tile_size);
-            let tile = i64::from([coord.0, coord.1][axis]);
-            (0..=c.width)
-                .map(|i| {
-                    let j = i64::from(i) - i64::from(c.border_size);
-                    self.grid.origin[axis]
-                        + (tile + j.div_euclid(n)) as f64 * self.grid.tile_size
-                        + j.rem_euclid(n) as f64 * self.cell_size()
-                })
-                .collect()
+            let tile = [coord.0, coord.1][axis];
+            (0..=c.width).map(|i| self.plane(axis, tile, i)).collect()
         });
         if planes.iter().any(|p| {
             p.windows(2)
@@ -39,7 +29,8 @@ impl TiledBaker3d {
         let mut ids = Vec::new();
         self.index.visit(min, max, |i| ids.push(i as usize));
         if !ids.iter().any(|&i| {
-            self.mesh.area_types[i].is_walkable() && source::overlaps(self.points(i), limits)
+            let face = &self.mesh.faces[i];
+            face.area.is_walkable() && source::overlaps(self.mesh.points(face), limits)
         }) {
             return Ok(None);
         }
@@ -50,7 +41,8 @@ impl TiledBaker3d {
         let mut row = Vec::with_capacity(5);
         let mut polygon = Vec::with_capacity(7);
         for id in ids {
-            let tri = self.points(id);
+            let face = &self.mesh.faces[id];
+            let tri = self.mesh.points(face);
             clip(&tri, 2, min[1], max[1], &mut row);
             clip(&row, 0, min[0], max[0], &mut polygon);
             if polygon.len() < 3 {
@@ -60,7 +52,7 @@ impl TiledBaker3d {
                 low = low.min(p[1]);
                 high = high.max(p[1]);
             }
-            faces.push((tri, self.mesh.area_types[id]));
+            faces.push((tri, face.area));
         }
         if faces.is_empty() {
             return Ok(None);
@@ -192,11 +184,14 @@ fn insert(field: &mut Heightfield, column: usize, mut span: Span, climb: u16) {
         }
         let old = spans.remove(key).unwrap();
         link = old.next;
+        // Compare the original tops before merging the solid interval.
+        if span.max.abs_diff(old.max) <= climb {
+            span.area.0 = span.area.0.max(old.area.0);
+        } else if old.max > span.max {
+            span.area = old.area;
+        }
         span.min = span.min.min(old.min);
         span.max = span.max.max(old.max);
-        if span.max - old.max <= climb {
-            span.area.0 = span.area.0.max(old.area.0);
-        }
     }
     span.next = link;
     let key = Some(spans.insert(span));

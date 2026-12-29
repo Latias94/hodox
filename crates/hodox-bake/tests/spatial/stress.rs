@@ -60,7 +60,7 @@ fn rerecast_64_exposed_faces_form_a_hole_inside_one_tile() {
 fn check_pillar(room: &RawSurface3d, s: &Bake3dSettings, grid: TileGridSpec) {
     for bake in [bake_trimesh_3d_to_bundle, bake_tiled_3d_to_bundle] {
         let bundle = bake(room, s, grid).unwrap();
-        let world = mount!(NavWorld3d, bundle);
+        let world = mount_bundle_3d(&bundle).unwrap();
         let view = world.view();
         let query = view.query();
         let at = |p| query.nearest_surface(p, P::ZERO, filter(s.profile));
@@ -71,7 +71,7 @@ fn check_pillar(room: &RawSurface3d, s: &Bake3dSettings, grid: TileGridSpec) {
         assert!(at(P::new(6., 0., 10.5)).is_some());
         assert!(at(P::new(6., 0., 6.)).is_none());
         let out = route(&world, s.profile, start, end);
-        assert!(out.corridor.tiles().count() > 1);
+        assert!(out.corridor.tile_keys().count() > 1);
         let mut prev = start;
         for step in out.steps {
             let NavPathStep::Surface(p) = step else {
@@ -147,14 +147,14 @@ fn rerecast_29_large_coordinates_require_local_rasterization() {
         BakeError::InvalidSettings
     );
     let bundle = bake_tiled_3d_to_bundle(&input, &s, grid).unwrap();
-    let world = mount!(NavWorld3d, bundle);
+    let world = mount_bundle_3d(&bundle).unwrap();
     let out = route(
         &world,
         s.profile,
         P::new(offset, 0., offset),
         P::new(offset + 9., 0., offset + 9.),
     );
-    assert!(out.corridor.tiles().count() > 1);
+    assert!(out.corridor.tile_keys().count() > 1);
 }
 
 fn strip(x: f32, end: f32, y: f32) -> [[[f32; 3]; 3]; 2] {
@@ -241,7 +241,7 @@ fn recast_626_780_low_ceiling_overhang_blocks_low_clearance_and_keeps_headroom()
                     .collect(),
                 areas: None,
             };
-            let world = mount!(NavWorld3d, bake(&soup, &s, grid(6.)).unwrap());
+            let world = mount_bundle_3d(&bake(&soup, &s, grid(6.)).unwrap()).unwrap();
             check_crossing(&world, &s, open);
         }
     }
@@ -267,7 +267,7 @@ fn recast_650_zero_detail_sample_dist_and_degenerate_art_triangles() {
             bundle.encode().unwrap(),
             bake(&clean, &s, grid(6.)).unwrap().encode().unwrap()
         );
-        check_crossing(&mount!(NavWorld3d, bundle), &s, true);
+        check_crossing(&mount_bundle_3d(&bundle).unwrap(), &s, true);
     }
 }
 
@@ -306,10 +306,8 @@ fn rerecast_77_tiled_flush_borders_micro_gap_and_thin_wall() {
             if blocked {
                 soup.triangles.extend(wall(3.));
             }
-            let world = mount!(
-                NavWorld3d,
-                bake_tiled_3d_to_bundle(&soup, &s, grid(6.)).unwrap()
-            );
+            let world =
+                mount_bundle_3d(&bake_tiled_3d_to_bundle(&soup, &s, grid(6.)).unwrap()).unwrap();
             check_crossing(&world, &s, !blocked);
             for x in [2., 10.] {
                 let [a, b] = [2., 10.].map(|z| P::new(x, 0., z));

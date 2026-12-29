@@ -1,6 +1,6 @@
 //! Voxelization and detail extraction shared by whole-world and tiled builds.
 use crate::*;
-use hodox_cook::{CookedBundle3d, RawMesh3d, orient_2d, walkable_3d};
+use hodox_cook::{CookedBundle3d, RawMesh3d, hodox::spatial::Aabb, orient_2d, walkable_3d};
 use rerecast::{AreaType, CompactHeightfield, Config, DetailNavmesh, HeightfieldBuilder, TriMesh};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -118,22 +118,37 @@ impl Bake3dSettings {
         {
             return Err(BakeError::InvalidSettings);
         }
-        let (tile_size, cell_size) = if let Some(g) = grid {
+        let (tile_size, spacing) = if let Some(g) = grid {
             let n = (g.tile_size / f64::from(self.cell_size)).round();
             if !g.origin.into_iter().all(f64::is_finite) || !(1.0..=32767.0).contains(&n) {
                 return Err(BakeError::InvalidSettings);
             }
-            (n as u16, (g.tile_size / n) as f32)
+            (n as u16, g.tile_size / n)
         } else {
-            (0, self.cell_size)
+            (0, f64::from(self.cell_size))
         };
+        let cell_size = spacing as f32;
         let cell_height = self.cell_height;
+        let vertical = f64::from(cell_height);
         let p = self.profile;
-        let height = (p.height() as f32 / cell_height).ceil();
-        let climb = (p.max_climb() as f32 / cell_height).floor();
+        // Division can round a value just across a threshold to an integer.
+        // Check the represented clearance before narrowing to Recast units.
+        let clearance = |distance: f64, step: f64| {
+            let cells = (distance / step).ceil();
+            if cells * step < distance {
+                cells + 1.
+            } else {
+                cells
+            }
+        };
+        let height = clearance(p.height(), vertical);
+        let mut climb = (p.max_climb() / vertical).floor();
+        if climb * vertical > p.max_climb() {
+            climb -= 1.;
+        }
         let radius = match self.wall_clearance {
             WallClearanceConvention::SolidBoundary => 0.,
-            WallClearanceConvention::ErodedAgentCenter => (p.radius() as f32 / cell_size).ceil(),
+            WallClearanceConvention::ErodedAgentCenter => clearance(p.radius(), spacing),
         };
         let dist = if self.detail_sample_dist < 0.9 {
             0.
@@ -195,30 +210,47 @@ pub(crate) fn encode_area(area: NavAreaId) -> AreaType {
     AreaType(1 + area.index() as u8)
 }
 
+#[derive(Debug)]
+pub(crate) struct PreparedMesh {
+    pub vertices: Vec<[f64; 3]>,
+    pub faces: Vec<PreparedFace>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PreparedFace {
+    pub indices: [u32; 3],
+    pub tag: NavAreaId,
+    pub area: AreaType,
+}
+
+impl PreparedMesh {
+    pub fn points(&self, face: &PreparedFace) -> [[f64; 3]; 3] {
+        face.indices.map(|i| self.vertices[i as usize])
+    }
+}
+
 /// Normalize input order once. Keep indexed vertices shared across faces and
 /// retain the source tags even for faces excluded by winding or slope.
 pub(crate) fn prepare(
     input: IndexedSurface3d,
     settings: &Bake3dSettings,
-    c: &Config,
-) -> Result<(TriMesh, Vec<NavAreaId>), BakeError> {
+) -> Result<PreparedMesh, BakeError> {
     let n = input.triangles.len();
-    if input.areas.as_ref().is_some_and(|a| a.len() != n)
-        || input.vertices.len() > u32::MAX as usize
-        || !input.vertices.iter().flatten().all(|x| x.is_finite())
-    {
+    let mut vertices = input.vertices;
+    if input.areas.as_ref().is_some_and(|a| a.len() != n) || vertices.len() > u32::MAX as usize {
         return Err(BakeError::InvalidSurface);
     }
-    let mut mesh = TriMesh::default();
-    for p in input.vertices {
-        mesh.vertices
-            .push(p.map(|x| if x == 0. { 0. } else { x }).into());
+    for x in vertices.iter_mut().flatten() {
+        if !x.is_finite() {
+            return Err(BakeError::InvalidSurface);
+        }
+        *x = zero(*x);
     }
-    let point = |i: u32| mesh.vertices[i as usize].to_array().map(f64::from);
+    let point = |i: u32| vertices[i as usize];
     let compare = |a: &u32, b: &u32| point(*a).partial_cmp(&point(*b)).unwrap();
     let mut faces = Vec::with_capacity(n);
     for (i, mut tri) in input.triangles.into_iter().enumerate() {
-        if tri.iter().any(|&v| v as usize >= mesh.vertices.len()) {
+        if tri.iter().any(|&v| v as usize >= vertices.len()) {
             return Err(BakeError::InvalidSurface);
         }
         match settings.face_sidedness {
@@ -254,31 +286,22 @@ pub(crate) fn prepare(
     };
     faces.sort_unstable_by(order);
     faces.dedup_by(|a, b| order(a, b).is_eq());
-    for &(tri, _) in &faces {
-        mesh.indices.push(tri.into());
-    }
-    mesh.area_types.resize(faces.len(), AreaType::NOT_WALKABLE);
-    if settings.face_sidedness == FaceSidedness::UpwardOnly {
-        mesh.mark_walkable_triangles(c.walkable_slope_angle);
-    }
-    let point = |i: u32| mesh.vertices[i as usize].to_array().map(f64::from);
-    let mut tags = Vec::with_capacity(faces.len());
-    for ((tri, area), flag) in faces.into_iter().zip(&mut mesh.area_types) {
-        let points = tri.map(point);
-        // A tiny positive slope limit can round to cosine one in binary32.
-        let horizontal = points.iter().all(|p| p[1] == points[0][1]);
-        let upward = orient_2d(points.map(|[x, _, z]| [x, z])) < 0.;
-        *flag = if walkable_3d(points, settings.profile)
-            && (settings.face_sidedness == FaceSidedness::DoubleSided
-                || upward && (flag.is_walkable() || horizontal))
-        {
-            encode_area(area)
-        } else {
-            AreaType::NOT_WALKABLE
-        };
-        tags.push(area);
-    }
-    Ok((mesh, tags))
+    let faces = faces
+        .into_iter()
+        .map(|(indices, tag)| {
+            let points = indices.map(point);
+            // The Y component of the normal is the negative XZ determinant.
+            // Double-sided faces have already been normalized to face up.
+            let upward = orient_2d(points.map(|[x, _, z]| [x, z])) < 0.;
+            let area = if upward && walkable_3d(points, settings.profile) {
+                encode_area(tag)
+            } else {
+                AreaType::NOT_WALKABLE
+            };
+            PreparedFace { indices, tag, area }
+        })
+        .collect();
+    Ok(PreparedMesh { vertices, faces })
 }
 
 /// Horizontal origin of the unpadded raster and its actual world spacing.
@@ -375,7 +398,7 @@ impl RasterFrame {
                             // The frame constructor reserved the full u16 span range.
                             let global = self.vertical.base_cell + i64::from(h.spans[i].y);
                             let world_y = (global as f64 - 1.) * step;
-                            let column = hodox_cook::hodox::spatial::Aabb {
+                            let column = Aabb {
                                 min: [x0, world_y - step, z0],
                                 max: [x1, world_y + s.profile.height(), z1],
                             };
@@ -616,28 +639,36 @@ pub fn bake_trimesh_3d(
     settings: &Bake3dSettings,
 ) -> Result<RawMesh3d, BakeError> {
     let mut c = settings.config(None)?;
-    let (mut mesh, _) = prepare(IndexedSurface3d::from_soup(input)?, settings, &c)?;
-    if !mesh.area_types.iter().any(AreaType::is_walkable) {
+    let source = prepare(IndexedSurface3d::from_soup(input)?, settings)?;
+    if !source.faces.iter().any(|f| f.area.is_walkable()) {
         return Err(BakeError::EmptySurface);
     }
     // Unreferenced vertices from degenerate faces do not affect the raster bounds.
-    let first = mesh.vertices[mesh.indices[0][0] as usize];
-    c.aabb.min = first.into();
-    c.aabb.max = first.into();
-    for tri in &mesh.indices {
-        for i in tri.to_array() {
-            let p = mesh.vertices[i as usize].into();
-            c.aabb.min = c.aabb.min.min(p);
-            c.aabb.max = c.aabb.max.max(p);
+    let mut bounds = Aabb::empty();
+    for face in &source.faces {
+        for point in source.points(face) {
+            bounds.include(Aabb {
+                min: point,
+                max: point,
+            });
         }
     }
-    let vertical = TileVerticalFrame::new(c.aabb.min.y.into(), c.aabb.max.y.into(), c.cell_height)?;
+    let vertical = TileVerticalFrame::new(bounds.min[1], bounds.max[1], c.cell_height)?;
     let origin_y = vertical.origin(c.cell_height);
-    for v in &mut mesh.vertices {
-        v.y = (f64::from(v.y) - origin_y) as f32;
-    }
+    let local = |[x, y, z]: [f64; 3]| [x as f32, (y - origin_y) as f32, z as f32];
+    c.aabb.min = local(bounds.min).into();
     c.aabb.min.y = 0.;
-    c.aabb.max.y = (f64::from(c.aabb.max.y) - origin_y) as f32;
+    c.aabb.max = local(bounds.max).into();
+    // Only the standalone binary32 soup uses Recast's triangle rasterizer.
+    let mesh = TriMesh {
+        vertices: source
+            .vertices
+            .into_iter()
+            .map(|p| local(p).into())
+            .collect(),
+        indices: source.faces.iter().map(|f| f.indices.into()).collect(),
+        area_types: source.faces.iter().map(|f| f.area).collect(),
+    };
     let frame = RasterFrame {
         origin: [c.aabb.min.x.into(), c.aabb.min.z.into()],
         planes: Default::default(),
@@ -667,6 +698,37 @@ pub fn bake_trimesh_3d_to_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_quantization_preserves_binary64_clearance_and_climb() {
+        let s = Bake3dSettings {
+            profile: AgentProfile::new(0.3750000001, 1.5000000001, 0.249999999, 1.).unwrap(),
+            cell_height: 0.0625,
+            cell_size: 0.125,
+            ..Default::default()
+        };
+        for grid in [None, Some(TileGridSpec::origin_zero(1.))] {
+            let c = s.config(grid).unwrap();
+            assert_eq!(
+                (c.walkable_height, c.walkable_climb, c.walkable_radius),
+                (25, 3, 4)
+            );
+        }
+    }
+
+    #[test]
+    fn aligned_radius_survives_division_rounding_to_an_integer() {
+        let grid = TileGridSpec::origin_zero(0.502);
+        let spacing = grid.tile_size / 4.;
+        let radius = (5. * spacing).next_up();
+        assert_eq!(radius / spacing, 5.);
+        let s = Bake3dSettings {
+            profile: AgentProfile::new(radius, 1.75, 0.25, 1.).unwrap(),
+            ..Default::default()
+        };
+        let c = s.config(Some(grid)).unwrap();
+        assert_eq!((c.tile_size, c.walkable_radius, c.border_size), (4, 6, 9));
+    }
 
     #[test]
     fn typed_voxel_knobs_are_scaled_once_after_tile_alignment() {
@@ -711,21 +773,13 @@ mod tests {
             areas: Some([7, 7, 1, 7].map(|id| NavAreaId::new(id).unwrap()).to_vec()),
         };
         let s = Bake3dSettings::default();
-        let (mesh, _) = prepare(
-            IndexedSurface3d::from_soup(&soup).unwrap(),
-            &s,
-            &s.config(None).unwrap(),
-        )
-        .unwrap();
+        let mesh = prepare(IndexedSurface3d::from_soup(&soup).unwrap(), &s).unwrap();
         assert_eq!(
-            mesh.area_types,
+            mesh.faces.iter().map(|f| f.area).collect::<Vec<_>>(),
             [AreaType(2), AreaType(8), AreaType::NOT_WALKABLE]
         );
-        for tri in &mesh.indices[..2] {
-            let xz = tri.to_array().map(|i| {
-                let v = mesh.vertices[i as usize];
-                [f64::from(v.x), f64::from(v.z)]
-            });
+        for face in &mesh.faces[..2] {
+            let xz = mesh.points(face).map(|[x, _, z]| [x, z]);
             assert!(orient_2d(xz) < 0.);
             assert!(xz[0][0].is_sign_positive());
         }

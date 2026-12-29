@@ -61,7 +61,7 @@ fn holes_can_meet_the_outer_ring_at_a_point_or_along_an_edge() {
 #[track_caller]
 fn check_room(input: RawSurface2d, area: f64, start: P, end: P, blocked: &[[f64; 4]]) {
     let bundle = checked_bundle(&input, grid(8.));
-    let world = mount!(NavWorld2d, bundle);
+    let world = mount_bundle_2d(&bundle).unwrap();
     let view = world.view();
     let total = view
         .tiles()

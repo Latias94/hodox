@@ -57,7 +57,7 @@ fn blocking_volumes_close_channels_up_to_one_diameter() {
                     .flat_map(|t| &t.areas)
                     .all(|&a| a == area(3))
             );
-            let w = mount!(NavWorld3d, b);
+            let w = mount_bundle_3d(&b).unwrap();
             assert_eq!(
                 path(&w, s.profile, P::new(2., 0., 4.), P::new(10., 0., 4.)),
                 expected,
@@ -73,7 +73,7 @@ fn tiny_positive_slope_limit_accepts_horizontal_floor() {
     s.profile = AgentProfile::new(0.25, 1.75, 0.5, 1e-5).unwrap();
     for bake in [bake_trimesh_3d_to_bundle, bake_tiled_3d_to_bundle] {
         let b = bake(&room(), &s, grid(6.)).unwrap();
-        let w = mount!(NavWorld3d, b);
+        let w = mount_bundle_3d(&b).unwrap();
         route(&w, s.profile, P::new(2., 0., 4.), P::new(10., 0., 4.));
     }
 }
@@ -91,7 +91,7 @@ fn volume_and_mesh_share_the_odd_tile_origin() {
     let mut s = settings();
     s.area_volumes = vec![volume(16_777_220., 16_777_222., 0., 8., Block)];
     let b = bake_tiled_3d_to_bundle(&input, &s, g).unwrap();
-    let w = mount!(NavWorld3d, b);
+    let w = mount_bundle_3d(&b).unwrap();
     let view = w.view();
     let surface = |x| {
         view.query()
@@ -170,7 +170,7 @@ fn v19_overlapping_tags_include_zero_and_never_reopen_blocks() {
         volume(8., 12., 0., 8., Area(area(0))),
     ];
     for bake in [bake_trimesh_3d_to_bundle, bake_tiled_3d_to_bundle] {
-        let world = mount!(NavWorld3d, bake(&room(), &s, grid(6.)).unwrap());
+        let world = mount_bundle_3d(&bake(&room(), &s, grid(6.)).unwrap()).unwrap();
         for (x, expected) in [(2., Some(1)), (7., Some(63)), (9.5, None), (11., Some(0))] {
             let hit =
                 world
@@ -193,7 +193,7 @@ fn fractional_volume_edges_survive_large_world_translation() {
         areas: None,
     };
     let b = bake_tiled_3d_to_bundle(&input, &s, TileGridSpec::new([base + 1., 0.], 6.)).unwrap();
-    let world = mount!(NavWorld3d, b);
+    let world = mount_bundle_3d(&b).unwrap();
     for (x, expected) in [(4., 0), (4.5, 63), (5., 0)] {
         let p = P::new(base + x, 0., 3.);
         assert_eq!(

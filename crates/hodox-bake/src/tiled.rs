@@ -1,7 +1,7 @@
 //! Offline tiled voxelization. The cached product contains only detail geometry
 //! and compact-span evidence, so compiling never invokes the voxelizer.
 use crate::{
-    bake3d::{RasterFrame, SurfaceBuilder, TileVerticalFrame, pipeline, prepare},
+    bake3d::{PreparedMesh, RasterFrame, SurfaceBuilder, TileVerticalFrame, pipeline, prepare},
     *,
 };
 pub use hodox_cook::hodox::identity::TileCoord;
@@ -9,7 +9,7 @@ use hodox_cook::{
     CookedBundle3d,
     hodox::spatial::{Aabb, Bvh},
 };
-use rerecast::{Config, TriMesh};
+use rerecast::Config;
 use std::{collections::BTreeMap, sync::Arc};
 
 mod heights;
@@ -21,11 +21,14 @@ use stitch::{BorderEvidence, BorderWitness, Stitch};
 type Point = [f64; 3];
 type Limits = [[f64; 2]; 2];
 
+/// Maximum number of distinct tiles discovered by the default queries and full bakes.
+pub const DEFAULT_MAX_TILES: usize = 65_536;
+
 /// Shared world XYZ vertices and indexed triangle faces.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IndexedSurface3d {
     /// World-space positions.
-    pub vertices: Vec<[f32; 3]>,
+    pub vertices: Vec<[f64; 3]>,
     /// Three zero-based vertex indices per face.
     pub triangles: Vec<[u32; 3]>,
     /// Optional navigation area per face, defaulting to zero.
@@ -37,7 +40,12 @@ impl IndexedSurface3d {
             return Err(BakeError::InvalidSurface);
         }
         Ok(Self {
-            vertices: source.triangles.iter().flatten().copied().collect(),
+            vertices: source
+                .triangles
+                .iter()
+                .flatten()
+                .map(|p| p.map(f64::from))
+                .collect(),
             triangles: (0..source.triangles.len() as u32)
                 .map(|i| [3 * i, 3 * i + 1, 3 * i + 2])
                 .collect(),
@@ -73,7 +81,7 @@ pub trait VoxelObstacle3d {
 /// ```
 #[derive(Debug)]
 pub struct TiledBaker3d {
-    mesh: TriMesh,
+    mesh: PreparedMesh,
     index: Bvh<2>,
     settings: Arc<Bake3dSettings>,
     grid: TileGridSpec,
@@ -91,21 +99,51 @@ struct LocalSurface {
 /// Opaque tile-local geometry with reciprocal border evidence.
 #[derive(Debug, Clone)]
 pub struct BakedTile3d {
+    coord: TileCoord,
+    source_fingerprint: [u8; 32],
+    border_cells: u16,
     surface: LocalSurface,
     evidence: BorderEvidence,
 }
 
 /// One completed job. An empty product still advances the tile revision.
+/// The product and its provenance travel together.
+///
+/// ```compile_fail
+/// use hodox_bake::TileBakeResult;
+/// fn transplant(target: &mut TileBakeResult, other: TileBakeResult) {
+///     target.product = other.product;
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct TileBakeResult {
+    coord: TileCoord,
+    source_fingerprint: [u8; 32],
+    request_revision: u64,
+    product: Option<BakedTile3d>,
+}
+
+impl TileBakeResult {
     /// Requested tile.
-    pub coord: TileCoord,
+    pub fn coord(&self) -> TileCoord {
+        self.coord
+    }
     /// Fingerprint of the immutable bake source.
-    pub source_fingerprint: [u8; 32],
+    pub fn source_fingerprint(&self) -> [u8; 32] {
+        self.source_fingerprint
+    }
     /// Caller-provided revision, ordered independently per coordinate.
-    pub request_revision: u64,
+    pub fn request_revision(&self) -> u64 {
+        self.request_revision
+    }
+    /// Whether no walkable detail faces survived.
+    pub fn is_empty(&self) -> bool {
+        self.product.is_none()
+    }
     /// Absent when no walkable detail faces survive.
-    pub product: Option<BakedTile3d>,
+    pub fn product(&self) -> Option<&BakedTile3d> {
+        self.product.as_ref()
+    }
 }
 
 impl TiledBaker3d {
@@ -116,22 +154,21 @@ impl TiledBaker3d {
         grid: TileGridSpec,
     ) -> Result<Self, BakeError> {
         let config = settings.config(Some(grid))?;
-        let (mesh, tags) = prepare(source, &settings, &config)?;
+        let mesh = prepare(source, &settings)?;
         let boxes = mesh
-            .indices
+            .faces
             .iter()
-            .map(|tri| {
+            .map(|face| {
                 let mut bounds = Aabb::empty();
-                for i in tri.to_array() {
-                    let p = mesh.vertices[i as usize];
-                    let xz = [f64::from(p.x), f64::from(p.z)];
+                for [x, _, z] in mesh.points(face) {
+                    let xz = [x, z];
                     bounds.include(Aabb { min: xz, max: xz });
                 }
                 bounds
             })
             .collect::<Vec<_>>();
         let index = Bvh::try_build(&boxes).map_err(|_| BakeError::InvalidSurface)?;
-        let fingerprint = source::fingerprint(&mesh, &tags, &settings, grid, &config);
+        let fingerprint = source::fingerprint(&mesh, &settings, grid, &config);
         Ok(Self {
             mesh,
             index,
@@ -168,6 +205,16 @@ impl TiledBaker3d {
     /// Shared vertical voxel spacing in world units.
     pub fn cell_height(&self) -> f64 {
         self.config.cell_height.into()
+    }
+
+    // A padded plane uses its owning tile's arithmetic on either side of zero.
+    // Dirty queries and rasterization must agree down to the last rounded bit.
+    fn plane(&self, axis: usize, tile: i32, index: u16) -> f64 {
+        let n = i64::from(self.config.tile_size);
+        let j = i64::from(index) - i64::from(self.config.border_size);
+        self.grid.origin[axis]
+            + (i64::from(tile) + j.div_euclid(n)) as f64 * self.grid.tile_size
+            + j.rem_euclid(n) as f64 * self.cell_size()
     }
 
     /// Rasterize one padded tile. Empty jobs retain their provenance.
@@ -245,7 +292,13 @@ impl TiledBaker3d {
                 &compact,
                 frame.vertical,
             );
-            result.product = Some(BakedTile3d { surface, evidence });
+            result.product = Some(BakedTile3d {
+                coord,
+                source_fingerprint: self.fingerprint,
+                border_cells: c.tile_size,
+                surface,
+                evidence,
+            });
         }
         Ok(result)
     }
@@ -288,7 +341,14 @@ impl TiledBuild3d {
     }
     /// Replace one coordinate, rejecting foreign or older jobs before mutation.
     pub fn replace(&mut self, result: TileBakeResult) -> Result<(), BakeError> {
-        if result.source_fingerprint != self.fingerprint {
+        if result.source_fingerprint != self.fingerprint
+            || result.product().is_some_and(|tile| {
+                tile.source_fingerprint != self.fingerprint
+                    || tile.coord != result.coord
+                    || tile.border_cells != self.config.tile_size
+                    || !tile.evidence.has_width(self.config.tile_size)
+            })
+        {
             return Err(BakeError::SourceMismatch);
         }
         if self

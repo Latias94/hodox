@@ -4,21 +4,18 @@ use hodox_cook::orient_2d;
 use std::collections::BTreeSet;
 
 pub(super) fn fingerprint(
-    mesh: &TriMesh,
-    tags: &[NavAreaId],
+    mesh: &PreparedMesh,
     s: &Bake3dSettings,
     g: TileGridSpec,
     c: &Config,
 ) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new_derive_key("hodox-bake tiled source v2");
-    hash.update(&(mesh.indices.len() as u64).to_le_bytes());
-    for (tri, tag) in mesh.indices.iter().zip(tags) {
-        for index in tri.to_array() {
-            for x in mesh.vertices[index as usize].to_array() {
-                hash.update(&x.to_le_bytes());
-            }
+    let mut hash = blake3::Hasher::new_derive_key("hodox-bake tiled source v3");
+    hash.update(&(mesh.faces.len() as u64).to_le_bytes());
+    for face in &mesh.faces {
+        for x in mesh.points(face).into_iter().flatten() {
+            hash.update(&x.to_le_bytes());
         }
-        hash.update(&[tag.index() as u8]);
+        hash.update(&[face.tag.index() as u8]);
     }
     let p = s.profile;
     for x in [
@@ -164,6 +161,7 @@ fn visit(
     points: [Point; 3],
     lo: [i32; 2],
     hi: [i32; 2],
+    max_tiles: usize,
     out: &mut BTreeSet<TileCoord>,
 ) -> Result<(), BakeError> {
     let coord = TileCoord(lo[0], lo[1]);
@@ -173,6 +171,9 @@ fn visit(
         return Ok(());
     }
     if lo == hi {
+        if out.len() == max_tiles && !out.contains(&coord) {
+            return Err(BakeError::BudgetExceeded);
+        }
         out.insert(coord);
         return Ok(());
     }
@@ -181,25 +182,26 @@ fn visit(
     let mut right = lo;
     left[axis] = lo[axis] + (lo[axis].abs_diff(hi[axis]) / 2) as i32;
     right[axis] = left[axis] + 1;
-    visit(grid, points, lo, left, out)?;
-    visit(grid, points, right, hi, out)
+    visit(grid, points, lo, left, max_tiles, out)?;
+    visit(grid, points, right, hi, max_tiles, out)
 }
 
 impl TiledBaker3d {
-    pub(super) fn points(&self, id: usize) -> [Point; 3] {
-        self.mesh.indices[id]
-            .to_array()
-            .map(|i| self.mesh.vertices[i as usize].to_array().map(f64::from))
+    /// Sorted tiles with positive-area walkable input, before filtering or erosion.
+    /// Returns [`BakeError::BudgetExceeded`] beyond [`DEFAULT_MAX_TILES`].
+    pub fn occupied_tiles(&self) -> Result<Vec<TileCoord>, BakeError> {
+        self.occupied_tiles_bounded(DEFAULT_MAX_TILES)
     }
 
-    /// Sorted tiles with positive-area walkable input, before filtering or erosion.
-    pub fn occupied_tiles(&self) -> Result<Vec<TileCoord>, BakeError> {
+    /// Discover at most `max_tiles` distinct occupied tiles. Overlapping faces
+    /// count once. Exceeding the budget fails without returning a partial list.
+    pub fn occupied_tiles_bounded(&self, max_tiles: usize) -> Result<Vec<TileCoord>, BakeError> {
         let mut out = BTreeSet::new();
-        for (i, area) in self.mesh.area_types.iter().enumerate() {
-            if !area.is_walkable() {
+        for face in &self.mesh.faces {
+            if !face.area.is_walkable() {
                 continue;
             }
-            let points = self.points(i);
+            let points = self.mesh.points(face);
             let extent = |k: usize| {
                 let values = points.map(|p| p[k]);
                 [
@@ -209,33 +211,59 @@ impl TiledBaker3d {
             };
             let [x, x1] = range(self.grid, 0, extent(0), false)?;
             let [z, z1] = range(self.grid, 1, extent(2), false)?;
-            visit(self.grid, points, [x, z], [x1, z1], &mut out)?;
+            // A nondegenerate triangle covers at least one tile in every row
+            // and column of its extent, even for a thin diagonal strip.
+            if x.abs_diff(x1).max(z.abs_diff(z1)) as usize >= max_tiles {
+                return Err(BakeError::BudgetExceeded);
+            }
+            visit(self.grid, points, [x, z], [x1, z1], max_tiles, &mut out)?;
         }
         Ok(out.into_iter().collect())
     }
 
     /// Sorted tiles whose closed padded footprints touch the changed box.
     /// Include border neighbors even when the change ends on a padding plane.
+    /// Returns [`BakeError::BudgetExceeded`] beyond [`DEFAULT_MAX_TILES`].
     pub fn affected_tiles(&self, bounds: Aabb<3>) -> Result<Vec<TileCoord>, BakeError> {
+        self.affected_tiles_bounded(bounds, DEFAULT_MAX_TILES)
+    }
+
+    /// Like [`Self::affected_tiles`], with a caller-selected limit checked
+    /// before allocating the result.
+    pub fn affected_tiles_bounded(
+        &self,
+        bounds: Aabb<3>,
+        max_tiles: usize,
+    ) -> Result<Vec<TileCoord>, BakeError> {
         validate_box(bounds)?;
         let pad = self.required_border();
-        let axis = |k: usize| {
-            range(
+        let axis = |k: usize| -> Result<[i32; 2], BakeError> {
+            let [lo, hi] = range(
                 self.grid,
                 k / 2,
                 [bounds.min[k] - pad, bounds.max[k] + pad],
                 true,
-            )
+            )?;
+            // Subtracting the border from the box need not invert the rounded
+            // padded plane. Check one more neighbor at both ends, then trim.
+            let mut candidates = lo.saturating_sub(1)..=hi.saturating_add(1);
+            let first = candidates
+                .find(|&i| self.plane(k / 2, i, self.config.width) >= bounds.min[k])
+                .ok_or(BakeError::InvalidSettings)?;
+            let last = (first..=hi.saturating_add(1))
+                .rfind(|&i| self.plane(k / 2, i, 0) <= bounds.max[k])
+                .ok_or(BakeError::InvalidSettings)?;
+            Ok([first, last])
         };
         let [x, x1] = axis(0)?;
         let [z, z1] = axis(2)?;
         let count = (u64::from(x.abs_diff(x1)) + 1)
             .checked_mul(u64::from(z.abs_diff(z1)) + 1)
-            .filter(|&n| n <= u64::from(u32::MAX))
-            .ok_or(BakeError::InvalidSettings)?;
+            .filter(|&n| n <= max_tiles as u64)
+            .ok_or(BakeError::BudgetExceeded)?;
         let mut out = Vec::new();
-        out.try_reserve(count as usize)
-            .map_err(|_| BakeError::InvalidSettings)?;
+        out.try_reserve_exact(count as usize)
+            .map_err(|_| BakeError::BudgetExceeded)?;
         for i in x..=x1 {
             for j in z..=z1 {
                 out.push(TileCoord(i, j));
