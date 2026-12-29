@@ -77,7 +77,7 @@ mod heightfield3d;
 mod tiled;
 #[cfg(feature = "3d-rerecast")]
 #[cfg_attr(docsrs, doc(cfg(feature = "3d-rerecast")))]
-pub use {bake3d::*, heightfield3d::*, rerecast, tiled::bake_tiled_3d_to_bundle};
+pub use {bake3d::*, heightfield3d::*, tiled::*};
 
 pub use hodox_cook::{
     TileGridSpec,
@@ -100,6 +100,10 @@ pub enum BakeError {
     EmptySurface,
     /// Invalid sampling settings or unrepresentable voxel extent.
     InvalidSettings,
+    /// A result came from a different source, grid or bake configuration.
+    SourceMismatch,
+    /// A newer request already replaced this tile, possibly with an empty result.
+    StaleRevision,
     /// The voxelizer failed at the named stage.
     Voxelization(&'static str),
     /// Canonical validation failed.
@@ -115,6 +119,8 @@ impl core::fmt::Display for BakeError {
             Self::OutsideContour => f.write_str("invalid containment of surface rings"),
             Self::EmptySurface => f.write_str("no walkable triangles"),
             Self::InvalidSettings => f.write_str("invalid sampling settings or grid extent"),
+            Self::SourceMismatch => f.write_str("tile source fingerprint mismatch"),
+            Self::StaleRevision => f.write_str("stale tile bake revision"),
             Self::Voxelization(stage) => write!(f, "rerecast failed during {stage}"),
             Self::Cook(error) => write!(f, "surface compilation failed with {error:?}"),
         }

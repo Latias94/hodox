@@ -316,10 +316,10 @@ mod spatial {
             profile: AgentProfile::new(0.25, 1.75, 0.5, core::f64::consts::FRAC_PI_4).unwrap(),
             ..Default::default()
         };
-        s.builder.cell_size_fraction = 2.;
-        s.builder.cell_height_fraction = 4.;
-        s.builder.min_region_size = 2;
-        s.builder.merge_region_size = 8;
+        s.cell_size = 0.125;
+        s.cell_height = 0.0625;
+        s.min_region_area = 4;
+        s.merge_region_area = 64;
         s
     }
     fn scene() -> RawSurface3d {
@@ -472,7 +472,7 @@ mod spatial {
         let mut bad = scene();
         bad.triangles[0][1][2] = f32::NAN;
         assert_eq!(bake_trimesh_3d(&bad, &s), Err(BakeError::InvalidSurface));
-        s.builder.min_region_size = u16::MAX;
+        s.max_edge_len = u16::MAX;
         assert_eq!(
             bake_trimesh_3d(&scene(), &s),
             Err(BakeError::InvalidSettings)
@@ -517,7 +517,7 @@ mod spatial {
             stairs.triangles.extend([[a, b, c], [c, d, a]]);
         }
         let mut s = settings();
-        s.builder.detail_sample_dist = 0.;
+        s.detail_sample_dist = 0.;
         for bake in [bake_trimesh_3d_to_bundle, bake_tiled_3d_to_bundle] {
             let b = bake(&stairs, &s, grid(4.)).unwrap();
             let world = mount!(NavWorld3d, b);

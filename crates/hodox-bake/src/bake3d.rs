@@ -1,51 +1,188 @@
 //! Voxelization and detail extraction shared by whole-world and tiled builds.
 use crate::*;
 use hodox_cook::{CookedBundle3d, RawMesh3d, orient_2d, walkable_3d};
-use rerecast::{
-    AreaType, CompactHeightfield, Config, ConfigBuilder, DetailNavmesh, HeightfieldBuilder, TriMesh,
-};
+use rerecast::{AreaType, CompactHeightfield, Config, DetailNavmesh, HeightfieldBuilder, TriMesh};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Offline resolution, simplification and profile product.
-///
-/// Use [`bake_trimesh_3d_to_bundle`] for a single voxelization pass or
-/// [`bake_tiled_3d_to_bundle`] for tile-local rasterization.
-#[derive(Debug, Clone)]
+/// Winding policy for walkable input faces. Both modes rasterize solid walls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FaceSidedness {
+    /// Normalize winding to face up before slope testing.
+    #[default]
+    DoubleSided,
+    /// Only a positive Y normal can support a floor.
+    UpwardOnly,
+}
+
+/// Operation on compact spans in a volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AreaModifier3d {
+    /// Remove spans before radius erosion.
+    Block,
+    /// Tag surviving spans after erosion. Later tags win.
+    Area(NavAreaId),
+}
+
+/// World-space polygonal prism, sampled at cell centers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AreaVolume3d {
+    /// Perimeter in XZ order, in either winding.
+    pub vertices: Vec<[f64; 2]>,
+    /// Lowest affected floor height, inclusive.
+    pub min_y: f64,
+    /// Highest affected floor height, inclusive.
+    pub max_y: f64,
+    /// Blocking or navigation area assignment.
+    pub modifier: AreaModifier3d,
+}
+
+impl AreaVolume3d {
+    fn valid(&self) -> bool {
+        let points = &self.vertices;
+        points.len() >= 3
+            && points.iter().flatten().all(|x| x.is_finite())
+            && self.min_y.is_finite()
+            && self.max_y.is_finite()
+            && self.min_y <= self.max_y
+            && points[1..].windows(2).any(|p| {
+                let area = orient_2d([points[0], p[0], p[1]]);
+                area.is_finite() && area != 0.
+            })
+    }
+}
+
+/// Explicit sampling and profile settings for offline voxel builds.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bake3dSettings {
-    /// Sampling, regions, contours, detail and area volumes. The input bounds,
-    /// tiling mode and agent parameters are derived at bake time. For volumes,
-    /// use Recast area 0 to block or 1..=64 for navigation areas 0..=63.
-    /// Blocking volumes always win. Later tags override earlier tags on
-    /// spans that survive blocking and radius erosion.
-    pub builder: ConfigBuilder,
     /// Authoritative radius, height, climb and slope.
     pub profile: AgentProfile,
     /// Radius erosion runs only for `ErodedAgentCenter`.
     pub wall_clearance: WallClearanceConvention,
     /// Positive cost per traversal area.
     pub area_costs: [f64; AREA_COUNT],
+    /// How to interpret triangle winding.
+    pub face_sidedness: FaceSidedness,
+    /// Horizontal spacing in world units. Tiled builds fit an integral cell count.
+    pub cell_size: f32,
+    /// Vertical spacing in world units. Height must occupy 3..=255 cells and climb at most 255.
+    pub cell_height: f32,
+    /// Minimum isolated region size in cells (already an area).
+    pub min_region_area: u16,
+    /// Merge regions below this cell count when possible.
+    pub merge_region_area: u16,
+    /// Contour edge limit in horizontal cells (0..=255). Zero disables subdivision.
+    pub max_edge_len: u16,
+    /// Contour deviation in horizontal cells.
+    pub max_simplification_error: f32,
+    /// Detail spacing in horizontal cells. Values below 0.9 disable sampling.
+    pub detail_sample_dist: f32,
+    /// Detail elevation tolerance in vertical cells.
+    pub detail_sample_max_error: f32,
+    /// Ordered world-space modifiers. Blocking always wins.
+    pub area_volumes: Vec<AreaVolume3d>,
 }
 impl Default for Bake3dSettings {
     fn default() -> Self {
-        let b = ConfigBuilder::default();
-        let profile = AgentProfile::new(
-            b.agent_radius.into(),
-            b.agent_height.into(),
-            b.walkable_climb.into(),
-            b.walkable_slope_angle.into(),
-        )
-        .unwrap();
         Self {
-            builder: b,
-            profile,
+            profile: AgentProfile::humanoid_default(),
             wall_clearance: WallClearanceConvention::ErodedAgentCenter,
             area_costs: [1.; AREA_COUNT],
+            face_sidedness: FaceSidedness::DoubleSided,
+            cell_size: 0.125,
+            cell_height: 0.0625,
+            min_region_area: 64,
+            merge_region_area: 400,
+            max_edge_len: 24,
+            max_simplification_error: 1.3,
+            detail_sample_dist: 6.,
+            detail_sample_max_error: 1.,
+            area_volumes: Vec::new(),
         }
     }
 }
-/// Two-sided triangle soup in world XYZ. Vertical faces remain solid obstacles.
-/// Closed shells can still enclose walkable floors. Use a blocking area volume
-/// in [`Bake3dSettings::builder`] to declare a solid interior.
+impl Bake3dSettings {
+    pub(crate) fn config(&self, grid: Option<TileGridSpec>) -> Result<Config, BakeError> {
+        check_costs(&self.area_costs).map_err(|_| BakeError::InvalidSettings)?;
+        let sampling = [
+            self.max_simplification_error,
+            self.detail_sample_dist,
+            self.detail_sample_max_error,
+        ];
+        let spacing = [self.cell_size, self.cell_height];
+        // rerecast 1.0 squares the maximum edge length in u16.
+        if !spacing.into_iter().all(|v| v.is_normal() && v > 0.)
+            || !sampling.into_iter().all(|v| v.is_finite() && v >= 0.)
+            || self.max_simplification_error > u16::MAX as f32
+            || self.max_edge_len.checked_mul(self.max_edge_len).is_none()
+            || !self.area_volumes.iter().all(AreaVolume3d::valid)
+        {
+            return Err(BakeError::InvalidSettings);
+        }
+        let (tile_size, cell_size) = if let Some(g) = grid {
+            let n = (g.tile_size / f64::from(self.cell_size)).round();
+            if !g.origin.into_iter().all(f64::is_finite) || !(1.0..=32767.0).contains(&n) {
+                return Err(BakeError::InvalidSettings);
+            }
+            (n as u16, (g.tile_size / n) as f32)
+        } else {
+            (0, self.cell_size)
+        };
+        let cell_height = self.cell_height;
+        let p = self.profile;
+        let height = (p.height() as f32 / cell_height).ceil();
+        let climb = (p.max_climb() as f32 / cell_height).floor();
+        let radius = match self.wall_clearance {
+            WallClearanceConvention::SolidBoundary => 0.,
+            WallClearanceConvention::ErodedAgentCenter => (p.radius() as f32 / cell_size).ceil(),
+        };
+        let dist = if self.detail_sample_dist < 0.9 {
+            0.
+        } else {
+            cell_size * self.detail_sample_dist
+        };
+        let error = cell_height * self.detail_sample_max_error;
+        if !cell_size.is_normal()
+            || !(3.0..=255.0).contains(&height)
+            || !(0.0..=255.0).contains(&climb)
+            || !(0.0..=127.0).contains(&radius)
+            || !dist.is_finite()
+            || (self.detail_sample_dist >= 0.9 && !dist.is_normal())
+            || (self.wall_clearance == WallClearanceConvention::ErodedAgentCenter && radius == 0.)
+            || !(error * error).is_finite()
+        {
+            return Err(BakeError::InvalidSettings);
+        }
+        let border_size = if grid.is_some() { radius as u16 + 3 } else { 0 };
+        let width = tile_size + 2 * border_size;
+        if u32::from(width).pow(2) > 0xff_ffff {
+            return Err(BakeError::InvalidSettings);
+        }
+        Ok(Config {
+            cell_size,
+            cell_height,
+            tile_size,
+            border_size,
+            width,
+            height: width,
+            aabb: Default::default(),
+            walkable_slope_angle: p.max_slope_rad().min(core::f64::consts::FRAC_PI_2) as f32,
+            walkable_height: height as u16,
+            walkable_climb: climb as u16,
+            walkable_radius: radius as u16,
+            min_region_area: self.min_region_area,
+            merge_region_area: self.merge_region_area,
+            max_edge_len: self.max_edge_len,
+            max_simplification_error: self.max_simplification_error,
+            detail_sample_dist: dist,
+            detail_sample_max_error: error,
+            max_vertices_per_polygon: 6,
+            contour_flags: Default::default(),
+            area_volumes: Vec::new(),
+        })
+    }
+}
+
+/// Triangle soup in world XYZ. Vertical faces remain solid obstacles.
 #[derive(Debug, Clone, Default)]
 pub struct RawSurface3d {
     /// Three world positions per input face.
@@ -54,81 +191,44 @@ pub struct RawSurface3d {
     pub areas: Option<Vec<NavAreaId>>,
 }
 
-fn compare_vertex(a: &[f32; 3], b: &[f32; 3]) -> core::cmp::Ordering {
-    a[0].total_cmp(&b[0])
-        .then_with(|| a[1].total_cmp(&b[1]))
-        .then_with(|| a[2].total_cmp(&b[2]))
+pub(crate) fn encode_area(area: NavAreaId) -> AreaType {
+    AreaType(1 + area.index() as u8)
 }
 
+/// Normalize input order once. Keep indexed vertices shared across faces and
+/// retain the source tags even for faces excluded by winding or slope.
 pub(crate) fn prepare(
-    input: &RawSurface3d,
+    input: IndexedSurface3d,
     settings: &Bake3dSettings,
-) -> Result<(TriMesh, Config, f64), BakeError> {
-    check_costs(&settings.area_costs)?;
+    c: &Config,
+) -> Result<(TriMesh, Vec<NavAreaId>), BakeError> {
     let n = input.triangles.len();
-    if n == 0 {
-        return Err(BakeError::EmptySurface);
-    }
-    if n > u32::MAX as usize / 3 || input.areas.as_ref().is_some_and(|a| a.len() != n) {
+    if input.areas.as_ref().is_some_and(|a| a.len() != n)
+        || input.vertices.len() > u32::MAX as usize
+        || !input.vertices.iter().flatten().all(|x| x.is_finite())
+    {
         return Err(BakeError::InvalidSurface);
     }
-    let p = settings.profile;
-    let mut b = settings.builder.clone();
-    b.agent_radius = p.radius() as f32;
-    b.agent_height = p.height() as f32;
-    b.walkable_climb = p.max_climb() as f32;
-    b.walkable_slope_angle = p.max_slope_rad().min(core::f64::consts::FRAC_PI_2) as f32;
-    b.tiling = false;
-    let cs = b.agent_radius / b.cell_size_fraction;
-    let ch = b.agent_radius / b.cell_height_fraction;
-    let radius = (b.agent_radius / cs).ceil();
-    if ![
-        cs,
-        ch,
-        b.agent_radius,
-        b.agent_height,
-        b.cell_size_fraction,
-        b.cell_height_fraction,
-    ]
-    .into_iter()
-    .all(|v| v.is_normal() && v > 0.)
-        || ![
-            b.walkable_climb,
-            b.detail_sample_dist,
-            b.detail_sample_max_error,
-            b.max_simplification_error,
-        ]
-        .into_iter()
-        .all(|v| v.is_finite() && v >= 0.)
-        || b.agent_height / ch > 255.
-        || b.walkable_climb / ch > u16::MAX as f32
-        || radius > 127.
-        || b.min_region_size > 255
-        || b.merge_region_size > 255
-        || (radius as u16).checked_mul(b.edge_max_len_factor).is_none()
-        || !(3..=12).contains(&b.max_vertices_per_polygon)
-        || b.max_simplification_error > u16::MAX as f32
-        || b.area_volumes.iter().any(|v| {
-            v.vertices.len() < 3
-                || v.vertices.iter().any(|p| !p.is_finite())
-                || !v.min_y.is_finite()
-                || !v.max_y.is_finite()
-                || v.min_y > v.max_y
-                || v.area.0 > AREA_COUNT as u8 && v.area != AreaType::DEFAULT_WALKABLE
-        })
-    {
-        return Err(BakeError::InvalidSettings);
+    let mut mesh = TriMesh::default();
+    for p in input.vertices {
+        mesh.vertices
+            .push(p.map(|x| if x == 0. { 0. } else { x }).into());
     }
+    let point = |i: u32| mesh.vertices[i as usize].to_array().map(f64::from);
+    let compare = |a: &u32, b: &u32| point(*a).partial_cmp(&point(*b)).unwrap();
     let mut faces = Vec::with_capacity(n);
-    for (i, tri) in input.triangles.iter().enumerate() {
-        if !tri.iter().flatten().all(|v| v.is_finite()) {
+    for (i, mut tri) in input.triangles.into_iter().enumerate() {
+        if tri.iter().any(|&v| v as usize >= mesh.vertices.len()) {
             return Err(BakeError::InvalidSurface);
         }
-        let mut tri = tri.map(|p| p.map(|x| if x == 0. { 0. } else { x }));
-        // Give two-sided faces a canonical first vertex and winding, even
-        // for vertical walls where the XZ determinant is zero.
-        tri.sort_unstable_by(compare_vertex);
-        let points = tri.map(|v| v.map(f64::from));
+        match settings.face_sidedness {
+            FaceSidedness::DoubleSided => tri.sort_unstable_by(compare),
+            FaceSidedness::UpwardOnly => {
+                let first = (0..3).min_by(|&a, &b| compare(&tri[a], &tri[b])).unwrap();
+                tri.rotate_left(first);
+            }
+        }
+        let points = tri.map(point);
         let xz = orient_2d(points.map(|[x, _, z]| [x, z]));
         if xz == 0.
             && orient_2d(points.map(|[x, y, _]| [x, y])) == 0.
@@ -136,77 +236,187 @@ pub(crate) fn prepare(
         {
             continue;
         }
-        // A negative XZ determinant gives Recast an upward Y normal.
-        if xz > 0. {
+        if xz > 0. && settings.face_sidedness == FaceSidedness::DoubleSided {
             tri.swap(1, 2);
         }
-        // A binary32 cosine can round to one even for a positive slope limit.
-        let area = if !walkable_3d(points, p) {
-            AreaType::NOT_WALKABLE
-        } else if let Some(areas) = &input.areas {
-            AreaType(1 + areas[i].index() as u8)
-        } else {
-            AreaType::DEFAULT_WALKABLE
-        };
+        let area = input
+            .areas
+            .as_ref()
+            .map_or(NavAreaId::new(0).unwrap(), |a| a[i]);
         faces.push((tri, area));
     }
-    if !faces.iter().any(|(_, area)| area.is_walkable()) {
-        return Err(BakeError::EmptySurface);
-    }
-    // Overlapping spans merge in insertion order. Both rasterizers must
-    // receive the same sequence, including coincident faces with area tags.
-    // Equal geometry enters in ascending area order. Recast merges coincident
-    // spans with max(area), so higher navigation tags win ties.
-    faces.sort_unstable_by(|(a, left), (b, right)| {
-        compare_vertex(&a[0], &b[0])
-            .then_with(|| compare_vertex(&a[1], &b[1]))
-            .then_with(|| compare_vertex(&a[2], &b[2]))
-            .then_with(|| left.0.cmp(&right.0))
-    });
-    faces.dedup();
-    let mut mesh = TriMesh::default();
-    for (tri, area) in faces {
-        let base = mesh.vertices.len() as u32;
-        for v in tri {
-            mesh.vertices.push(v.into());
-        }
-        mesh.indices.push([base, base + 1, base + 2].into());
-        mesh.area_types.push(area);
-    }
-    b.aabb = mesh.compute_aabb().ok_or(BakeError::EmptySurface)?;
-    // All tiles share the same vertical voxel lattice. Subtract in binary64
-    // before rasterization so the two cell-height offsets remain representable.
-    let origin_y = f64::from(b.aabb.min.y);
-    let local_y = |y: f32| {
-        let local = (f64::from(y) - origin_y) as f32;
-        local
-            .is_finite()
-            .then_some(local)
-            .ok_or(BakeError::InvalidSettings)
+    // Coincident spans merge in insertion order. Never sort on vertex IDs.
+    let order = |(a, left): &([u32; 3], NavAreaId), (b, right): &([u32; 3], NavAreaId)| {
+        a.map(point)
+            .partial_cmp(&b.map(point))
+            .unwrap()
+            .then(left.index().cmp(&right.index()))
     };
-    b.aabb.min.y = 0.;
-    b.aabb.max.y = local_y(b.aabb.max.y)?;
-    for vertex in &mut mesh.vertices {
-        vertex.y = local_y(vertex.y)?;
+    faces.sort_unstable_by(order);
+    faces.dedup_by(|a, b| order(a, b).is_eq());
+    for &(tri, _) in &faces {
+        mesh.indices.push(tri.into());
     }
-    for volume in &mut b.area_volumes {
-        volume.min_y = local_y(volume.min_y)?;
-        volume.max_y = local_y(volume.max_y)?;
+    mesh.area_types.resize(faces.len(), AreaType::NOT_WALKABLE);
+    if settings.face_sidedness == FaceSidedness::UpwardOnly {
+        mesh.mark_walkable_triangles(c.walkable_slope_angle);
     }
-    if b.aabb.max.y / ch > 65000. {
-        return Err(BakeError::InvalidSettings);
+    let point = |i: u32| mesh.vertices[i as usize].to_array().map(f64::from);
+    let mut tags = Vec::with_capacity(faces.len());
+    for ((tri, area), flag) in faces.into_iter().zip(&mut mesh.area_types) {
+        let points = tri.map(point);
+        // A tiny positive slope limit can round to cosine one in binary32.
+        let horizontal = points.iter().all(|p| p[1] == points[0][1]);
+        let upward = orient_2d(points.map(|[x, _, z]| [x, z])) < 0.;
+        *flag = if walkable_3d(points, settings.profile)
+            && (settings.face_sidedness == FaceSidedness::DoubleSided
+                || upward && (flag.is_walkable() || horizontal))
+        {
+            encode_area(area)
+        } else {
+            AreaType::NOT_WALKABLE
+        };
+        tags.push(area);
     }
-    let mut cfg = b.build();
-    cfg.walkable_height = cfg.walkable_height.max(3);
-    if settings.wall_clearance == WallClearanceConvention::SolidBoundary {
-        cfg.walkable_radius = 0;
-    }
-    if !cfg.detail_sample_dist.is_finite() || !cfg.detail_sample_max_error.is_finite() {
-        return Err(BakeError::InvalidSettings);
-    }
-    Ok((mesh, cfg, origin_y))
+    Ok((mesh, tags))
 }
 
+/// Horizontal origin of the unpadded raster and its actual world spacing.
+pub(crate) struct RasterFrame {
+    pub origin: [f64; 2],
+    pub planes: [Vec<f64>; 2],
+    pub vertical: TileVerticalFrame,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TileVerticalFrame {
+    pub base_cell: i64,
+}
+impl TileVerticalFrame {
+    pub fn new(low: f64, high: f64, ch: f32) -> Result<Self, BakeError> {
+        let step = f64::from(ch);
+        let base = (low / step).floor();
+        // Reject unrepresentable cell IDs and coordinates too coarse to
+        // distinguish neighboring floors. Reserve headroom for compact spans.
+        if !(i64::MIN as f64..i64::MAX as f64).contains(&base)
+            || base.abs() + f64::from(u16::MAX) >= (1u64 << 53) as f64
+            || high / step - base > 65000.
+        {
+            return Err(BakeError::InvalidSettings);
+        }
+        let base_cell = base as i64;
+        base_cell
+            .checked_add(i64::from(u16::MAX))
+            .ok_or(BakeError::InvalidSettings)?;
+        Ok(Self { base_cell })
+    }
+    pub fn origin(self, ch: f32) -> f64 {
+        self.base_cell as f64 * f64::from(ch)
+    }
+    pub fn global(self, y: u16) -> Option<i64> {
+        self.base_cell.checked_add(i64::from(y))
+    }
+}
+
+impl RasterFrame {
+    fn modify(
+        &self,
+        h: &mut CompactHeightfield,
+        c: &Config,
+        s: &Bake3dSettings,
+        obstacles: &[&dyn VoxelObstacle3d],
+    ) {
+        let origin_y = self.vertical.origin(h.cell_height);
+        let plane = |axis: usize, i: u16| {
+            if c.tile_size == 0 {
+                self.origin[axis] + f64::from(i) * f64::from(c.cell_size)
+            } else {
+                self.planes[axis][i as usize]
+            }
+        };
+        let step = f64::from(h.cell_height);
+        let volumes = s
+            .area_volumes
+            .iter()
+            .map(|v| {
+                let ring: Vec<_> = v
+                    .vertices
+                    .iter()
+                    .map(|p| [p[0] - self.origin[0], p[1] - self.origin[1]])
+                    .collect();
+                (ring, v.min_y - origin_y, v.max_y - origin_y, v.modifier)
+            })
+            .collect::<Vec<_>>();
+        let obstacles = obstacles
+            .iter()
+            .map(|o| (o.bounds(), o))
+            .collect::<Vec<_>>();
+        for block in [true, false] {
+            if !block && c.walkable_radius > 0 {
+                h.erode_walkable_area(c.walkable_radius);
+            }
+            if volumes.is_empty() && (!block || obstacles.is_empty()) {
+                continue;
+            }
+            for z in 0..h.height {
+                for x in 0..h.width {
+                    let [x0, x1] = [plane(0, x), plane(0, x + 1)];
+                    let [z0, z1] = [plane(1, z), plane(1, z + 1)];
+                    let center = [
+                        (x0 - self.origin[0]).midpoint(x1 - self.origin[0]),
+                        (z0 - self.origin[1]).midpoint(z1 - self.origin[1]),
+                    ];
+                    for i in h.cell_at(x, z).index_range() {
+                        if !h.areas[i].is_walkable() {
+                            continue;
+                        }
+                        let y = (f64::from(h.spans[i].y) - 1.) * step;
+                        if block && !obstacles.is_empty() {
+                            // The frame constructor reserved the full u16 span range.
+                            let global = self.vertical.base_cell + i64::from(h.spans[i].y);
+                            let world_y = (global as f64 - 1.) * step;
+                            let column = hodox_cook::hodox::spatial::Aabb {
+                                min: [x0, world_y - step, z0],
+                                max: [x1, world_y + s.profile.height(), z1],
+                            };
+                            if obstacles.iter().any(|(b, o)| {
+                                b.overlaps(column.min, column.max) && o.intersects_box(column)
+                            }) {
+                                h.areas[i] = AreaType::NOT_WALKABLE;
+                                continue;
+                            }
+                        }
+                        for (ring, lo, hi, modifier) in &volumes {
+                            if block != (*modifier == AreaModifier3d::Block)
+                                || y < *lo
+                                || y > *hi
+                                || !inside(center, ring)
+                            {
+                                continue;
+                            }
+                            h.areas[i] = match modifier {
+                                AreaModifier3d::Block => AreaType::NOT_WALKABLE,
+                                AreaModifier3d::Area(area) => encode_area(*area),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn inside([x, z]: [f64; 2], ring: &[[f64; 2]]) -> bool {
+    let mut inside = false;
+    let mut a = ring[ring.len() - 1];
+    for &b in ring {
+        if (a[1] > z) != (b[1] > z) && x < (b[0] - a[0]) * ((z - a[1]) / (b[1] - a[1])) + a[0] {
+            inside = !inside;
+        }
+        a = b;
+    }
+    inside
+}
 /// One detail triangle and the area of its parent polygon.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Face {
@@ -219,10 +429,13 @@ fn voxel(stage: &'static str) -> BakeError {
 }
 
 pub(crate) fn pipeline(
-    mesh: &TriMesh,
+    rasterize: impl FnOnce(&mut rerecast::Heightfield) -> Result<(), BakeError>,
     c: &Config,
-    origin_y: f64,
+    frame: &RasterFrame,
+    settings: &Bake3dSettings,
+    obstacles: &[&dyn VoxelObstacle3d],
 ) -> Result<(CompactHeightfield, Vec<Face>), BakeError> {
+    let origin_y = frame.vertical.origin(c.cell_height);
     let extent = (c.aabb.max - c.aabb.min) / c.cell_size;
     let [w, h] = [extent.x, extent.z].map(|v| (v + 0.5) as usize);
     // Limit temporary storage to a 24-bit column count and check the
@@ -270,13 +483,15 @@ pub(crate) fn pipeline(
     }
     .build()
     .map_err(|_| voxel("heightfield"))?;
-    field
-        .rasterize_triangles(mesh, c.walkable_climb)
-        .map_err(|_| voxel("rasterization"))?;
-    field.filter_low_hanging_walkable_obstacles(c.walkable_climb);
+    rasterize(&mut field)?;
+    if settings.face_sidedness == FaceSidedness::DoubleSided {
+        field.filter_low_hanging_walkable_obstacles(c.walkable_climb);
+    }
     field.filter_ledge_spans(c.walkable_height, c.walkable_climb);
     field.filter_walkable_low_height_spans(c.walkable_height);
-    if mesh.indices.len() > 62 {
+    {
+        // Compact cells store 24-bit offsets and six-bit neighbor indices.
+        let mut total = 0usize;
         for &first in &field.spans {
             let mut span = first;
             let mut layers = 0;
@@ -288,21 +503,16 @@ pub(crate) fn pipeline(
                 }
                 span = s.next;
             }
+            total += layers;
+            if total > 0xff_ffff {
+                return Err(voxel("span count"));
+            }
         }
     }
     let mut compact = field
         .into_compact(c.walkable_height, c.walkable_climb)
         .map_err(|_| voxel("compact heightfield"))?;
-    for volume in c.area_volumes.iter().filter(|v| !v.area.is_walkable()) {
-        compact.mark_convex_poly_area(volume);
-    }
-    if c.walkable_radius > 0 {
-        compact.erode_walkable_area(c.walkable_radius)
-    }
-    // Recast skips removed spans, so no tag can reopen a blocked cell.
-    for volume in c.area_volumes.iter().filter(|v| v.area.is_walkable()) {
-        compact.mark_convex_poly_area(volume);
-    }
+    frame.modify(&mut compact, c, settings, obstacles);
     if !compact.areas.iter().any(AreaType::is_walkable) {
         return Ok((compact, vec![]));
     }
@@ -323,12 +533,7 @@ pub(crate) fn pipeline(
         if !a.is_walkable() {
             continue;
         }
-        let area = NavAreaId::new(if a == AreaType::DEFAULT_WALKABLE {
-            0
-        } else {
-            a.0 - 1
-        })
-        .ok_or(voxel("area"))?;
+        let area = NavAreaId::new(a.0 - 1).ok_or(voxel("area"))?;
         let start = sub.base_triangle_index as usize;
         for triangle in &detail.triangles[start..start + sub.triangle_count as usize] {
             if triangle.iter().any(|&v| u32::from(v) >= sub.vertex_count) {
@@ -410,9 +615,40 @@ pub fn bake_trimesh_3d(
     input: &RawSurface3d,
     settings: &Bake3dSettings,
 ) -> Result<RawMesh3d, BakeError> {
-    let (mesh, mut c, origin_y) = prepare(input, settings)?;
-    c.border_size = 0;
-    let (_, faces) = pipeline(&mesh, &c, origin_y)?;
+    let mut c = settings.config(None)?;
+    let (mut mesh, _) = prepare(IndexedSurface3d::from_soup(input)?, settings, &c)?;
+    if !mesh.area_types.iter().any(AreaType::is_walkable) {
+        return Err(BakeError::EmptySurface);
+    }
+    // Unreferenced vertices from degenerate faces do not affect the raster bounds.
+    let first = mesh.vertices[mesh.indices[0][0] as usize];
+    c.aabb.min = first.into();
+    c.aabb.max = first.into();
+    for tri in &mesh.indices {
+        for i in tri.to_array() {
+            let p = mesh.vertices[i as usize].into();
+            c.aabb.min = c.aabb.min.min(p);
+            c.aabb.max = c.aabb.max.max(p);
+        }
+    }
+    let vertical = TileVerticalFrame::new(c.aabb.min.y.into(), c.aabb.max.y.into(), c.cell_height)?;
+    let origin_y = vertical.origin(c.cell_height);
+    for v in &mut mesh.vertices {
+        v.y = (f64::from(v.y) - origin_y) as f32;
+    }
+    c.aabb.min.y = 0.;
+    c.aabb.max.y = (f64::from(c.aabb.max.y) - origin_y) as f32;
+    let frame = RasterFrame {
+        origin: [c.aabb.min.x.into(), c.aabb.min.z.into()],
+        planes: Default::default(),
+        vertical,
+    };
+    let rasterize = |field: &mut rerecast::Heightfield| {
+        field
+            .rasterize_triangles(&mesh, c.walkable_climb)
+            .map_err(|_| voxel("rasterization"))
+    };
+    let (_, faces) = pipeline(rasterize, &c, &frame, settings, &[])?;
     let mut out = SurfaceBuilder::default();
     for face in faces {
         out.add(face, settings.profile)?
@@ -433,6 +669,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn typed_voxel_knobs_are_scaled_once_after_tile_alignment() {
+        let s = Bake3dSettings {
+            profile: AgentProfile::new(0.375, 1.8125, 0.1, 1.).unwrap(),
+            cell_size: 0.2,
+            cell_height: 0.0625,
+            min_region_area: 11,
+            merge_region_area: 79,
+            max_edge_len: 18,
+            max_simplification_error: 0.25,
+            detail_sample_dist: 2.,
+            detail_sample_max_error: 3.,
+            ..Default::default()
+        };
+        let c = s.config(Some(TileGridSpec::origin_zero(5.25))).unwrap();
+        assert_eq!(
+            (
+                c.tile_size,
+                c.walkable_height,
+                c.walkable_climb,
+                c.walkable_radius
+            ),
+            (26, 29, 1, 2)
+        );
+        assert_eq!(
+            (c.min_region_area, c.merge_region_area, c.max_edge_len),
+            (11, 79, 18)
+        );
+        assert_eq!(c.max_simplification_error, 0.25);
+        assert_eq!(c.detail_sample_dist, 2. * (5.25 / 26.));
+        assert_eq!(c.detail_sample_max_error, 0.1875);
+    }
+
+    #[test]
     fn canonical_soup_keeps_exact_winding_and_one_record_per_tag() {
         let eps = 2f32.powi(-60);
         let [a, b, c] = [[-0., 0., 1.], [1., 0., 0.], [1., 0., eps]];
@@ -441,7 +710,13 @@ mod tests {
             triangles: vec![[a, b, c], [c, b, a], [a, c, b], wall],
             areas: Some([7, 7, 1, 7].map(|id| NavAreaId::new(id).unwrap()).to_vec()),
         };
-        let (mesh, _, _) = prepare(&soup, &Bake3dSettings::default()).unwrap();
+        let s = Bake3dSettings::default();
+        let (mesh, _) = prepare(
+            IndexedSurface3d::from_soup(&soup).unwrap(),
+            &s,
+            &s.config(None).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             mesh.area_types,
             [AreaType(2), AreaType(8), AreaType::NOT_WALKABLE]

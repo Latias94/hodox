@@ -97,13 +97,11 @@ fn coincident_tags_and_overlapping_spans_are_translation_invariant() {
 fn high_floor_volumes_detail_and_both_seam_channels_share_one_datum() {
     let y = 2f32.powi(24);
     let mut s = settings();
-    s.builder.area_volumes.push(rerecast::ConvexVolume {
-        vertices: [[0., 0.], [12., 0.], [12., 12.], [0., 12.]]
-            .map(Into::into)
-            .to_vec(),
-        min_y: y,
-        max_y: y + 2.,
-        area: rerecast::AreaType(5),
+    s.area_volumes.push(AreaVolume3d {
+        vertices: [[0., 0.], [12., 0.], [12., 12.], [0., 12.]].to_vec(),
+        min_y: y.into(),
+        max_y: f64::from(y) + 2.,
+        modifier: AreaModifier3d::Area(area(4)),
     });
     let soup = RawSurface3d {
         triangles: floor(0., y, 0., 12.).to_vec(),
