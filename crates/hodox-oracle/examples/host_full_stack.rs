@@ -213,7 +213,14 @@ impl Planner {
         );
         walker.position = motion.location.point;
         walker.velocity = ((walker.position - start) / DT).sub_to_f32(DVec2::ZERO);
-        if motion.outcome != SurfaceMotionOutcome::Complete
+        // Large world coordinates can leave a sub-step residual. Keep the
+        // reached prefix when rounding stopped travel without a wall hit.
+        let advanced = motion.outcome == SurfaceMotionOutcome::Complete
+            || (motion.outcome == SurfaceMotionOutcome::StoppedAtWall
+                && motion.hit_wall.is_none()
+                && walker.position != start
+                && motion.remaining_distance <= start.x.abs().max(start.y.abs()) * f64::EPSILON);
+        if !advanced
             || !matches!(
                 self.route.corridor.move_position(
                     motion.location,
@@ -221,7 +228,9 @@ impl Planner {
                     view,
                     self.filter
                 ),
-                CorridorMoveOutcome::Valid | CorridorMoveOutcome::Spliced
+                CorridorMoveOutcome::Valid
+                    | CorridorMoveOutcome::Spliced
+                    | CorridorMoveOutcome::CostChanged
             )
             || query.pull_funnel_from(
                 motion.location,

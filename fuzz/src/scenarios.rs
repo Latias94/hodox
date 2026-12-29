@@ -182,7 +182,9 @@ pub(super) fn motion(world: &NavWorld2d, arg: u8) {
     let corridor = &mut out.corridor;
     let before = corridor.clone();
     match corridor.move_position(result.location, walk, &view, filter) {
-        CorridorMoveOutcome::Valid | CorridorMoveOutcome::Spliced => {
+        CorridorMoveOutcome::Valid
+        | CorridorMoveOutcome::Spliced
+        | CorridorMoveOutcome::CostChanged => {
             assert_eq!(corridor.current_surface(), Some(result.location.key));
             assert_eq!(corridor.goal(&view), before.goal(&view));
             assert!(corridor.link_crossings().eq(before.link_crossings()));

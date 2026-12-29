@@ -476,7 +476,8 @@ fn dirty(report: &mut Report<'_>, path: &str, left: &PortableDirtyWork, right: &
         left,
         right,
         group,
-        first_enqueued_tick
+        first_enqueued_tick,
+        deferral_count
     );
     report.sequence(
         &format!("{path}.footprints"),

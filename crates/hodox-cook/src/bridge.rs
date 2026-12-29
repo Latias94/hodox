@@ -198,6 +198,7 @@ fn export_root<V: SurfacePoint, const D: usize>(
                     PortableDirtyWork {
                         group: work.group,
                         first_enqueued_tick: work.first_enqueued_tick,
+                        deferral_count: work.deferral_count,
                         footprints: work.footprints.into_iter().map(export_obstacle).collect(),
                         sheets: work.sheets,
                         staged: work.staged.as_ref().map(export_replacement),

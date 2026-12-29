@@ -39,7 +39,9 @@ fn bundle<const D: usize>() -> Vec<u8> {
 }
 
 pub fn hodxbn() -> Vec<Vec<u8>> {
-    vec![bundle::<2>(), bundle::<3>()]
+    let mut frames = portable::bundle_frames();
+    frames.extend([bundle::<2>(), bundle::<3>()]);
+    frames
 }
 
 pub fn hodxcp() -> Vec<Vec<u8>> {
@@ -50,9 +52,28 @@ pub fn hodxcp() -> Vec<Vec<u8>> {
 }
 
 pub fn hodxdl() -> Vec<Vec<u8>> {
-    portable::seeds()
+    let mut patches: Vec<_> = portable::seeds()
         .windows(2)
+        .filter(|p| p[0].meta.dimension == p[1].meta.dimension)
         .flat_map(|p| [compute_delta(&p[0], &p[1]), compute_delta(&p[1], &p[0])])
+        .collect();
+    // These candidates are locally valid. Only applying the patch against
+    // the committed retirement history exposes the invalid transition.
+    for base in portable::seeds() {
+        if let Some(&prior) = base.retired_islands.get(&SHIP)
+            && let Some(after) = &base.provisional
+            && after.islands.contains_key(&SHIP)
+        {
+            let mut target = base.clone();
+            let next = target.provisional.as_mut().unwrap();
+            next.islands.get_mut(&SHIP).unwrap().incarnation = prior;
+            patches.push(compute_delta(base, &target));
+            target.provisional.as_mut().unwrap().islands.remove(&SHIP);
+            patches.push(compute_delta(base, &target));
+        }
+    }
+    patches
+        .into_iter()
         .map(|patch| patch.encode().unwrap())
         .collect()
 }

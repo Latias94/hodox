@@ -63,6 +63,7 @@ fn two_openings_publish_together_with_exact_reciprocal_edges() {
         w.stage_tile_replacement(&token, group, (IslandId(0), B), bad),
         Err(TransactionError::Surface(SurfaceError::InvalidSeam))
     );
+    assert!(Arc::ptr_eq(&saved, &w.capture()));
     // Both local lists are legal, but only one side kept the second opening.
     let mut one = split(B);
     if let TileReplacement::Surface { seams, .. } = &mut one {
@@ -72,8 +73,19 @@ fn two_openings_publish_together_with_exact_reciprocal_edges() {
         w.stage_tile_replacement(&token, group, (IslandId(0), B), one),
         Err(TransactionError::Surface(SurfaceError::InvalidSeam))
     );
-    assert!(Arc::ptr_eq(&saved, &w.capture()));
+    // A joint mismatch revokes both private stages, retaining the masks.
+    assert!(
+        w.logical_state()
+            .dirty_queue
+            .values()
+            .all(|work| work.staged.is_none())
+    );
     assert_blocked(&w.view());
+    assert!(
+        w.stage_tile_replacement(&token, group, (IslandId(0), A), split(A))
+            .unwrap()
+            .is_none()
+    );
     let NavPublication { delta, .. } = w
         .stage_tile_replacement(&token, group, (IslandId(0), B), split(B))
         .unwrap()

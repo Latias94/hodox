@@ -270,7 +270,9 @@ fn recast_635_637_tight_buffers_leave_no_prefix() {
 fn reference_dijkstra_rejects_accumulated_infinity() {
     let via = Link {
         link: 7,
-        direction: 0,
+        reverse: false,
+        from: 0,
+        to: 1,
     };
     let graph = BTreeMap::from([
         (

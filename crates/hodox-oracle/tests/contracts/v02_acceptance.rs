@@ -41,6 +41,23 @@ fn capture(world: &NavWorld2d, bundle: &cook::CookedBundle2d) -> cook::PortableC
     capture
 }
 
+// The last representable step can leave a positive sub-ULP distance.
+// A real wall contact or a larger shortfall is never a successful walk.
+fn check_planar_motion(motion: &SurfaceMotionResult<P>, target: P) {
+    assert_eq!(motion.hit_wall, None);
+    let tolerance = 8. * f64::EPSILON * target.x.abs().max(target.y.abs());
+    assert!((motion.location.point - target).length() < tolerance);
+    assert!((0. ..tolerance).contains(&motion.remaining_distance));
+    assert_eq!(
+        motion.outcome,
+        if motion.remaining_distance == 0. {
+            SurfaceMotionOutcome::Complete
+        } else {
+            SurfaceMotionOutcome::StoppedAtWall
+        }
+    );
+}
+
 #[test]
 fn planar_arrangement_through_sparse_delta_and_steering() {
     let _guard = DeterministicFpGuard::enter();
@@ -132,8 +149,7 @@ fn planar_arrangement_through_sparse_delta_and_steering() {
         &mut scratch,
         &mut visits,
     );
-    assert_eq!(motion.outcome, SurfaceMotionOutcome::Complete);
-    assert!((motion.location.point - P::new(9., 2.)).length() < 8. * f64::EPSILON * 9.);
+    check_planar_motion(&motion, P::new(9., 2.));
     assert!(motion.visited_count > 1);
     assert_eq!(
         route.corridor.move_position(
@@ -259,7 +275,7 @@ fn original_indices_and_orca_splice_survive_portable_rebind() {
         &mut scratch,
         &mut visits,
     );
-    assert_eq!(motion.outcome, SurfaceMotionOutcome::Complete);
+    check_planar_motion(&motion, start.point + P::from(v));
     assert_eq!(motion.visited_count, 2);
     assert_eq!(view.effective_area(motion.location.key), Some(area(7)));
     assert_eq!(
@@ -346,6 +362,10 @@ fn incremental_voxel_rebake_and_portable_multi_goal_search() {
     assert_eq!(dirty, [CELL]);
     for coord in dirty {
         let stale = baker.bake_tile(coord, 1, &[]).unwrap();
+        assert_eq!(stale.coord(), coord);
+        assert_eq!(stale.source_fingerprint(), baker.fingerprint());
+        assert_eq!(stale.request_revision(), 1);
+        assert!(!stale.is_empty());
         cache
             .replace(baker.bake_tile(coord, 2, &[&object]).unwrap())
             .unwrap();

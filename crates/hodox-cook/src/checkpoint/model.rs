@@ -487,6 +487,8 @@ pub struct PortableDirtyWork {
     pub group: CoupledGroupId,
     /// Original waiting tick, retained across superseding edits.
     pub first_enqueued_tick: u64,
+    /// Saturating group deferrals since the current work was enqueued.
+    pub deferral_count: u64,
     /// Active and superseded footprints retained through publication.
     pub footprints: Vec<PortableObstacle>,
     /// Sorted affected surface sheets.
@@ -494,7 +496,7 @@ pub struct PortableDirtyWork {
     /// Private replacement awaiting coupled peers.
     pub staged: Option<PortableReplacement>,
 }
-record!(PortableDirtyWork, group: CoupledGroupId, first_enqueued_tick: u64,
+record!(PortableDirtyWork, group: CoupledGroupId, first_enqueued_tick: u64, deferral_count: u64,
     footprints: Vec<PortableObstacle>, sheets: Vec<SurfaceSheetId>, staged: Option<PortableReplacement>);
 record!(SeamBinding, tile_a: TileCoord, edge_a: (u32, u8), tile_b: TileCoord,
     edge_b: (u32, u8), seam: CanonicalSeam);

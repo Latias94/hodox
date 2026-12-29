@@ -49,10 +49,29 @@ impl Storage<'_> {
         }
         Ok(())
     }
-    fn obstacle(&mut self, o: &PortableObstacle) -> Result<()> {
+    fn footprint(&mut self, o: &PortableObstacle) -> Result<()> {
         if let PortableObstacleShape::Convex { footprint, .. } = &o.shape {
             // Imported vertices, sorted copy and convex hull scratch.
             self.array::<[[f64; 2]; 4]>(footprint.len())?;
+        }
+        Ok(())
+    }
+    fn obstacle(&mut self, o: &PortableObstacle) -> Result<()> {
+        self.footprint(o)?;
+        if let PortableObstacleShape::Convex { footprint, .. } = &o.shape {
+            // Solid::new adds four axis supports. Each line holds three signed
+            // rationals, each with two limb vectors. Charge spare Vec capacity
+            // separately from live limbs at shape_intrudes' 512-word limit.
+            type Rational = (bool, Vec<u64>, Vec<u64>);
+            type Limbs = [[u64; 512]; 2];
+            let sides = footprint.len().checked_add(4).ok_or(WireError::Overflow)?;
+            self.array::<[[Rational; 3]; 2]>(sides)?;
+            self.array::<[Limbs; 3]>(sides)?;
+            // Clipping a triangle adds at most one point per half-space,
+            // including the two height planes. Both clip buffers coexist.
+            let points = sides.checked_add(5).ok_or(WireError::Overflow)?;
+            self.array::<[[Rational; 2]; 4]>(points)?;
+            self.array::<[[Limbs; 2]; 2]>(points)?;
         }
         Ok(())
     }
@@ -160,8 +179,10 @@ pub(super) fn charge_root<V: SurfacePoint, const D: usize>(
     for work in root.dirty_queue.values() {
         s.array::<hodox::DynamicObstacle<V>>(work.footprints.len())?;
         s.array::<SurfaceSheetId>(work.sheets.len())?;
+        // Pending footprints reconstruct masks by bounds alone. Exact
+        // intrusion checks use the registry already charged above.
         for o in &work.footprints {
-            s.obstacle(o)?;
+            s.footprint(o)?;
         }
     }
     for r in root

@@ -210,22 +210,25 @@ impl Splits {
     }
 }
 
-// Include the opposite of each ray. Their positions in the cyclic order
-// distinguish turns smaller than a half-turn from larger ones, and expose
-// any straight continuation that bent during rounding.
+// Check each vertex fan over real outgoing atomic edges only. Straight 180°
+// continuations through non-dyadic rational intersections (such as 4/3) may
+// bend by <= 0.5 ULP after once-rounding, so opposite continuation rays are not
+// forced to stay strictly collinear; instead we verify:
+// 1. No two distinct real outgoing edges collapse onto the same rounded ray.
+// 2. The rounded CCW cyclic order around the vertex equals the exact cyclic order.
+// 3. Every adjacent non-collinear pair in the cycle preserves its exact turn sign.
 struct Ray {
     x: ExactRat,
     y: ExactRat,
     exact_lower: bool,
     rounded_lower: bool,
     point: DVec2,
-    sign: i8,
 }
 impl Ray {
     fn rounded_order(&self, other: &Self, origin: DVec2) -> Ordering {
         self.rounded_lower.cmp(&other.rounded_lower).then_with(|| {
             let turn = crate::math::orient_sign(origin, self.point, other.point);
-            0.cmp(&(turn * self.sign * other.sign))
+            0.cmp(&turn)
         })
     }
     fn exact_order(&self, other: &Self, limit: usize) -> Result<Ordering, IntersectionError> {
@@ -233,7 +236,7 @@ impl Ray {
             return Ok(self.exact_lower.cmp(&other.exact_lower));
         }
         let turn = cross(&self.x, &self.y, &other.x, &other.y, limit)?.sign();
-        Ok(0.cmp(&(turn * self.sign * other.sign)))
+        Ok(0.cmp(&turn))
     }
 }
 
@@ -251,7 +254,7 @@ fn verify_fans(
     for (i, neighbors) in fans.iter().enumerate().filter(|(_, v)| v.len() >= 2) {
         let o = &points[i];
         let origin = DVec2::from_array(vertices[i]);
-        let mut rays = Vec::with_capacity(neighbors.len() * 2);
+        let mut rays = Vec::with_capacity(neighbors.len());
         for &j in neighbors {
             let x = points[j].x.sub(&o.x, limit)?;
             let y = points[j].y.sub(&o.y, limit)?;
@@ -262,31 +265,25 @@ fn verify_fans(
             }
             let rounded_lower = point.y < origin.y || (point.y == origin.y && point.x < origin.x);
             rays.push(Ray {
-                x: x.clone(),
-                y: y.clone(),
+                x,
+                y,
                 exact_lower,
                 rounded_lower,
                 point,
-                sign: 1,
-            });
-            rays.push(Ray {
-                x,
-                y,
-                exact_lower: !exact_lower,
-                rounded_lower: !rounded_lower,
-                point,
-                sign: -1,
             });
         }
-        // The rounded cycle must be an exact CCW cycle with one wrap at
-        // the positive X axis. Checking neighbors avoids a quadratic number
-        // of rational determinants at a high-degree intersection.
         rays.sort_unstable_by(|a, b| a.rounded_order(b, origin));
         let mut wraps = 0;
         for (a, b) in rays.iter().zip(rays.iter().cycle().skip(1)) {
+            if a.rounded_order(b, origin).is_eq() {
+                return Err(IntersectionError::PrecisionLoss);
+            }
+            let exact_turn = cross(&a.x, &a.y, &b.x, &b.y, limit)?.sign();
+            if exact_turn != 0 && crate::math::orient_sign(origin, a.point, b.point) != exact_turn {
+                return Err(IntersectionError::PrecisionLoss);
+            }
             let order = a.exact_order(b, limit)?;
-            let same = a.rounded_order(b, origin).is_eq();
-            if same != order.is_eq() || (same && a.sign == b.sign) {
+            if order.is_eq() {
                 return Err(IntersectionError::PrecisionLoss);
             }
             wraps += usize::from(order.is_gt());
@@ -589,6 +586,23 @@ mod tests {
         // [0,0]->[3,0] hits (0,0), (1,0), (2,0), (3,0).
         assert_eq!(arr.segments[3].len(), 4);
         assert_eq!(arr.segments[4].len(), 4);
+        assert_eq!(arr.segments[0][1], arr.segments[1][1]);
+        assert_eq!(arr.segments[0][1], arr.segments[2][1]);
+    }
+
+    #[test]
+    fn non_dyadic_rational_crossings_and_concurrent_lines_succeed() {
+        // Three dyadic-endpoint segments meeting concurrently at exact (4/3, 4/3):
+        // y = x, y = 4 - 2x, and y = 4x - 4.
+        let input = [
+            [[0.0, 0.0], [3.0, 3.0]],
+            [[0.0, 4.0], [2.0, 0.0]],
+            [[1.0, 0.0], [1.5, 2.0]],
+        ];
+        let arr = split_segments_2d(&input, IntersectionLimits::default()).unwrap();
+        assert_eq!(arr.segments[0].len(), 3);
+        assert_eq!(arr.segments[1].len(), 3);
+        assert_eq!(arr.segments[2].len(), 3);
         assert_eq!(arr.segments[0][1], arr.segments[1][1]);
         assert_eq!(arr.segments[0][1], arr.segments[2][1]);
     }

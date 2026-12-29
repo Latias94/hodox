@@ -255,3 +255,78 @@ fn dual_roots_keep_independent_monotonic_group_counters() {
     assert_eq!(after.meta.next_group, prior.next_group + 2);
     reject_successor(&root, |c| c.meta.next_group = prior.next_group - 1);
 }
+
+#[test]
+fn retired_island_requires_a_strictly_newer_incarnation() {
+    let mut root = state();
+    let id = IslandId(2);
+    let prior = root.retired_islands[&id];
+    let candidate = root.provisional.as_mut().unwrap();
+    candidate.meta.topology.0 += 1;
+    candidate.retired_islands.remove(&id);
+    candidate.islands.insert(
+        id,
+        PortableIsland {
+            incarnation: IslandIncarnation(prior.0 + 1),
+            ..Default::default()
+        },
+    );
+    for incarnation in [prior, IslandIncarnation(prior.0 - 1)] {
+        reject_successor(&root, |c| {
+            c.islands.get_mut(&id).unwrap().incarnation = incarnation
+        });
+    }
+}
+
+#[test]
+fn retired_island_history_cannot_disappear_or_regress() {
+    let mut root = state();
+    root.provisional.as_mut().unwrap().meta.topology.0 += 1;
+    reject_successor(&root, |c| {
+        c.retired_islands.get_mut(&IslandId(2)).unwrap().0 -= 1
+    });
+    root.provisional.as_mut().unwrap().retired_islands.clear();
+    assert_eq!(root.encode(), Err(CookError::NonCanonical));
+}
+
+#[test]
+fn surviving_island_pose_revision_cannot_regress_or_hide_motion() {
+    let mut root = state();
+    let id = IslandId(1);
+    root.meta.pose.0 = 5;
+    root.islands.get_mut(&id).unwrap().pose_revision.0 = 4;
+    let candidate = root.provisional.as_mut().unwrap();
+    candidate.meta.pose.0 = 6;
+    candidate.meta.topology.0 += 1;
+    candidate.islands.get_mut(&id).unwrap().pose_revision.0 = 4;
+    reject_successor(&root, |c| {
+        c.islands.get_mut(&id).unwrap().pose_revision.0 -= 1
+    });
+    reject_successor(&root, |c| {
+        c.islands.get_mut(&id).unwrap().translation[0] += 1.
+    });
+}
+
+#[test]
+fn deferral_alone_reorders_work_and_round_trips_as_one_edit() {
+    let mut base = state();
+    base.provisional = None;
+    let tile = base.dirty_queue.get_mut(&TILE).unwrap();
+    tile.staged = None;
+    tile.group = CoupledGroupId(0);
+    assert_eq!(base.work_order(), [PEER, TILE]);
+    let mut target = base.clone();
+    target.dirty_queue.get_mut(&PEER).unwrap().deferral_count = u64::MAX;
+    let decoded = PortableCheckpoint::decode(&target.encode().unwrap()).unwrap();
+    assert_eq!(decoded.work_order(), [TILE, PEER]);
+    let diff = diff_checkpoints(&base, &decoded);
+    assert_eq!(diff.0.len(), 1);
+    assert_eq!(diff.0[0].section, "DIRTY_QUEUE");
+    assert_eq!(
+        diff.0[0].path,
+        "[(IslandId(0), TileCoord(1, 0))].deferral_count"
+    );
+    let patch = SparseDelta::decode(&compute_delta(&base, &decoded).encode().unwrap()).unwrap();
+    assert_eq!(patch.dirty_queue.len(), 1);
+    assert_eq!(apply_delta(&base, &patch).unwrap(), target);
+}

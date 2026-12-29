@@ -116,16 +116,15 @@ impl Yard {
             .world
             .step_tier1_carving_at(tick, 1, CarveBudget::default())
             .unwrap();
-        if !report.deferred.is_empty() {
-            e.phase = "Deferred";
-            e.due = 0;
-            return;
-        }
         if let Some(p) = report.publications.into_iter().next() {
             e.record(p);
         }
         if self.world.next_dirty_tile().is_some() {
-            e.phase = "Staged";
+            e.phase = if report.deferred.is_empty() {
+                "Staged"
+            } else {
+                "Deferred"
+            };
             e.due = tick + 12;
         } else {
             e.phase = "Published";
@@ -183,4 +182,37 @@ impl Yard {
             r#""boxes":{boxes:?},"mesh":{mesh:?},"masks":{masks:?},"route":{route:?},"spans":{spans:?},"phase":"{phase}","delta":{delta:?},"variant":{variant}"#
         )
     }
+}
+
+#[test]
+fn deferred_seam_does_not_stall_an_independent_tile() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut yard = Yard::new(false);
+    let mut edits = Edits::default();
+    yard.edit(&mut edits, 0, P::new(8., 4.));
+    let other = TileCoord(3, 0);
+    let mut tx = yard.world.begin_transaction();
+    tx.upsert_obstacle(
+        ObstacleId(0),
+        DynamicObstacle::obb(P::new(8., 4.), P::splat(0.5), std::f64::consts::FRAC_PI_4),
+    );
+    tx.mount_tile(other, rect(24., 32., 0., 8.));
+    tx.upsert_obstacle(
+        ObstacleId(1),
+        DynamicObstacle::aabb(P::new(27., 3.), P::new(29., 5.)),
+    );
+    yard.world.commit(tx).unwrap();
+    assert_eq!(yard.world.view().dirty_group_count(), 2);
+    let mut deferred = false;
+    for tick in 1..=39 {
+        yard.step(&mut edits, tick);
+        if edits.phase == "Deferred" && !yard.world.view().has_overlay(other) {
+            deferred = true;
+            assert!(edits.due > tick);
+        }
+    }
+    assert!(deferred);
+    assert!(yard.world.view().has_overlay(other));
+    assert_eq!(yard.world.view().dirty_group_count(), 1);
+    assert!(!yard.world.view().masked_faces(A).is_empty());
 }

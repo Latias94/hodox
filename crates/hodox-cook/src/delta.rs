@@ -110,7 +110,7 @@ pub struct SparseDelta {
     pub face_masks: Changes<TileAddress, Vec<u32>>,
     /// Insert (true) or remove (false) a masked source fragment.
     pub seam_masks: BTreeMap<(PortableSeamKey, u32), bool>,
-    /// Pending work edits.
+    /// Complete pending work edits, including deferral counts and staged products.
     pub dirty_queue: Changes<TileAddress, PortableDirtyWork>,
     /// Unchanged (`None`), removed (`Some(None)`), or replaced candidate.
     pub provisional: Option<Option<Box<PortableCheckpoint>>>,

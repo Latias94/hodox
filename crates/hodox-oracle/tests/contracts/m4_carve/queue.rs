@@ -86,7 +86,7 @@ fn fully_occluded_tile_publishes_and_recovers_without_stranding_its_peer() {
 fn tight_budgets_defer_and_keep_the_conservative_mask() {
     let mut world = pair();
     edit(&mut world, 3, Some(spanning()));
-    let digest = world.digest();
+    let mut expected = world.logical_state();
     let default = CarveBudget::default();
     for budget in [
         CarveBudget {
@@ -108,11 +108,16 @@ fn tight_budgets_defer_and_keep_the_conservative_mask() {
             carve_dirty_tile(input, [], budget),
             Err(CarveError::BudgetExceeded)
         );
+        let before = world.digest();
         let report = world.step_tier1_carving(2, budget).unwrap();
         assert!(report.deferred.iter().map(|d| d.group).eq([group]));
         assert!(report.publications.is_empty());
         pending(&world.view());
-        assert_eq!(world.digest(), digest);
+        for work in expected.dirty_queue.values_mut() {
+            work.deferral_count += 1;
+        }
+        assert_eq!(world.logical_state(), expected);
+        assert_ne!(world.digest(), before);
     }
     assert_eq!(
         world
@@ -244,7 +249,7 @@ fn failed_attempts_are_charged_to_the_tier1_tile_budget() {
         tx.upsert_obstacle(ObstacleId(i as u64), DynamicObstacle::aabb(p, p));
     }
     world.commit(tx).unwrap();
-    let digest = world.digest();
+    let mut expected = world.logical_state();
     let group = world.next_dirty_tile().unwrap().group;
     let budget = CarveBudget {
         max_output_faces: 0,
@@ -253,7 +258,15 @@ fn failed_attempts_are_charged_to_the_tier1_tile_budget() {
     let report = world.step_tier1_carving_at(2, 1, budget).unwrap();
     assert!(report.deferred.iter().map(|d| d.group).eq([group]));
     assert!(report.publications.is_empty());
-    assert_eq!(world.digest(), digest);
+    for work in expected
+        .dirty_queue
+        .values_mut()
+        .filter(|w| w.group == group)
+    {
+        work.deferral_count += 1;
+    }
+    assert_eq!(world.logical_state(), expected);
+    assert_ne!(world.next_dirty_tile().unwrap().group, group);
 }
 
 #[test]

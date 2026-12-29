@@ -25,8 +25,12 @@ pub enum ReferenceState {
     Link {
         /// Link identity.
         link: u64,
-        /// Direction of travel.
-        direction: u8,
+        /// Whether this traverses from end to start.
+        reverse: bool,
+        /// Fixture-wide logical departure surface.
+        from: u64,
+        /// Fixture-wide logical landing surface.
+        to: u64,
     },
     /// Arrival at one member of a multi-goal request, in input order.
     GoalAt(usize),
@@ -52,9 +56,30 @@ pub struct ReferenceRoute {
     pub cost: f64,
 }
 
+// Keep the signed rounding residual in both the heap and the distance map.
+// A rounded tie in the high word need not be an equal-cost arrival.
+#[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd)]
+struct Distance(f64, f64);
+
+impl Distance {
+    fn extend(self, edge: f64) -> Option<Self> {
+        // Knuth TwoSum, with no magnitude ordering assumption.
+        fn two_sum(a: f64, b: f64) -> (f64, f64) {
+            let sum = a + b;
+            let b_part = sum - a;
+            (sum, (a - (sum - b_part)) + (b - b_part))
+        }
+        let (leading, error) = two_sum(self.0, edge);
+        let (tail, remainder) = two_sum(self.1, error);
+        let (hi, lo) = two_sum(leading, tail);
+        let (hi, lo) = two_sum(hi, lo + remainder);
+        (hi.is_finite() && lo.is_finite()).then_some(Self(hi, lo))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct QueueEntry {
-    cost: f64,
+    cost: Distance,
     state: ReferenceState,
 }
 
@@ -64,7 +89,8 @@ impl Ord for QueueEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         other
             .cost
-            .total_cmp(&self.cost)
+            .partial_cmp(&self.cost)
+            .expect("only finite distances enter the frontier")
             .then_with(|| other.state.cmp(&self.state))
     }
 }
@@ -83,9 +109,9 @@ pub fn solve_dijkstra(
     let mut frontier = std::collections::BinaryHeap::new();
     let mut distance = BTreeMap::new();
     let mut parent = BTreeMap::new();
-    distance.insert(start, 0.0);
+    distance.insert(start, Distance::default());
     frontier.push(QueueEntry {
-        cost: 0.0,
+        cost: Distance::default(),
         state: start,
     });
     while let Some(QueueEntry { cost, state }) = frontier.pop() {
@@ -101,16 +127,18 @@ pub fn solve_dijkstra(
                 states.push(current);
             }
             states.reverse();
-            return Some(ReferenceRoute { states, cost });
+            return Some(ReferenceRoute {
+                states,
+                cost: cost.0 + cost.1,
+            });
         }
         for edge in graph.get(&state).into_iter().flatten() {
             if !edge.cost.is_finite() || edge.cost < 0.0 {
                 continue;
             }
-            let next_cost = cost + edge.cost;
-            if !next_cost.is_finite() {
+            let Some(next_cost) = cost.extend(edge.cost) else {
                 continue;
-            }
+            };
             let old = distance.get(&edge.to).copied();
             if old.is_none_or(|value| next_cost < value) {
                 distance.insert(edge.to, next_cost);

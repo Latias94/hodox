@@ -415,8 +415,8 @@ fn bundle_v1_and_checkpoint_delta_v2_wire_fingerprints() {
         [
             "fea0f15d9adab8d749062c11f0ee9311d6c77e86bfe99b8ef6cbea3090571ce2",
             "0bfab01922ccd062f76f6589a2e55a4e228c8b66fd837e8959a8a434f7bb1acf",
-            "c0e1eab81774c10d345fdc2b2d22340f66fbf8c8a207157303a4b8504a87cbd1",
-            "368fb3313e7d5cef342dee4533883f88646328d7a614a366176b3a25563270fc",
+            "c20a9a608dd98632532a2b3ec481c7121184e63cb322b311ee37bcedbcd23241",
+            "6fdc8d73ff0c621645c5f3ea29bb0997514d6eb9a2cfc1d5b55f198d3476aa41",
         ]
     );
 }

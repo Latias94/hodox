@@ -9,7 +9,7 @@ pub(super) fn fingerprint(
     g: TileGridSpec,
     c: &Config,
 ) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new_derive_key("hodox-bake tiled source v3");
+    let mut hash = blake3::Hasher::new_derive_key("hodox-bake tiled source v2");
     hash.update(&(mesh.faces.len() as u64).to_le_bytes());
     for face in &mesh.faces {
         for x in mesh.points(face).into_iter().flatten() {

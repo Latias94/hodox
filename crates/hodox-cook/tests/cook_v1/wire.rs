@@ -17,7 +17,7 @@ pub(super) fn state() -> PortableCheckpoint {
             ..Default::default()
         },
     );
-    cp.retired_islands.insert(IslandId(2), IslandIncarnation(2));
+    cp.retired_islands.insert(IslandId(2), IslandIncarnation(3));
     let mut tile = PortableTileState::default();
     tile.variant_edge_clearance.insert(
         TileVariantId(0),
@@ -83,6 +83,7 @@ pub(super) fn state() -> PortableCheckpoint {
         PortableDirtyWork {
             group: CoupledGroupId(1),
             first_enqueued_tick: 2,
+            deferral_count: 0,
             footprints: vec![obstacle.clone()],
             sheets: vec![SurfaceSheetId(0)],
             staged: Some(PortableReplacement::FullyBlocked),
@@ -93,6 +94,7 @@ pub(super) fn state() -> PortableCheckpoint {
         PortableDirtyWork {
             group: CoupledGroupId(1),
             first_enqueued_tick: 1,
+            deferral_count: 0,
             footprints: vec![obstacle],
             sheets: vec![SurfaceSheetId(0)],
             staged: None,
@@ -135,6 +137,12 @@ pub(super) fn flipped() -> PortableCheckpoint {
     candidate.meta.origin = b.meta.origin;
     candidate.meta.topology.0 ^= 1;
     candidate.meta.pose.0 ^= 1;
+    candidate
+        .islands
+        .get_mut(&IslandId(1))
+        .unwrap()
+        .pose_revision
+        .0 ^= 1;
     candidate.meta.admission.0 ^= 1;
     b
 }
@@ -165,6 +173,7 @@ fn logical_diff_localizes_bits_and_absence_in_every_section() {
         ("META", "provisional.topology"),
         ("META", "provisional.pose"),
         ("META", "provisional.admission"),
+        ("ISLANDS", "provisional.[IslandId(1)].pose_revision"),
     ];
     assert_eq!(diff.0.len(), paths.len());
     for (d, (section, path)) in diff.0.iter().zip(paths) {
@@ -383,6 +392,11 @@ fn invalid_nested_lengths_floats_indices_and_keys_are_rejected() {
             ..Default::default()
         },
     );
+    cp.provisional
+        .as_mut()
+        .unwrap()
+        .retired_islands
+        .insert(IslandId(3), IslandIncarnation(1));
     let mut bad = cp.encode().unwrap();
     let k = section(&bad, 2) + 8;
     bad[k + 56..k + 64].fill(0);
@@ -398,7 +412,7 @@ fn invalid_nested_lengths_floats_indices_and_keys_are_rejected() {
         Err(CookError::NonCanonical)
     );
     let mut bad = cp.encode().unwrap();
-    let k = section(&bad, 10) + 8 + 16 + 8 + 8;
+    let k = section(&bad, 10) + 8 + 16 + 8 + 8 + 8;
     bad[k..k + 8].copy_from_slice(&u64::MAX.to_le_bytes());
     assert!(PortableCheckpoint::decode(&bad).is_err());
     let mut bad = compute_delta(&PortableCheckpoint::default(), &cp)

@@ -348,13 +348,33 @@ impl PortableCheckpoint {
     }
 
     fn check_revisions(&self, next: &Self) -> Result<()> {
-        let moved = self.islands.iter().any(|(id, prior)| {
-            next.islands
-                .get(id)
-                .is_some_and(|after| after.incarnation == prior.incarnation && after != prior)
-        });
-        if self.meta.pose == next.meta.pose && moved {
-            return Err(CookError::NonCanonical);
+        // Mirror NavWorldLogicalState::valid_island_successor even in the standalone codec.
+        let changed = self.meta.topology < next.meta.topology;
+        let mut moved = false;
+        for id in self
+            .islands
+            .keys()
+            .chain(self.retired_islands.keys())
+            .chain(next.islands.keys())
+            .chain(next.retired_islands.keys())
+        {
+            let before = (self.islands.get(id), self.retired_islands.get(id));
+            let after = (next.islands.get(id), next.retired_islands.get(id));
+            let valid = match (before, after) {
+                ((Some(a), None), (Some(b), None)) if a.incarnation == b.incarnation => {
+                    moved |= a != b;
+                    a == b || (b.pose_revision > a.pose_revision && next.meta.pose > self.meta.pose)
+                }
+                ((Some(a), None), (Some(b), None)) => changed && b.incarnation > a.incarnation,
+                ((Some(a), None), (None, Some(k))) => changed && *k >= a.incarnation,
+                ((None, Some(k)), (Some(b), None)) => changed && b.incarnation > *k,
+                ((None, Some(k)), (None, Some(n))) => n == k || (changed && n > k),
+                ((None, None), (Some(_), None) | (None, Some(_))) => changed,
+                _ => false,
+            };
+            if !valid {
+                return Err(CookError::NonCanonical);
+            }
         }
         if self.meta.admission == next.meta.admission
             && (!self.policies().eq(next.policies()) || self.area_overrides != next.area_overrides)
@@ -371,12 +391,6 @@ impl PortableCheckpoint {
                 || self.face_masks != next.face_masks
                 || self.seam_masks != next.seam_masks
                 || self.dirty_queue != next.dirty_queue
-                || self.retired_islands != next.retired_islands
-                || !self
-                    .islands
-                    .iter()
-                    .map(|(id, i)| (id, i.incarnation))
-                    .eq(next.islands.iter().map(|(id, i)| (id, i.incarnation)))
                 || !self.same_link_topology(next, moved))
         {
             return Err(CookError::NonCanonical);

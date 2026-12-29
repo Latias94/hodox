@@ -316,7 +316,17 @@ fn lifecycle<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>) {
         .unwrap(),
         None
     );
+    let staged = fixture.export(&live);
+    live.step_dirty_queue(5, 1, |_| hodox::BuildStepResult::Deferred)
+        .unwrap();
     let pending = fixture.export(&live);
+    assert!(
+        pending
+            .dirty_queue
+            .values()
+            .all(|work| work.deferral_count == 1)
+    );
+    close_delta(fixture, &staged, &pending, &live);
     assert_eq!(pending.work_order(), [(STATIC, PIER)]);
     assert_eq!(
         pending.work_order().first().copied(),

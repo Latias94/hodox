@@ -99,6 +99,8 @@ fn provisioned_navigation<V: hodox::SurfacePoint>() {
     let mut scratch = QueryScratch::with_capacity(128, 32);
     let mut out = PathOutput::with_capacity(32);
     let mut steps = Vec::with_capacity(32);
+    let mut rebound = PathCorridor::default();
+    rebound.reserve_for(32, 32);
     let work = QueryBudget(10000);
     // Both facades use the same planar solver in their local steering frame.
     let agents = [start, goals[0]].map(|s| {
@@ -182,6 +184,16 @@ fn provisioned_navigation<V: hodox::SurfacePoint>() {
                 SearchOutcome::Complete
             );
             assert_eq!(out.corridor.len(), 2);
+        });
+        let saved = out.corridor.export_state();
+        assert_no_allocations(|| {
+            assert_eq!(
+                rebound.rebind_into(&saved, &view, filter),
+                CorridorStatus::Valid
+            );
+        });
+        assert_eq!(rebound, out.corridor);
+        assert_no_allocations(|| {
             let r = q.find_path_to_any(start.point, &goals, filter, work, &mut scratch, &mut out);
             assert_eq!(
                 (r.outcome, r.selected_goal),
@@ -225,4 +237,35 @@ fn provisioned_navigation<V: hodox::SurfacePoint>() {
             assert_eq!(steps.last(), Some(&NavPathStep::Surface(goals[1].point)));
         });
     }
+}
+
+#[test]
+fn v20_masked_seam_digest_and_dirty_group_count_allocate_nothing() {
+    use hodox::{
+        DynamicObstacle2d,
+        identity::{AgentProfile, ObstacleId},
+    };
+    use hodox_cook::{RawMesh2d, TileGridSpec, mount_bundle_2d};
+    use verim::DVec2;
+    let _guard = DeterministicFpGuard::enter();
+    let bundle = RawMesh2d::new(
+        vec![[0., 0.], [2., 0.], [2., 1.], [0., 1.]],
+        vec![[0, 1, 2], [0, 2, 3]],
+        AgentProfile::humanoid_default(),
+    )
+    .compile(TileGridSpec::origin_zero(1.))
+    .unwrap();
+    let mut world = mount_bundle_2d(&bundle).unwrap();
+    let mut tx = world.begin_transaction();
+    tx.upsert_obstacle(
+        ObstacleId(1),
+        DynamicObstacle2d::aabb(DVec2::new(0.9, 0.4), DVec2::new(1.1, 0.6)),
+    );
+    world.commit(tx).unwrap();
+    assert!(!world.logical_state().seam_masks.is_empty());
+    let view = world.view();
+    assert_no_allocations(|| {
+        core::hint::black_box(world.digest());
+    });
+    assert_no_allocations(|| assert_eq!(view.dirty_group_count(), 1));
 }

@@ -481,6 +481,30 @@ mod planar {
     }
 
     #[test]
+    fn convex_restore_charges_exact_verification_before_reconstruction() {
+        let bundle = asset(0);
+        let mut world = mount_bundle_2d(&bundle).unwrap();
+        let polygon = CarvePolygon2d::regular_ngon(DVec2::splat(4.), 1., 4096).unwrap();
+        let mut tx = world.begin_transaction();
+        tx.upsert_obstacle(ObstacleId(1), DynamicObstacle2d::convex(polygon, [0., 1.]));
+        world.commit(tx).unwrap();
+        let saved =
+            capture_portable_2d(&world, Installed(&bundle), None, CaptureScope::Full).unwrap();
+        assert_eq!(saved.checkpoint.dirty_queue.len(), 1);
+        let bytes = saved.checkpoint.encode().unwrap();
+        // Enough for both copies of the ring and hull scratch, but not the exact verifier.
+        let mut budget = limited(1 << 20);
+        let decoded = PortableCheckpoint::decode_with_budget(&bytes, &mut budget).unwrap();
+        assert_eq!(
+            restore_portable_2d(&decoded, &saved.bundles, &mut budget).err(),
+            Some(CookError::Wire(WireError::BudgetExhausted))
+        );
+        let copy =
+            restore_portable_2d(&decoded, &saved.bundles, &mut BinaryBudget::default()).unwrap();
+        assert_eq!(copy.digest(), world.digest());
+    }
+
+    #[test]
     fn mutated_candidate_and_delta_share_a_bounded_stream() {
         let bundle = asset(0);
         let mut world = mount_bundle_2d(&bundle).unwrap();

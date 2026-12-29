@@ -325,6 +325,7 @@ pub(super) fn import_work<V: SurfacePoint>(work: &PortableDirtyWork) -> Result<D
     Ok(DirtyWork {
         group: work.group,
         first_enqueued_tick: work.first_enqueued_tick,
+        deferral_count: work.deferral_count,
         staged: work.staged.as_ref().map(import_replacement).transpose()?,
         footprints: work
             .footprints

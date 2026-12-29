@@ -151,14 +151,17 @@ impl Default for PortableCheckpoint {
     }
 }
 impl PortableCheckpoint {
-    /// Oldest unserved work first, with stable logical ties. Staged work is skipped.
+    /// Unstaged work ordered by deferrals, original waiting tick and tile key.
     pub fn work_order(&self) -> Vec<TileAddress> {
         let mut order: Vec<_> = self
             .dirty_queue
             .iter()
             .filter_map(|(key, work)| work.staged.is_none().then_some(*key))
             .collect();
-        order.sort_unstable_by_key(|key| (self.dirty_queue[key].first_enqueued_tick, *key));
+        order.sort_unstable_by_key(|key| {
+            let work = &self.dirty_queue[key];
+            (work.deferral_count, work.first_enqueued_tick, *key)
+        });
         order
     }
     fn bytes(&self) -> Vec<u8> {

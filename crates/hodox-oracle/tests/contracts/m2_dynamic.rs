@@ -117,7 +117,18 @@ fn inherited(x: f64, vertical: bool, span: [f64; 2]) -> BuildStepResult<P> {
 }
 fn strip(input: DirtyTile<'_, P>) -> BuildStepResult<P> {
     assert_eq!(input.base.vertices()[2].y, 1.);
-    inherited(f64::from(input.key.1.0), false, [0., 0.3])
+    // A cropped source edge needs an explicit fragment on each peer.
+    let interval = [0., 0.3];
+    let (tile, parents) = band(input.key.1.0.into(), false, interval, profile());
+    BuildStepResult::Ready(TileReplacement::Surface {
+        tile: Arc::new(tile),
+        origins: ReplacementFaceOrigins::Parents(parents.into()),
+        seams: vec![ReplacementSeam {
+            border: 7,
+            interval,
+            edge: if input.key.1 == A { (0, 1) } else { (1, 2) },
+        }],
+    })
 }
 fn path(v: &NavView2d, a: P, b: P) -> SearchOutcome {
     v.query().find_path(
