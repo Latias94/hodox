@@ -77,7 +77,7 @@ fn path(w: &NavWorld2d, from: DVec2, to: DVec2, f: NavQueryFilter) -> PathOutput
 #[test]
 fn area_and_carve_commute_and_restore_preserves_parents() {
     let _guard = DeterministicFpGuard::enter();
-    let build = |early| {
+    let build = |early: bool| {
         let mut w = world();
         for edit_area in [early, !early] {
             let mut tx = w.begin_transaction_at(31);
@@ -473,7 +473,12 @@ fn deferred_reports_specific_group_tile_and_budget() {
             reason: CarveFailure::Construction(CarveError::BudgetExceeded)
         }]
     );
-    assert_eq!(w.digest(), before);
+    assert_ne!(w.digest(), before);
+    assert_eq!(
+        w.logical_state().dirty_queue[&(STATIC, A)].deferral_count,
+        1
+    );
+    restore(&w);
     assert_eq!(w.view().oldest_dirty_tick(), Some(11));
     assert!(!w.view().masked_faces(A).is_empty());
     carve(&mut w);
@@ -740,3 +745,5 @@ fn projection_cost_sample_and_walls_observe_the_same_policy() {
     assert!(w.commit(tx).unwrap().changes.tile_keys.is_empty());
     assert!(Arc::ptr_eq(&before, &w.capture()));
 }
+
+mod regressions;

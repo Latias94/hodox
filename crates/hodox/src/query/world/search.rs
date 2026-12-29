@@ -165,6 +165,14 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         if t.is_some_and(|edge| edge.key != key) {
             return Err(Invalidated);
         }
+        // A rounded midpoint can fall strictly on the source side. Persist a
+        // representable destination entry so prefix consumption remains rebindable.
+        let entry = if matches!(key.1, Arrival::Portal { .. }) {
+            let tile = &self.tiles[&key.0.tile_key()];
+            projection::lift(tile, tile.index(key.0), V::from_xyz(entry).plane())
+        } else {
+            entry
+        };
         Ok(Visit {
             key: key.0,
             area: self.effective_area_by_index(
@@ -240,7 +248,7 @@ impl<V: SurfacePoint> Planner<'_, V> {
         open.relax(
             StateKey(from, Arrival::Start),
             start,
-            0.,
+            scratch::CompensatedCost::default(),
             heuristic(start, budget)?,
             None,
         )?;
@@ -254,12 +262,12 @@ impl<V: SurfacePoint> Planner<'_, V> {
                     last: state.parent.unwrap(),
                     selected,
                     point: state.point,
-                    cost: state.g,
+                    cost: state.g.value(),
                     kind: Complete,
                 });
             }
             let unit = root.face_cost(key, f);
-            let walk = |point| state.g + distance(state.point, point) * unit;
+            let walk = |point| state.g.add(distance(state.point, point) * unit);
             for goal in self.goals {
                 if self.multi {
                     budget.charge()?;
@@ -300,7 +308,7 @@ impl<V: SurfacePoint> Planner<'_, V> {
                                 last: i,
                                 selected: 0,
                                 point: p,
-                                cost: rank.1,
+                                cost: rank.1.value(),
                                 kind: Partial,
                             },
                         ));
@@ -322,8 +330,13 @@ impl<V: SurfacePoint> Planner<'_, V> {
                     } if key.island != edge.key.0.island => distance(from, to),
                     _ => distance(a, b),
                 };
-                let cost = walk(a) + span * rate;
-                open.relax(edge.key, b, cost, heuristic(b, budget)?, Some(i))?;
+                let cost = walk(a).add(span * rate);
+                let h = if cost.needs_dijkstra() {
+                    0.
+                } else {
+                    heuristic(b, budget)?
+                };
+                open.relax(edge.key, b, cost, h, Some(i))?;
             }
         }
         if root.incomplete {

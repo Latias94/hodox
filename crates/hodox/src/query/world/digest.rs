@@ -280,9 +280,8 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
         // The mask derives from face exclusions and coupled sheet coverage.
         // Include its effective fragment identities for checkpoint comparison.
-        let masked = self.seam_masks();
-        h.number(masked.len() as u64);
-        for ((island, border), part) in masked {
+        h.number(self.seam_masks.len() as u64);
+        for &((island, border), part) in self.seam_masks.keys() {
             h.number(island.0);
             h.number(border);
             h.number(part.into());
@@ -294,6 +293,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             h.coord(coord);
             h.number(p.group.0);
             h.number(p.first_enqueued_tick);
+            h.number(p.deferral_count);
             h.number(p.footprints.len() as u64);
             for o in &p.footprints {
                 h.obstacle(o);

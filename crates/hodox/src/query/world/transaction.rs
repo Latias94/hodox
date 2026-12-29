@@ -19,6 +19,8 @@ pub enum TransactionError {
     InvalidVariant,
     /// The authored triangle index is outside the product.
     InvalidBaseFace,
+    /// A surface no longer resolves to the same island occupant and product.
+    InvalidSurface,
     /// Non-finite or inverted obstacle bounds or negative padding.
     InvalidObstacle,
     /// Replacement is incompatible with the selected product or leaves a blocked interior.
@@ -108,7 +110,7 @@ pub struct NavTransaction<V> {
     pub(super) motion: motion::Motion<V>,
     pub(super) anchors: BTreeMap<OffMeshLinkId, [LinkAnchor<V>; 2]>,
     next_link: u64,
-    pub(super) policy_tiles: BTreeMap<TileProductKey, areas::PolicyEdit>,
+    pub(super) area_edits: Vec<areas::AreaEdit>,
     tick: u64,
     variants: BTreeMap<TileKey, TileVariantId>,
     obstacles: BTreeMap<ObstacleId, Option<DynamicObstacle<V>>>,
@@ -280,7 +282,7 @@ impl<V: SurfacePoint> NavWorld<V> {
         NavTransaction {
             tick,
             next_link: self.root.next_link,
-            policy_tiles: BTreeMap::new(),
+            area_edits: Vec::new(),
             motion: motion::Motion::default(),
             anchors: BTreeMap::new(),
             variants: BTreeMap::new(),
@@ -310,7 +312,7 @@ impl<V: SurfacePoint> NavWorld<V> {
         if self.root.provisional.is_some() {
             if !tx.motion.is_empty()
                 || tx.next_link != self.root.next_link
-                || !tx.policy_tiles.is_empty()
+                || !tx.area_edits.is_empty()
                 || !tx.anchors.is_empty()
                 || !tx.tiles.is_empty()
                 || !tx.variants.is_empty()
@@ -353,7 +355,7 @@ impl<V: SurfacePoint> NavWorld<V> {
         });
         if tx.motion.is_empty()
             && tx.next_link == old.next_link
-            && tx.policy_tiles.is_empty()
+            && tx.area_edits.is_empty()
             && tx.anchors.is_empty()
             && tx.tiles.is_empty()
             && tx.variants.is_empty()
@@ -412,7 +414,7 @@ impl<V: SurfacePoint> NavWorld<V> {
                 next.mounted.remove(&coord);
             }
         }
-        let policy_tiles = next.apply_policy(old, &tiles, tx.policy_tiles)?;
+        let policy_tiles = next.apply_policy(old, &tiles, tx.area_edits, &tx.variants)?;
         for (coord, id) in tx.variants {
             let m = next
                 .mounted

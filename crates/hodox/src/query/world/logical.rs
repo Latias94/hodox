@@ -49,12 +49,43 @@ pub struct NavWorldLogicalState<V> {
     pub face_masks: BTreeMap<TileKey, Arc<[u32]>>,
     /// Source border and zero-based fragment index in canonical order.
     pub seam_masks: BTreeSet<(SeamKey, u32)>,
-    /// Work keyed by tile, scheduled by waiting age then tile key.
+    /// Work keyed by tile, scheduled by deferrals, waiting age and tile key.
     pub dirty_queue: BTreeMap<TileKey, DirtyWork<V>>,
     /// Optional validated successor pending a host decision.
     pub provisional: Option<Box<Self>>,
 }
 impl<V: SurfacePoint> NavWorldLogicalState<V> {
+    /// Check island history across a provisional transition, independently of
+    /// products and links. Retired slots retain their incarnation high-water mark.
+    pub fn valid_island_successor(&self, after: &Self) -> bool {
+        let changed = after.topology > self.topology;
+        if after.topology < self.topology || after.pose < self.pose {
+            return false;
+        }
+        let mut ids = self
+            .islands
+            .keys()
+            .chain(self.retired_islands.keys())
+            .chain(after.islands.keys())
+            .chain(after.retired_islands.keys());
+        ids.all(|id| {
+            let before = (self.islands.get(id), self.retired_islands.get(id));
+            let next = (after.islands.get(id), after.retired_islands.get(id));
+            match (before, next) {
+                ((Some(a), None), (Some(b), None)) if a.incarnation == b.incarnation => {
+                    b.pose_revision >= a.pose_revision
+                        && (a.pose == b.pose || b.pose_revision > a.pose_revision)
+                        && (a == b || after.pose > self.pose)
+                }
+                ((Some(a), None), (Some(b), None)) => changed && b.incarnation > a.incarnation,
+                ((Some(a), None), (None, Some(k))) => changed && *k >= a.incarnation,
+                ((None, Some(k)), (Some(b), None)) => changed && b.incarnation > *k,
+                ((None, Some(k)), (None, Some(n))) => n == k || (changed && n > k),
+                ((None, None), (Some(_), None) | (None, Some(_))) => changed,
+                _ => false,
+            }
+        })
+    }
     fn valid_successor(&self, after: &Self) -> bool {
         if after.topology < self.topology
             || after.pose < self.pose
@@ -69,19 +100,10 @@ impl<V: SurfacePoint> NavWorldLogicalState<V> {
         {
             return false;
         }
-        // Mount and retirement change topology. Motion concerns only an
-        // occupant that survives on both sides of the provisional gate.
-        let mut structural = self.islands.len() != after.islands.len();
-        for (id, prior) in &self.islands {
-            match after.islands.get(id) {
-                Some(next) if prior.incarnation == next.incarnation => {
-                    if prior != next && after.pose == self.pose {
-                        return false;
-                    }
-                }
-                _ => structural = true,
-            }
+        if !self.valid_island_successor(after) {
+            return false;
         }
+        let mut structural = false;
         for id in self.links.keys().chain(after.links.keys()) {
             let a = self.links.get(id);
             let b = after.links.get(id);
@@ -121,12 +143,6 @@ fn directory<K: Ord + Clone, T: Clone>(map: BTreeMap<K, T>) -> PagedCowMap<K, T>
     result
 }
 impl<V: SurfacePoint> NavSnapshot<V> {
-    pub(super) fn seam_masks(&self) -> BTreeSet<(SeamKey, u32)> {
-        self.borders
-            .iter()
-            .filter_map(|(_, r)| (!r.reverse && r.masked).then_some((r.id, r.part)))
-            .collect()
-    }
     fn logical(&self) -> NavWorldLogicalState<V> {
         let links = self
             .links
@@ -157,7 +173,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             area_overrides: export(&self.area_overrides),
             obstacles: export(&self.obstacles),
             face_masks: export(&self.masks),
-            seam_masks: self.seam_masks(),
+            seam_masks: self.seam_masks.keys().copied().collect(),
             dirty_queue: export(&self.dirty),
             provisional: self
                 .provisional
@@ -311,6 +327,10 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     root.check_fragments(key, &product, seams, origins)
                         .map_err(TransactionError::Surface)?;
                 }
+                if let TileReplacement::Inherited { origins, .. } = overlay {
+                    root.check_inherited(key, &product, origins)
+                        .map_err(TransactionError::Surface)?;
+                }
                 if let Some(origins) = overlay.origins() {
                     if !crate::carve::contained(m.selected(), &product, origins) {
                         return Err(InvalidLogicalState);
@@ -333,11 +353,12 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             return Err(InvalidLogicalState);
         }
         root.validate_work()?;
+        root.refresh_group_count();
         let empty = Self::default();
         root.validate_borders(&empty, &BTreeSet::new())
             .map_err(TransactionError::Surface)?;
         root.refresh_openings(&empty, &mut BTreeSet::new());
-        if root.seam_masks() != state.seam_masks {
+        if !root.seam_masks.keys().eq(state.seam_masks.iter()) {
             return Err(InvalidLogicalState);
         }
         for (id, l) in state.links {

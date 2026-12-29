@@ -215,8 +215,7 @@ impl Portal<'_> {
         if self.reverse {
             core::mem::swap(&mut a, &mut b);
         }
-        self.interval(project_segment(flat(p), flat(a), flat(b)))
-            .is_some()
+        crate::math::collinear_interval(a, b, p, self.intervals).is_some()
     }
     pub(super) fn crossing_interval(
         &self,

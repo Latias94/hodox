@@ -101,8 +101,20 @@ pub struct SurfaceMotionResult<V> {
     pub remaining_distance: f64,
 }
 
+fn magnitude(v: DVec3) -> f64 {
+    let len = v.length();
+    if len.is_normal() {
+        return len;
+    }
+    let m = v.x.abs().max(v.y.abs()).max(v.z.abs());
+    if m == 0. {
+        return len;
+    }
+    (v / m).length() * m
+}
+
 struct Walk<'a, V> {
-    root: &'a NavSnapshot<V>,
+    view: &'a NavView<V>,
     filter: &'a NavQueryFilter,
     budget: QueryBudget,
     visits: &'a mut [SurfaceVisit],
@@ -114,6 +126,62 @@ struct Walk<'a, V> {
 impl<V: SurfacePoint> Walk<'_, V> {
     fn charge(&mut self) -> Result<(), SurfaceMotionOutcome> {
         self.budget.charge().map_err(|_| BudgetExhausted)
+    }
+    // Measure the two representable world endpoints. In particular, local
+    // progress on a distant deck may round away or leave the lifted plane.
+    fn step_length(&self, key: SurfaceKey, end: DVec3) -> Option<f64> {
+        let pose = self.view.root.frame(key.island);
+        let point = pose.local_to_world(V::from_xyz(end));
+        if key.island != IslandId(0) {
+            self.view
+                .query()
+                .validate_location(SurfaceLocation { key, point }, self.filter)?;
+        }
+        let delta = point.xyz() - pose.local_to_world(self.local.point).xyz();
+        let length = magnitude(delta);
+        length.is_finite().then_some(length)
+    }
+    fn approach(&mut self, end: DVec3) -> bool {
+        let key = self.local.key;
+        let Some(length) = self.step_length(key, end) else {
+            return false;
+        };
+        if length <= self.allowance {
+            if length == 0. && end != self.local.point.xyz() {
+                return false;
+            }
+            self.travel(end, length);
+            return self.allowance > 0.;
+        }
+        let tile = &self.view.root.tiles[&key.tile_key()];
+        let face = tile.index(key);
+        let start = self.local.point.xyz();
+        let mut best = (start, 0.);
+        // Positive binary64 bit patterns are ordered. Search the entire
+        // representable interval, including very small fractions.
+        let (mut lo, mut hi) = (0u64, 1f64.to_bits());
+        let mut t = self.allowance / length;
+        while hi - lo > 1 {
+            let q = interpolate(start, end, t);
+            let candidate = projection::lift(tile, face, DVec2::new(q.x, q.z));
+            if let Some(actual) = self
+                .step_length(key, candidate)
+                .filter(|&d| d <= self.allowance)
+            {
+                if actual > best.1 {
+                    best = (candidate, actual);
+                }
+                if actual == self.allowance {
+                    break;
+                }
+                lo = t.to_bits();
+            } else {
+                hi = t.to_bits();
+            }
+            t = f64::from_bits(lo + (hi - lo) / 2);
+        }
+        self.travel(best.0, best.1);
+        false
     }
     fn travel(&mut self, point: DVec3, length: f64) {
         self.allowance = (self.allowance - length).max(0.);
@@ -128,9 +196,11 @@ impl<V: SurfacePoint> Walk<'_, V> {
         p: DVec2,
     ) -> Result<(), SurfaceMotionOutcome> {
         self.charge()?;
-        let tile = &self.root.tiles[&portal.dest.tile_key()];
+        let tile = &self.view.root.tiles[&portal.dest.tile_key()];
         let landing = projection::lift(tile, tile.index(portal.dest), p);
-        let step = (landing - self.local.point.xyz()).length();
+        let step = self
+            .step_length(portal.dest, landing)
+            .ok_or(StoppedAtWall)?;
         if step > self.allowance {
             return Err(StoppedAtWall);
         }
@@ -152,6 +222,7 @@ impl<V: SurfacePoint> Walk<'_, V> {
     // every half-edge, even when several portals meet at one vertex.
     fn fan(&mut self, vertex: DVec2, to: DVec2) -> Result<Option<usize>, SurfaceMotionOutcome> {
         let exit = self
+            .view
             .root
             .vertex_exit(self.local.key, vertex, to, self.filter, || {
                 self.budget.charge().ok()
@@ -159,7 +230,7 @@ impl<V: SurfacePoint> Walk<'_, V> {
             .ok_or(BudgetExhausted)?;
         while self.local.key != exit.key {
             let key = self.local.key;
-            let tile = &self.root.tiles[&key.tile_key()];
+            let tile = &self.view.root.tiles[&key.tile_key()];
             let i = tile
                 .points(tile.index(key))
                 .iter()
@@ -167,6 +238,7 @@ impl<V: SurfacePoint> Walk<'_, V> {
                 .ok_or(StoppedAtWall)?;
             let side = if exit.clockwise { i } else { (i + 2) % 3 } as u8;
             let portal = self
+                .view
                 .root
                 .portal(key, side, self.filter)
                 .ok_or(StoppedAtWall)?;
@@ -194,7 +266,7 @@ impl<V: SurfacePoint> Walk<'_, V> {
         let mut last_contact = None;
         while self.allowance > 0. && heading != DVec2::ZERO {
             let key = self.local.key;
-            let tile = &self.root.tiles[&key.tile_key()];
+            let tile = &self.view.root.tiles[&key.tile_key()];
             let face = tile.index(key);
             let tri = tile.points(face).map(V::plane);
             if !to.is_finite() {
@@ -212,17 +284,9 @@ impl<V: SurfacePoint> Walk<'_, V> {
                 }
             };
             let end = projection::lift(tile, face, p);
-            let delta = end - self.local.point.xyz();
-            let length = delta.length();
-            if length >= self.allowance {
-                let q = interpolate(self.local.point.xyz(), end, self.allowance / length);
-                self.travel(
-                    projection::lift(tile, face, DVec2::new(q.x, q.z)),
-                    self.allowance,
-                );
+            if !self.approach(end) {
                 break;
             }
-            self.travel(end, length);
             let Some((side, vertex)) = exit else { break };
             let wall = if let Some(vertex) = vertex {
                 let Some(side) = self.fan(vertex, to)? else {
@@ -230,7 +294,7 @@ impl<V: SurfacePoint> Walk<'_, V> {
                 };
                 side
             } else {
-                if let Some(portal) = self.root.portal(key, side as u8, self.filter)
+                if let Some(portal) = self.view.root.portal(key, side as u8, self.filter)
                     && let Some(index) =
                         portal.crossing_interval(from, to, tri[side], tri[(side + 1) % 3])
                 {
@@ -240,11 +304,11 @@ impl<V: SurfacePoint> Walk<'_, V> {
                 side
             };
             let key = self.local.key;
-            let pose = self.root.frame(key.island);
-            let tile = &self.root.tiles[&key.tile_key()];
+            let pose = self.view.root.frame(key.island);
+            let tile = &self.view.root.tiles[&key.tile_key()];
             let points = tile.points(tile.index(key));
             let (a, b) = (points[wall], points[(wall + 1) % 3]);
-            let portal = self.root.portal(key, wall as u8, self.filter);
+            let portal = self.view.root.portal(key, wall as u8, self.filter);
             let ends = walk::fragments(a.xyz(), b.xyz(), portal)
                 .min_by(|(_, x), (_, y)| {
                     let dist = |&[a, b]: &[DVec3; 2]| {
@@ -280,8 +344,12 @@ impl<V: SurfacePoint> Walk<'_, V> {
             last_contact = Some(self.local.point);
             slides += 1;
         }
-        if self.result.hit_wall.is_some() {
-            Err(SlidToStop)
+        if self.result.hit_wall.is_some() || self.result.remaining_distance > 0. {
+            Err(if mode == SurfaceMotionMode::Slide {
+                SlidToStop
+            } else {
+                StoppedAtWall
+            })
         } else {
             Ok(())
         }
@@ -318,7 +386,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             return result;
         };
         let pose = self.0.root.frame(local.key.island);
-        let distance = request.displacement.xyz().length();
+        let distance = magnitude(request.displacement.xyz());
         if !distance.is_finite() {
             return result;
         }
@@ -338,7 +406,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         };
         result.visited_count = 1;
         let mut walk = Walk {
-            root: &self.0.root,
+            view: self.0,
             filter: f,
             budget: request.budget,
             visits: visited_out,

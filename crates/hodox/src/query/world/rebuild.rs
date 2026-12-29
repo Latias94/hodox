@@ -36,6 +36,21 @@ pub(crate) fn intrudes<V: SurfacePoint>(tile: &NavTile<V>, o: &DynamicObstacle<V
 }
 
 impl<V: SurfacePoint> NavSnapshot<V> {
+    pub(super) fn refresh_group_count(&mut self) {
+        self.dirty_group_count = self
+            .dirty
+            .values()
+            .map(|w| w.group)
+            .collect::<BTreeSet<_>>()
+            .len();
+    }
+    fn discard_stages(&mut self, group: CoupledGroupId) {
+        for (key, work) in self.dirty.clone().iter() {
+            if work.group == group && work.staged.is_some() {
+                self.dirty.get_mut(key).unwrap().staged = None;
+            }
+        }
+    }
     fn cover(&mut self, coord: TileKey, obstacle: &DynamicObstacle<V>) -> bool {
         let tile = &self.tiles[&coord];
         let mut hits = Vec::new();
@@ -97,6 +112,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 key,
                 DirtyWork {
                     group,
+                    deferral_count: 0,
                     first_enqueued_tick: first,
                     staged: None,
                     footprints,
@@ -218,7 +234,9 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 p.sheets.dedup();
             }
         }
-        self.merge_dependencies()
+        self.merge_dependencies()?;
+        self.refresh_group_count();
+        Ok(())
     }
 
     pub(super) fn check_overlay(
@@ -248,7 +266,11 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     .map_err(TransactionError::Surface)?;
                 (tile, origins)
             }
-            TileReplacement::Inherited { tile, origins } => (tile, origins),
+            TileReplacement::Inherited { tile, origins } => {
+                self.check_inherited(coord, tile, origins)
+                    .map_err(TransactionError::Surface)?;
+                (tile, origins)
+            }
         };
         if tile.triangles().is_empty()
             || tile.profile() != base.profile()
@@ -289,6 +311,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             self.masks.remove(&k);
             self.dirty.remove(&k);
         }
+        self.dirty_group_count -= 1;
         Ok(())
     }
 }
@@ -304,7 +327,7 @@ pub struct DirtyPublication {
     pub delta: PortalDelta,
 }
 impl<V: SurfacePoint> NavWorld<V> {
-    /// Oldest unserved tile, ties by island and coordinate. Staged results stay private.
+    /// Least deferred tile, ties by age, island and coordinate. Staged results stay private.
     pub fn next_dirty_tile(&self) -> Option<DirtyTile<'_, V>> {
         self.next_eligible(&BTreeSet::new())
     }
@@ -314,7 +337,7 @@ impl<V: SurfacePoint> NavWorld<V> {
             .dirty
             .iter()
             .filter(|(_, p)| p.staged.is_none() && !deferred.contains(&p.group))
-            .min_by_key(|(key, p)| (p.first_enqueued_tick, **key))?;
+            .min_by_key(|(key, p)| (p.deferral_count, p.first_enqueued_tick, **key))?;
         Some(DirtyTile {
             key,
             first_enqueued_tick: p.first_enqueued_tick,
@@ -363,11 +386,16 @@ impl<V: SurfacePoint> NavWorld<V> {
         }
         let mut tx = self.begin_transaction();
         tx.completion = Some((group, key, tile));
-        self.commit(tx).map(Some)
+        self.commit(tx).map(Some).inspect_err(|_| {
+            // Joint validation cannot attribute the conflict to either peer.
+            // Keep all masks, but let every participant provide a fresh result.
+            Arc::make_mut(&mut self.root).discard_stages(group);
+        })
     }
     /// Spend at most `budget` units. A builder returning `None` leaves the mask
     /// and unfinished work in place. Every builder sees the immutable selection.
-    /// A validation error rolls back this entire call, including private progress.
+    /// Validation errors roll back this call. A joint conflict also revokes
+    /// earlier private stages of that group so every peer can be rebuilt.
     pub fn step_dirty_queue<R: Into<BuildStepResult<V>>>(
         &mut self,
         tick: u64,
@@ -444,6 +472,9 @@ impl<V: SurfacePoint> NavWorld<V> {
             DirtyTile<'_, V>,
         ) -> Result<BuildStepResult<V>, CarveFailure>,
     ) -> Result<StepCarveReport, TransactionError> {
+        if self.root.provisional.is_some() && budget > 0 && !self.root.dirty.is_empty() {
+            return Err(TransactionError::ProvisionalConflict);
+        }
         // Never lose the output of an earlier group if a later validation fails.
         let mut batch = Self {
             root: self.capture(),
@@ -502,7 +533,26 @@ impl<V: SurfacePoint> NavWorld<V> {
                         reason: CarveFailure::Validation(error),
                     });
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if !batch
+                        .root
+                        .dirty
+                        .values()
+                        .any(|w| w.group == group && w.staged.is_some())
+                    {
+                        Arc::make_mut(&mut self.root).discard_stages(group);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if !deferred.is_empty() {
+            let root = Arc::make_mut(&mut batch.root);
+            for (key, work) in root.dirty.clone().iter() {
+                if deferred.contains(&work.group) {
+                    root.dirty.get_mut(key).unwrap().deferral_count =
+                        work.deferral_count.saturating_add(1);
+                }
             }
         }
         *self = batch;

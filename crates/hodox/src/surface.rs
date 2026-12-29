@@ -130,6 +130,29 @@ pub(crate) fn elevation([a, b, c]: [DVec3; 3], p: DVec2) -> f64 {
     if p == w {
         return c.y;
     }
+    // An edge belongs to both faces. Its elevation cannot depend on the
+    // opposite vertex or on which owner supplied the winding.
+    for (mut x, mut y) in [(a, b), (b, c), (c, a)] {
+        if [x.x, x.z, x.y] > [y.x, y.z, y.y] {
+            core::mem::swap(&mut x, &mut y);
+        }
+        let l = DVec2::new(x.x, x.z);
+        let r = DVec2::new(y.x, y.z);
+        if p.min(l.min(r)) == l.min(r) && p.max(l.max(r)) == l.max(r) && orient(l, r, p) == 0. {
+            let t = crate::math::project_segment(
+                crate::math::flat(p),
+                crate::math::flat(l),
+                crate::math::flat(r),
+            )
+            .clamp(0., 1.);
+            let d = y.y - x.y;
+            return canonicalize_f64(if d.is_finite() {
+                x.y + d * t
+            } else {
+                x.y * (1. - t) + y.y * t
+            });
+        }
+    }
     // Each numerator shares its denominator's scale even when the true
     // double area lies below the smallest representable binary64 value.
     let weight = |t| {

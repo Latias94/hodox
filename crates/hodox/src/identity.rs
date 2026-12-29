@@ -59,7 +59,9 @@ impl TileProductKey {
     }
 }
 
-/// Stable reference to one authored triangle inside an immutable tile product.
+/// Authored face of the current occupant at this island, coordinate and variant.
+/// This address carries no incarnation. Resolve persisted [`SurfaceKey`] values
+/// again after streaming, or use the transaction's surface area methods.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BaseFaceRef {
     /// Owning immutable tile product.

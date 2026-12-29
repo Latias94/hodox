@@ -197,14 +197,44 @@ mod comparisons {
         terms.map(|(v, e)| scaled(v, e - base))
     }
 
+    // Use double areas throughout so halving cannot erase the smallest triangle.
     pub(crate) fn area_weight(points: [DVec2; 3], area: f64) -> (f64, i32) {
         if area.is_normal() {
             let e = (area.to_bits() >> 52) as i32 - 1023;
             (area * power(-e), e)
         } else {
             let (v, e) = exact(points);
-            (v.abs(), e - 1)
+            (v.abs(), e)
         }
+    }
+
+    /// Locate a collinear point without rounding its parameter. Intersect the
+    /// segment with a coordinate line through the point on a nonconstant axis.
+    pub(crate) fn collinear_interval(
+        a: DVec2,
+        b: DVec2,
+        p: DVec2,
+        spans: &[[f64; 2]],
+    ) -> Option<usize> {
+        if p.min(a.min(b)) != a.min(b) || p.max(a.max(b)) != a.max(b) || orient(a, b, p) != 0. {
+            return None;
+        }
+        let (from, to) = if a.x != b.x {
+            (DVec2::new(p.x, 0.), DVec2::new(p.x, 1.))
+        } else {
+            (DVec2::new(0., p.y), DVec2::new(1., p.y))
+        };
+        let cmp = |t: f64| {
+            if p == a {
+                0f64.partial_cmp(&t).expect("finite span")
+            } else if p == b {
+                1f64.partial_cmp(&t).expect("finite span")
+            } else {
+                compare_intersection_parameter(from, to, a, b, t)
+            }
+        };
+        let i = spans.partition_point(|s| cmp(s[1]).is_gt());
+        spans.get(i).filter(|s| cmp(s[0]).is_ge()).map(|_| i)
     }
 
     // A and B strictly straddle the directed ray. The zero of

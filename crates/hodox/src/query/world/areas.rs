@@ -25,21 +25,7 @@ pub struct ResolvedSurface<'a, V> {
 impl<V: SurfacePoint> NavView<V> {
     /// Resolve the full logical identity against this occupant and visible geometry.
     pub fn resolve_surface(&self, key: SurfaceKey) -> Option<ResolvedSurface<'_, V>> {
-        if self.island(key.island)?.incarnation != key.incarnation {
-            return None;
-        }
-        let coord = key.tile_key();
-        let tile = self.root.tiles.get(&coord)?;
-        let face = tile.resolve_face(key)?;
-        let (base, area) = self.root.effective_face(coord, face);
-        Some(ResolvedSurface {
-            key,
-            tile,
-            face,
-            base,
-            area,
-            masked: self.root.masked(coord, face),
-        })
+        self.root.resolve_surface(key)
     }
     /// Effective area after resolving child provenance and runtime policy.
     pub fn effective_area(&self, key: SurfaceKey) -> Option<NavAreaId> {
@@ -86,12 +72,7 @@ impl<V: SurfacePoint> NavView<V> {
     }
     /// Number of independent publication groups.
     pub fn dirty_group_count(&self) -> usize {
-        self.root
-            .dirty
-            .values()
-            .map(|w| w.group)
-            .collect::<BTreeSet<_>>()
-            .len()
+        self.root.dirty_group_count
     }
     /// Earliest retained enqueue tick among pending tiles.
     pub fn oldest_dirty_tick(&self) -> Option<u64> {
@@ -103,40 +84,60 @@ impl<V: SurfacePoint> NavView<V> {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct PolicyEdit {
+#[derive(Debug)]
+pub(super) enum AreaEdit {
+    Face(BaseFaceRef, Option<NavAreaId>),
+    Surface(SurfaceKey, Option<NavAreaId>),
+    Reset(TileProductKey),
+}
+#[derive(Default)]
+struct PolicyEdit {
     reset: bool,
     faces: BTreeMap<u32, Option<NavAreaId>>,
 }
 impl<V> NavTransaction<V> {
-    /// Relabel an immutable parent and all of its visible children.
+    /// Relabel the current occupant's parent and all of its visible children.
     pub fn set_face_area(&mut self, base: BaseFaceRef, area: NavAreaId) {
-        self.policy_tiles
-            .entry(base.product)
-            .or_default()
-            .faces
-            .insert(base.face, Some(area));
+        self.area_edits.push(AreaEdit::Face(base, Some(area)));
     }
-    /// Restore the authored label for one parent.
+    /// Restore the authored label for the current occupant's parent.
     pub fn clear_face_area(&mut self, base: BaseFaceRef) {
-        self.policy_tiles
-            .entry(base.product)
-            .or_default()
-            .faces
-            .insert(base.face, None);
+        self.area_edits.push(AreaEdit::Face(base, None));
+    }
+    /// Relabel the visible face's immutable parent. Commit checks the occupant
+    /// and rejects a concurrent product replacement or selection change.
+    /// Within one incarnation, a reused sheet and logical face ID identify
+    /// the same surface. Assign fresh IDs to unrelated replacement geometry.
+    pub fn set_surface_area(&mut self, surface: SurfaceKey, area: NavAreaId) {
+        self.area_edits.push(AreaEdit::Surface(surface, Some(area)));
+    }
+    /// Restore the authored label with the same checks as [`Self::set_surface_area`].
+    pub fn clear_surface_area(&mut self, surface: SurfaceKey) {
+        self.area_edits.push(AreaEdit::Surface(surface, None));
     }
     /// Reset a variant's policy, discarding earlier edits to it in this transaction.
     pub fn clear_tile_area_overrides(&mut self, product: TileProductKey) {
-        self.policy_tiles.insert(
-            product,
-            PolicyEdit {
-                reset: true,
-                ..Default::default()
-            },
-        );
+        self.area_edits.push(AreaEdit::Reset(product));
     }
 }
 impl<V: SurfacePoint> NavSnapshot<V> {
+    fn resolve_surface(&self, key: SurfaceKey) -> Option<ResolvedSurface<'_, V>> {
+        if self.islands.get(&key.island)?.incarnation != key.incarnation {
+            return None;
+        }
+        let coord = key.tile_key();
+        let tile = self.tiles.get(&coord)?;
+        let face = tile.resolve_face(key)?;
+        let (base, area) = self.effective_face(coord, face);
+        Some(ResolvedSurface {
+            key,
+            tile,
+            face,
+            base,
+            area,
+            masked: self.masked(coord, face),
+        })
+    }
     fn area_for_parent(&self, base: BaseFaceRef, authored: NavAreaId) -> NavAreaId {
         self.area_overrides
             .get(&base.product)
@@ -175,7 +176,8 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         &mut self,
         old: &Self,
         replaced: &BTreeSet<TileKey>,
-        edits: BTreeMap<TileProductKey, PolicyEdit>,
+        edits: Vec<AreaEdit>,
+        variants: &BTreeMap<TileKey, TileVariantId>,
     ) -> Result<BTreeSet<TileKey>, TransactionError> {
         for &(island, coord) in replaced {
             let key = |variant| TileProductKey {
@@ -198,7 +200,38 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 }
             }
         }
-        for (product, edit) in edits {
+        let mut policies = BTreeMap::<TileProductKey, PolicyEdit>::new();
+        for edit in edits {
+            let (base, area) = match edit {
+                AreaEdit::Face(base, area) => (base, area),
+                AreaEdit::Reset(product) => {
+                    policies.insert(
+                        product,
+                        PolicyEdit {
+                            reset: true,
+                            ..Default::default()
+                        },
+                    );
+                    continue;
+                }
+                AreaEdit::Surface(key, area) => {
+                    let coord = key.tile_key();
+                    if replaced.contains(&coord) || variants.contains_key(&coord) {
+                        return Err(TransactionError::InvalidSurface);
+                    }
+                    let face = self
+                        .resolve_surface(key)
+                        .ok_or(TransactionError::InvalidSurface)?;
+                    (face.base, area)
+                }
+            };
+            policies
+                .entry(base.product)
+                .or_default()
+                .faces
+                .insert(base.face, area);
+        }
+        for (product, edit) in policies {
             let tile = self
                 .mounted
                 .get(&product.tile_key())

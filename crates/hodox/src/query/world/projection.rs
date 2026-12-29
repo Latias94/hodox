@@ -530,9 +530,6 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                         return None;
                     }
                     let (a, b) = (tri[side], tri[(side + 1) % 3]);
-                    if orient(a, b, p) != 0. {
-                        return None;
-                    }
                     let portal = root.portal(key, side as u8, &all)?;
                     if Some(portal.dest) == prev || !portal.admits_point(a, b, p) {
                         return None;

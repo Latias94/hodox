@@ -66,15 +66,11 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                             return None;
                         };
                         let [p, q] = if reverse { [b, a] } else { [a, b] };
-                        let t = validation::parameter([p, q], point.plane())?;
+                        let spans = self.product_intervals(island, s).ok()?;
+                        crate::math::collinear_interval(p, q, point.plane(), &spans)?;
                         let other = self.mounted[&(island, coord)].selected();
                         let y = other.height_at(peer.0, point.plane().x, point.plane().y)?;
-                        (y == point.xyz().y
-                            && s.seam
-                                .admissible_intervals(tile.profile(), false)
-                                .iter()
-                                .any(|&[l, h]| l <= t && t <= h))
-                        .then_some((coord, peer.0))
+                        (y == point.xyz().y).then_some((coord, peer.0))
                     })
                 };
                 if let Some((coord, face)) = neighbor {

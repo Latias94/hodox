@@ -100,6 +100,8 @@ struct Solid<V> {
 }
 impl<V: SurfacePoint> Solid<V> {
     fn new(obstacle: DynamicObstacle<V>, profile: AgentProfile, limit: usize) -> CarveResult<Self> {
+        #[cfg(all(test, feature = "2d"))]
+        tests::BUILDS.with(|count| count.set(count.get() + 1));
         let (lo, hi) = obstacle.bounds(profile);
         let exact = |x| ExactRat::from_f64(x, limit);
         let zero = exact(0.)?;
@@ -161,19 +163,24 @@ impl<V: SurfacePoint> Solid<V> {
         let high = first.max(second).max(third);
         low.min(self.hi) == low && high.max(self.lo) == high
     }
-    fn blocker(&self, height: &Line, limit: usize) -> CarveResult<Blocker> {
+    fn slab(&self, height: &Line, limit: usize) -> CarveResult<[Line; 2]> {
         let [x, z, constant] = &height.0;
+        Ok([
+            Line([
+                x.clone(),
+                z.clone(),
+                constant.sub(&ExactRat::from_f64(self.lo.y, limit)?, limit)?,
+            ]),
+            Line([
+                x.negated(),
+                z.negated(),
+                ExactRat::from_f64(self.hi.y, limit)?.sub(constant, limit)?,
+            ]),
+        ])
+    }
+    fn blocker(&self, height: &Line, limit: usize) -> CarveResult<Blocker> {
         let mut lines = self.sides.clone();
-        lines.push(Line([
-            x.clone(),
-            z.clone(),
-            constant.sub(&ExactRat::from_f64(self.lo.y, limit)?, limit)?,
-        ]));
-        lines.push(Line([
-            x.negated(),
-            z.negated(),
-            ExactRat::from_f64(self.hi.y, limit)?.sub(constant, limit)?,
-        ]));
+        lines.extend(self.slab(height, limit)?);
         Ok(Blocker { lines })
     }
 }
@@ -185,13 +192,20 @@ pub(crate) fn shape_intrudes<V: SurfacePoint>(
 ) -> CarveResult<bool> {
     let limit = 512;
     let solid = Solid::new(o.clone(), tile.profile(), limit)?;
+    solid_intrudes(tile, &solid, limit)
+}
+fn solid_intrudes<V: SurfacePoint>(
+    tile: &NavTile<V>,
+    solid: &Solid<V>,
+    limit: usize,
+) -> CarveResult<bool> {
     let mut blocked = Ok(false);
     tile.visit_candidates(V::from_xyz(solid.lo), V::from_xyz(solid.hi), |i| {
         if blocked == Ok(false) {
             blocked = (|| {
                 let parent = Parent::new(tile.points(i).map(V::xyz), limit)?;
-                let blocker = solid.blocker(&parent.height, limit)?;
-                planar::intersects(&parent.points, &blocker.lines, limit)
+                let slab = solid.slab(&parent.height, limit)?;
+                planar::intersects(&parent.points, solid.sides.iter().chain(&slab), limit)
             })();
         }
     });
@@ -309,11 +323,10 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
     }
 
     pub(super) fn validate(&self, tile: &NavTile<V>) -> CarveResult<()> {
-        if self
-            .solids
-            .iter()
-            .any(|bounds| crate::query::intrudes(tile, &bounds.obstacle))
-        {
+        if self.solids.iter().any(|solid| match solid.obstacle.shape {
+            ObstacleShape::Aabb { .. } => crate::query::intrudes(tile, &solid.obstacle),
+            _ => solid_intrudes(tile, solid, 512).unwrap_or(true),
+        }) {
             return Err(CarveError::PrecisionLoss);
         }
         for footprint in &self.footprints {
@@ -327,5 +340,38 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "2d"))]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::d2::prelude::*;
+    use core::cell::Cell;
+    std::thread_local! {pub(super) static BUILDS: Cell<usize> = const { Cell::new(0) };}
+
+    #[test]
+    fn scene_reuses_supports_for_every_candidate_face() {
+        let _guard = DeterministicFpGuard::enter();
+        let tile = NavTile2d::from_triangles(
+            [DVec2::ZERO, DVec2::X, DVec2::ONE, DVec2::Y],
+            [[0, 1, 2], [0, 2, 3]],
+            AgentProfile::humanoid_default(),
+            WallClearanceConvention::SolidBoundary,
+        )
+        .unwrap();
+        let obstacle = DynamicObstacle2d::obb(
+            DVec2::splat(-0.4),
+            DVec2::new(0.3, 0.02),
+            -core::f64::consts::FRAC_PI_4,
+        );
+        BUILDS.with(|c| c.set(0));
+        let scene = Scene::new(&tile, None, [obstacle], &[], 64).unwrap();
+        assert_eq!(scene.solids.len(), 1);
+        for _ in 0..2 {
+            scene.validate(&tile).unwrap();
+        }
+        BUILDS.with(|c| assert_eq!(c.get(), 1));
     }
 }

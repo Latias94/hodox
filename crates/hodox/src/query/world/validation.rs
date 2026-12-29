@@ -1,5 +1,5 @@
 use super::*;
-use crate::{math::orient, seam::climb_span};
+use crate::{math::collinear_interval, seam::climb_span};
 use alloc::collections::BTreeSet;
 use verim::DVec2;
 
@@ -28,9 +28,7 @@ pub(super) fn parameter([a, b]: [DVec2; 2], p: DVec2) -> Option<f64> {
     if p == b {
         return Some(1.);
     }
-    if orient(a, b, p) != 0. || p.min(a.min(b)) != a.min(b) || p.max(a.max(b)) != a.max(b) {
-        return None;
-    }
+    collinear_interval(a, b, p, &[[0., 1.]])?;
     let d = b - a;
     let t = if d.x.abs() > d.y.abs() {
         (p.x - a.x) / d.x
@@ -116,6 +114,42 @@ impl<V: SurfacePoint> Fragment<V> {
     }
 }
 impl<V: SurfacePoint> NavSnapshot<V> {
+    fn check_inherited_edge(
+        base: &NavTile<V>,
+        tile: &NavTile<V>,
+        origins: &ReplacementFaceOrigins,
+        edge: Edge,
+        sheet: SurfaceSheetId,
+    ) -> Result<(), SurfaceError> {
+        if origins.parent(edge.0) != Some(edge.0)
+            || endpoints(tile, edge, sheet)? != endpoints(base, edge, sheet)?
+        {
+            return Err(SurfaceError::InvalidSeam);
+        }
+        Ok(())
+    }
+    pub(super) fn check_inherited(
+        &self,
+        key: TileKey,
+        tile: &NavTile<V>,
+        origins: &ReplacementFaceOrigins,
+    ) -> Result<(), SurfaceError> {
+        let base = self.mounted[&key].selected();
+        for (&(owner, _), b) in self.seams.iter() {
+            if owner != key.0 {
+                continue;
+            }
+            let edge = if b.tile_a == key.1 {
+                b.edge_a
+            } else if b.tile_b == key.1 {
+                b.edge_b
+            } else {
+                continue;
+            };
+            Self::check_inherited_edge(base, tile, origins, edge, b.seam.sheet)?;
+        }
+        Ok(())
+    }
     // Check local geometry before accepting private progress. A bad first
     // member must not strand the group waiting for its peer to correct it.
     pub(super) fn check_fragments(
@@ -179,13 +213,42 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     Ok(f)
                 })
                 .collect(),
-            Some(TileReplacement::Inherited { origins, .. })
-                if origins.parent(source.0) != Some(source.0) =>
-            {
-                Err(SurfaceError::InvalidSeam)
+            overlay => {
+                if let Some(TileReplacement::Inherited { tile, origins }) = overlay {
+                    Self::check_inherited_edge(
+                        self.mounted[&key].selected(),
+                        tile,
+                        origins,
+                        source,
+                        b.seam.sheet,
+                    )?;
+                }
+                Ok(alloc::vec![fragment(source)?])
             }
-            _ => Ok(alloc::vec![fragment(source)?]),
         }
+    }
+    // Structural links and visible openings start with the very same immutable
+    // product spans. Masks, fragments and area policies never affect snapping.
+    pub(super) fn product_intervals(
+        &self,
+        island: IslandId,
+        b: &SeamBinding,
+    ) -> Result<Vec<[f64; 2]>, SurfaceError> {
+        let left = self.mounted[&(island, b.tile_a)].selected();
+        let right = self.mounted[&(island, b.tile_b)].selected();
+        let x = endpoints(left, b.edge_a, b.seam.sheet)?;
+        let y = endpoints(right, b.edge_b, b.seam.sheet)?;
+        let heights = [0, 1].map(|i| y[1 - i].xyz().y - x[i].xyz().y);
+        let Some([lo, hi]) = climb_span([0., 1.], heights, left.profile().max_climb()) else {
+            return Ok(Vec::new());
+        };
+        let mut spans = b.seam.admissible_intervals(left.profile(), false);
+        spans.retain_mut(|[l, h]| {
+            *l = l.max(lo);
+            *h = h.min(hi);
+            *l < *h
+        });
+        Ok(spans)
     }
     fn bind_segments(
         &self,
@@ -226,6 +289,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         if lhs.len() != rhs.len() {
             return Err(SurfaceError::InvalidSeam);
         }
+        let source_spans = self.product_intervals(id.0, b)?;
         let mut refs = Vec::new();
         for (part, (x, y)) in lhs.into_iter().zip(rhs).enumerate() {
             if x.span != y.span || x.points.map(V::plane) != y.points.map(V::plane) {
@@ -233,7 +297,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             }
             let [u, v] = x.span;
             let heights = [0, 1].map(|i| y.points[i].xyz().y - x.points[i].xyz().y);
-            let mut spans = b.seam.admissible_intervals(profile, false);
+            let mut spans = source_spans.clone();
             if let Some([low, high]) = climb_span([0., 1.], heights, profile.max_climb()) {
                 spans.retain_mut(|[l, h]| {
                     *l = ((l.max(u) - u) / (v - u)).max(low);
@@ -340,6 +404,9 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         for (key, r) in old.borders.iter() {
             if affected(&r.id, &old.seams[&r.id]) {
                 self.borders.remove(key);
+                if !r.reverse && r.masked {
+                    self.seam_masks.remove(&(r.id, r.part));
+                }
             }
         }
         let mut claimed = BTreeSet::new();
@@ -390,6 +457,11 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             }
             let masked = self.seam_masked(key, r);
             if masked != r.masked {
+                if masked {
+                    self.seam_masks.insert((r.id, r.part), ());
+                } else {
+                    self.seam_masks.remove(&(r.id, r.part));
+                }
                 self.borders.get_mut(&key).unwrap().masked = masked;
                 self.borders.get_mut(&r.other).unwrap().masked = masked;
                 changed.extend([key.0, r.other.0]);
