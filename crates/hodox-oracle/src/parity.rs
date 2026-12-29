@@ -53,7 +53,7 @@ pub fn run_gate_a_parity_with_probe(
     for &mode in MODES {
         assert_eq!(corpus(mode), reference, "verim {mode:?}");
     }
-    let mut combined = CanonicalHasher::new("hodox.gate-a.v1");
+    let mut combined = CanonicalHasher::new("hodox.gate-a.v2");
     let mut run = |id, scenario: fn(&mut Trace<'_>)| {
         let mut trace = Trace::new(id, &mut probe);
         scenario(&mut trace);

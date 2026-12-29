@@ -2,14 +2,38 @@ use hodox::{filter::*, identity::*, *};
 use verim::{DVec2, DVec3};
 
 #[test]
-fn p0_6_handles_belong_to_one_immutable_view() {
-    let world = NavWorld2d::default();
+fn p0_6_resolved_faces_belong_to_one_immutable_view() {
+    let mut world = NavWorld2d::default();
+    let profile = AgentProfile::humanoid_default();
+    let tile = NavTile2d::from_triangles(
+        [DVec2::ZERO, DVec2::X, DVec2::Y],
+        [[0, 1, 2]],
+        profile,
+        WallClearanceConvention::SolidBoundary,
+    )
+    .unwrap();
+    let coord = TileCoord(i32::MAX, 17);
+    let mut tx = world.begin_transaction();
+    tx.mount_tile(coord, tile);
+    world.commit(tx).unwrap();
     let view = world.view();
-    assert_eq!(size_of::<PolyHandle>(), 8);
-    let handle = view.bind(u32::MAX, 17);
-    assert_eq!(view.clone().resolve(&handle), Some((u32::MAX, 17)));
-    assert_eq!(world.view().resolve(&handle), None);
-    assert_eq!(NavWorld3d::default().view().resolve(&handle), None);
+    let key = view
+        .query()
+        .nearest_surface(DVec2::ZERO, DVec2::ZERO, NavQueryFilter::all(profile))
+        .unwrap()
+        .key;
+    let resolved = view.resolve_surface(key).unwrap();
+    assert_eq!((resolved.key.tile, resolved.face), (coord, 0));
+    assert!(core::ptr::eq(
+        resolved.tile,
+        view.clone().resolve_surface(key).unwrap().tile
+    ));
+    let mut tx = world.begin_transaction();
+    tx.unmount_tile(coord);
+    world.commit(tx).unwrap();
+    assert!(world.view().resolve_surface(key).is_none());
+    assert!(NavWorld3d::default().view().resolve_surface(key).is_none());
+    assert_eq!(view.resolve_surface(key).unwrap().base, resolved.base);
 }
 
 #[test]
@@ -21,12 +45,11 @@ fn p0_6_surface_key_order_ignores_slots_and_insertion() {
         sheet: SurfaceSheetId(3),
         face: LogicalFaceId(id),
     };
-    let view = NavWorld2d::default().view();
     for order in [[3, 1, 2], [2, 1, 3], [1, 2, 3]] {
         let mut entries: Vec<_> = order
             .into_iter()
             .enumerate()
-            .map(|(slot, id)| (key(id), view.bind(slot as u32, 0)))
+            .map(|(slot, id)| (key(id), slot))
             .collect();
         entries.sort_by_key(|e| e.0);
         assert_eq!(
@@ -72,7 +95,7 @@ fn transaction_is_atomic_local_ordered_and_idempotent() {
     let old = w.view();
     let mut cancel = w.begin_transaction();
     cancel.set_link_policy(a, Open);
-    w.cancel(cancel);
+    cancel.cancel();
     assert!(std::sync::Arc::ptr_eq(&root, &w.capture()));
     let mut bad = w.begin_transaction();
     bad.set_link_policy(a, Open);
@@ -84,10 +107,10 @@ fn transaction_is_atomic_local_ordered_and_idempotent() {
     tx.set_link_policy(b, Open);
     tx.set_link_policy(a, Open);
     tx.set_link_policy(b, DrainOnly);
-    let (changes, delta) = w.commit(tx).unwrap();
+    let NavPublication { changes, delta } = w.commit(tx).unwrap();
     assert_eq!(changes.links, [a, b]);
     assert_eq!(changes.admission, AdmissionRevision(1));
-    assert_eq!(delta.0, [(a, Open), (b, DrainOnly)]);
+    assert_eq!(delta.link_policies, [(a, Open), (b, DrainOnly)]);
     assert_eq!(old.policy(a), Some(Closed));
     assert_eq!(w.view().policy(b), Some(DrainOnly));
     assert_eq!(w.commit(stale), Err(TransactionError::Stale));
@@ -95,7 +118,7 @@ fn transaction_is_atomic_local_ordered_and_idempotent() {
     assert_ne!(published, digest);
     let mut repeat = w.begin_transaction();
     repeat.set_link_policy(a, Open);
-    assert!(w.commit(repeat).unwrap().1.0.is_empty());
+    assert!(w.commit(repeat).unwrap().delta.link_policies.is_empty());
     assert_eq!(w.capture_with_digest().1, published);
     w.restore(&root);
     assert_eq!(w.view().policy(b), Some(Closed));

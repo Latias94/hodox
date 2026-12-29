@@ -76,7 +76,7 @@ fn edit<V: SurfacePoint>(world: &mut NavWorld<V>, tick: u64, obstacle: Option<Dy
 }
 
 fn spanning() -> DynamicObstacle2d {
-    DynamicObstacle::new(P::new(0.9375, 0.4375), P::new(1.0625, 0.5625))
+    DynamicObstacle::aabb(P::new(0.9375, 0.4375), P::new(1.0625, 0.5625))
 }
 
 fn path<V: SurfacePoint>(view: &NavView<V>, start: V, end: V) -> (SearchOutcome, PathOutput<V>) {
@@ -125,29 +125,29 @@ fn assert_single_radius(wall: NavWallSegment2d) {
         height_span: wall.height_span.map(|height| height as f32),
         clearance: avoid::WallClearanceConvention::ErodedAgentCenter,
     };
-    let agent = avoid::AvoidAgentInput {
-        id: avoid::AvoidAgentId(1),
-        position: Vec2::new(x - direction * 0.25, 0.5),
-        velocity: Vec2::ZERO,
-        preferred_velocity: Vec2::X * direction,
-        radius: 0.125,
-        max_speed: 1.,
-        height_span: [0., 0.5],
-    };
+    let agent = avoid::AvoidAgentInput::new(
+        avoid::AvoidAgentId(1),
+        Vec2::new(x - direction * 0.25, 0.5),
+        0.125,
+        1.,
+        1.,
+    )
+    .preferred_velocity(Vec2::X * direction)
+    .height_span([0., 0.5]);
     let mut out = [avoid::AvoidOutcome::Feasible(Vec2::ZERO)];
     avoid::solve_orca_batch(
         &[agent],
         &[],
         &[segment],
-        avoid::AvoidParams { horizon: 1. },
-        &mut avoid::AvoidScratch::with_batch_capacities(1, 0, 1),
+        1. / 60.,
+        &mut avoid::AvoidBatchScratch::with_capacity(1, 0, 1),
         &mut out,
     )
     .unwrap();
     let avoid::AvoidOutcome::Feasible(velocity) = out[0] else {
         panic!("{out:?}")
     };
-    assert_eq!(agent.position.x + velocity.x, x);
+    assert_eq!(agent.agent.position.x + velocity.x, x);
 }
 
 #[test]
@@ -171,8 +171,14 @@ fn cross_seam_carve_publishes_atomically_and_replays_bit_for_bit() {
             .unwrap();
         assert!(publish.deferred.is_empty(), "{publish:?}");
         assert_eq!(publish.publications.len(), 1, "{publish:?}");
-        assert_eq!(publish.publications[0].changes.tiles, [A, B]);
-        assert_eq!(publish.publications[0].tick, 12);
+        assert_eq!(
+            publish.publications[0]
+                .changes
+                .static_tiles()
+                .collect::<Vec<_>>(),
+            [A, B]
+        );
+        assert_eq!(publish.tick, 12);
         let view = world.view();
         assert_eq!(
             view.seam_intervals(BORDER).unwrap(),
@@ -249,7 +255,7 @@ fn tangent_and_interior_boxes_preserve_only_real_seam_splits() {
         edit(
             &mut world,
             2,
-            Some(DynamicObstacle::new(
+            Some(DynamicObstacle::aabb(
                 P::new(0.5, 0.4375),
                 P::new(right, 0.5625),
             )),
@@ -312,7 +318,7 @@ fn barrel_leaves_lower_floor_and_ramp_carves_only_the_height_band() {
     edit(
         &mut world,
         2,
-        Some(DynamicObstacle::new(
+        Some(DynamicObstacle::aabb(
             Q::new(1., 3., 0.75),
             Q::new(1.5, 4.25, 1.25),
         )),
@@ -362,7 +368,7 @@ fn barrel_leaves_lower_floor_and_ramp_carves_only_the_height_band() {
     edit(
         &mut world,
         4,
-        Some(DynamicObstacle::new(
+        Some(DynamicObstacle::aabb(
             Q::new(0., 1., 4.),
             Q::new(6., 1.5, 10.),
         )),

@@ -23,15 +23,20 @@ fn agent(index: usize) -> AvoidAgentInput {
     let side = direction(index);
     let rank = (index / 10) as f32;
     let row = ((index / 2) % 5) as f32 - 2.;
-    AvoidAgentInput {
-        id: AvoidAgentId(index as u64 + 1),
-        position: Vec2::new(-side * (0.45 + rank * 0.5), row * 0.5 + side * 0.18),
-        velocity: Vec2::ZERO,
-        preferred_velocity: Vec2::ZERO,
-        radius: 0.15,
-        max_speed: 1.25,
-        height_span: HEIGHT,
-    }
+    let neighbor = AvoidNeighbor::new(
+        AvoidAgentId(index as u64 + 1),
+        Vec2::new(-side * (0.45 + rank * 0.5), row * 0.5 + side * 0.18),
+        0.15,
+        1.25,
+        0.45,
+    )
+    .priority((200 - index) as u8)
+    .height_span(HEIGHT)
+    .avoidance_layers(1 << (index % 2), 3);
+    AvoidAgentInput::from_neighbor(neighbor)
+        .avoidance_mask(if index % 7 == 0 { 1 << (index % 2) } else { 3 })
+        .speed_limit(1.125)
+        .wall_horizon(0.5)
 }
 
 fn doorway() -> [WallSegment; 2] {
@@ -49,13 +54,33 @@ fn doorway() -> [WallSegment; 2] {
     ]
 }
 
+fn velocity(trace: &mut Trace<'_>, outcome: AvoidOutcome) -> [f32; 2] {
+    let v = match outcome {
+        AvoidOutcome::Feasible(v) => {
+            trace.hash.field(&[0]);
+            v
+        }
+        AvoidOutcome::Infeasible {
+            fallback,
+            violation,
+        } => {
+            trace.hash.field(&[1]);
+            trace.hash.field(&violation.to_bits().to_le_bytes());
+            fallback
+        }
+    };
+    [v.x, v.y]
+}
+
 pub(super) fn run(trace: &mut Trace<'_>) {
     let walls = doorway();
     for count in [30, 200] {
         trace.hash.field(&(count as u32).to_le_bytes());
         let mut agents: Vec<_> = (0..count).map(agent).collect();
-        let mut scratch = AvoidScratch::with_batch_capacities(count, 0, walls.len());
+        let mut scratch = AvoidBatchScratch::with_capacity(count, 0, walls.len());
         let mut out = vec![AvoidOutcome::Feasible(Vec2::ZERO); count];
+        let mut single = AvoidScratch::with_capacity(count - 1, 0, walls.len());
+        let mut peers = Vec::with_capacity(count - 1);
         let mut positions = vec![[0.; 2]; count];
         let mut velocities = vec![[0.; 2]; count];
         let mut next = vec![0.; 2 * count];
@@ -64,42 +89,33 @@ pub(super) fn run(trace: &mut Trace<'_>) {
             let _guard = DeterministicFpGuard::enter();
             for (i, a) in agents.iter_mut().enumerate() {
                 let side = direction(i);
-                let steer = (side * 0.18 - a.position.y).clamp(-0.6, 0.6);
+                let steer = (side * 0.18 - a.agent.position.y).clamp(-0.6, 0.6);
                 a.preferred_velocity = Vec2::new(side, steer);
-                positions[i] = [a.position.x, a.position.y];
+                positions[i] = [a.agent.position.x, a.agent.position.y];
             }
             trace
-                .hot(|| {
-                    solve_orca_batch_with_options(
-                        &agents,
-                        &[],
-                        &walls,
-                        AvoidParams { horizon: 0.45 },
-                        AvoidOptions {
-                            time_step: DT,
-                            ..AvoidOptions::default()
-                        },
-                        &mut scratch,
-                        &mut out,
-                    )
-                })
+                .hot(|| solve_orca_batch(&agents, &[], &walls, DT, &mut scratch, &mut out))
                 .unwrap();
+            // Compare both directions of asymmetric pairs and a reciprocal pair.
+            for owner in 0..4 {
+                peers.clear();
+                peers.extend(
+                    agents
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != owner)
+                        .map(|(_, a)| a.agent),
+                );
+                let one = trace
+                    .hot(|| solve_orca_agent(&agents[owner], &peers, &[], &walls, DT, &mut single))
+                    .unwrap();
+                assert_eq!(one, out[owner]);
+                for value in velocity(trace, one) {
+                    trace.hash.field(&value.to_bits().to_le_bytes());
+                }
+            }
             for (v, &outcome) in velocities.iter_mut().zip(&out) {
-                let velocity = match outcome {
-                    AvoidOutcome::Feasible(v) => {
-                        trace.hash.field(&[0]);
-                        v
-                    }
-                    AvoidOutcome::Infeasible {
-                        fallback,
-                        violation,
-                    } => {
-                        trace.hash.field(&[1]);
-                        trace.hash.field(&violation.to_bits().to_le_bytes());
-                        fallback
-                    }
-                };
-                *v = [velocity.x, velocity.y];
+                *v = velocity(trace, outcome);
             }
             // ORCA has no backend selector. Compare every component of the
             // host motion update before committing the next batch of inputs.
@@ -129,13 +145,13 @@ pub(super) fn run(trace: &mut Trace<'_>) {
                 }
             });
             for (i, agent) in agents.iter_mut().enumerate() {
-                agent.velocity = Vec2::new(velocities[i][0], velocities[i][1]);
-                agent.position = Vec2::new(next[2 * i], next[2 * i + 1]);
+                agent.agent.velocity = Vec2::new(velocities[i][0], velocities[i][1]);
+                agent.agent.position = Vec2::new(next[2 * i], next[2 * i + 1]);
                 for value in [
-                    agent.velocity.x,
-                    agent.velocity.y,
-                    agent.position.x,
-                    agent.position.y,
+                    agent.agent.velocity.x,
+                    agent.agent.velocity.y,
+                    agent.agent.position.x,
+                    agent.agent.position.y,
                 ] {
                     assert!(value.is_finite());
                     trace.hash.field(&value.to_bits().to_le_bytes());
@@ -147,7 +163,7 @@ pub(super) fn run(trace: &mut Trace<'_>) {
                 agents
                     .iter()
                     .enumerate()
-                    .any(|(i, a)| direction(i) == side && a.position.x * side > 0.)
+                    .any(|(i, a)| direction(i) == side && a.agent.position.x * side > 0.)
             );
         }
     }

@@ -31,7 +31,7 @@ fn active_obstacle_keeps_later_independent_edits_in_one_group() {
     let mut tx = world.begin_transaction();
     for (id, x) in [(1, 0.25), (2, 1.75)] {
         let p = P::new(x, 0.5);
-        tx.upsert_obstacle(ObstacleId(id), DynamicObstacle::new(p, p));
+        tx.upsert_obstacle(ObstacleId(id), DynamicObstacle::aabb(p, p));
     }
     world.commit(tx).unwrap();
     let mut state = world.logical_state();
@@ -51,13 +51,17 @@ fn orphan_and_forged_overlay_geometry_cannot_be_restored() {
     let mut orphan = world.logical_state();
     orphan.tiles.get_mut(&KEY).unwrap().overlay = Some(TileReplacement::FullyBlocked);
     reject(orphan);
-    edit(&mut world, 2, Some(DynamicObstacle::new(P::ZERO, P::ONE)));
+    edit(&mut world, 2, Some(DynamicObstacle::aabb(P::ZERO, P::ONE)));
     world.step_tier1_carving(1, CarveBudget::default()).unwrap();
     let mut state = world.logical_state();
     NavWorld2d::from_logical_state(state.clone()).unwrap();
     for replacement in [
-        TileReplacement::Inherited(square(P::splat(2.), P::splat(3.))),
+        TileReplacement::Inherited {
+            tile: square(P::splat(2.), P::splat(3.)),
+            origins: ReplacementFaceOrigins::Identity,
+        },
         TileReplacement::Surface {
+            origins: ReplacementFaceOrigins::Identity,
             tile: square(P::splat(2.), P::splat(3.)),
             seams: vec![],
         },
@@ -86,12 +90,15 @@ fn reject_wrong_sheet_area_or_height_on_an_otherwise_contained_triangle() {
     let mut world = mount(triangle(0., 3, 0));
     // Pure corner contact leaves the inherited face safe and unchanged.
     let p = Q::new(-0.125, 0., -0.125);
-    edit(&mut world, 2, Some(DynamicObstacle::new(p, p)));
+    edit(&mut world, 2, Some(DynamicObstacle::aabb(p, p)));
     world.step_tier1_carving(1, CarveBudget::default()).unwrap();
     let mut state = world.logical_state();
     NavWorld3d::from_logical_state(state.clone()).unwrap();
     for tile in [triangle(1., 3, 0), triangle(0., 4, 0), triangle(0., 3, 1)] {
-        state.tiles.get_mut(&KEY).unwrap().overlay = Some(TileReplacement::Inherited(tile));
+        state.tiles.get_mut(&KEY).unwrap().overlay = Some(TileReplacement::Inherited {
+            tile,
+            origins: ReplacementFaceOrigins::Identity,
+        });
         reject(state.clone());
     }
 }

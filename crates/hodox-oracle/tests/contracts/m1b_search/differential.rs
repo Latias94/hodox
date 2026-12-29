@@ -79,7 +79,7 @@ fn dual_arrival_charges_the_real_final_segment() {
         OffMeshLink {
             id: OffMeshLinkId(1),
             tag: 17,
-            traversal: NavTraversalKind::OffMesh(8),
+            traversal: OffMeshKind(8),
             ..
         }
     ));
@@ -266,7 +266,7 @@ fn identical_cost_link_ties_use_logical_id_and_replay_after_rollback() {
         for id in order {
             tx.upsert_link(id, link(START, GOAL, 0.125), OffMeshLinkPolicy::Open);
         }
-        let (_, delta) = w.commit(tx).unwrap();
+        let delta = w.commit(tx).unwrap().delta;
         let v = w.view();
         let q = v.query();
         let counts = allocation_counter::measure(|| {
@@ -327,7 +327,7 @@ fn same_face_goal_competes_with_a_discounted_link_and_requires_settlement() {
     add(&mut g, exit(0), Goal, 0.);
     close(out.cost, reference(&g));
     assert_eq!(out.corridor.links().count(), 1);
-    assert_eq!(out.corridor.tiles().count(), 1);
+    assert_eq!(out.corridor.tile_keys().count(), 1);
     assert_eq!(out.corridor.surfaces().len(), 2);
     assert_eq!(
         out.corridor.surfaces().next(),
@@ -343,7 +343,7 @@ fn same_face_goal_competes_with_a_discounted_link_and_requires_settlement() {
     assert_eq!(out.corridor.links().count(), 0);
     let mut tx = world.begin_transaction();
     tx.set_link_policy(id, OffMeshLinkPolicy::Closed);
-    let changes = world.commit(tx).unwrap().0;
+    let changes = world.commit(tx).unwrap().changes;
     let view = world.view();
     assert!(out.corridor.validate(&changes, &view));
     assert_eq!(

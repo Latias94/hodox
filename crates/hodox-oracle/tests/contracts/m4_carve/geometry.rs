@@ -23,7 +23,7 @@ fn rounded_ramp_never_exposes_the_blocked_parent_plane() {
     edit(
         &mut world,
         2,
-        Some(DynamicObstacle::new(
+        Some(DynamicObstacle::aabb(
             Q::new(X, 0., 0.375),
             Q::new(X + 16., 1.25, 1.125),
         )),
@@ -81,7 +81,7 @@ fn outward_box_limits_enclose_exact_binary64_sums() {
             )
             .unwrap(),
         );
-        let mut obstacle = DynamicObstacle::new(P::new(x, 0.), P::new(x, 0.));
+        let mut obstacle = DynamicObstacle::aabb(P::new(x, 0.), P::new(x, 0.));
         obstacle.padding = padding;
         let TileReplacement::Surface { tile, .. } =
             carve_tile(&base, [obstacle], CarveBudget::default()).unwrap()
@@ -103,11 +103,11 @@ fn outward_box_limits_enclose_exact_binary64_sums() {
 #[test]
 fn split_child_keeps_geometry_identity_when_left_sibling_disappears() {
     let base = product(vec![P::ZERO, P::X * 8., P::Y * 8.], vec![[0, 1, 2]]);
-    let strip = DynamicObstacle::new(P::new(3., 0.), P::new(4., 8.));
-    let left = DynamicObstacle::new(P::ZERO, P::new(3., 8.));
+    let strip = DynamicObstacle::aabb(P::new(3., 0.), P::new(4., 8.));
+    let left = DynamicObstacle::aabb(P::ZERO, P::new(3., 8.));
     let right = |obstacles: &[DynamicObstacle2d]| {
         let TileReplacement::Surface { tile, .. } =
-            carve_tile(&base, obstacles.iter().copied(), CarveBudget::default()).unwrap()
+            carve_tile(&base, obstacles.iter().cloned(), CarveBudget::default()).unwrap()
         else {
             panic!()
         };
@@ -119,7 +119,7 @@ fn split_child_keeps_geometry_identity_when_left_sibling_disappears() {
         assert!(!tile.logical_faces().contains(&base.logical_faces()[0]));
         tile.logical_faces()[i]
     };
-    assert_eq!(right(&[strip]), right(&[strip, left]));
+    assert_eq!(right(core::slice::from_ref(&strip)), right(&[strip, left]));
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn standing_space_uses_the_outward_lower_height_limit() {
         .unwrap();
         let mut world = mount(Arc::new(tile));
         let p = Q::new(0.25, 1., 0.25);
-        edit(&mut world, 2, Some(DynamicObstacle::new(p, p)));
+        edit(&mut world, 2, Some(DynamicObstacle::aabb(p, p)));
         assert_eq!(!world.view().masked_faces(A).is_empty(), hit);
     }
 }

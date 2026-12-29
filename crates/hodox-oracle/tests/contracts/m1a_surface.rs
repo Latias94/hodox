@@ -52,9 +52,9 @@ fn pair(b: SeamBinding) -> NavWorld2d {
     tx.mount_tile(B, tile(1.));
     tx.register_seam(b);
     tx.mount_tile(A, tile(0.));
-    let changes = world.commit(tx).unwrap().0;
+    let changes = world.commit(tx).unwrap().changes;
     assert_eq!(changes.topology, TopologyRevision(1));
-    assert_eq!(changes.tiles, [A, B]);
+    assert_eq!(changes.static_tiles().collect::<Vec<_>>(), [A, B]);
     world
 }
 
@@ -168,7 +168,7 @@ fn incident_edge_and_vertex_use_admission_then_cost_then_key() {
                 (hit.point, hit.distance_squared, hit.key.face),
                 (p, 0., LogicalFaceId(face))
             );
-            assert_eq!(view.resolve(&hit.poly), Some((0, face as u32)));
+            assert_eq!(crate::resolved_rank(&view, hit.key), Some((0, face as u32)));
         }
     }
     let hit = q.nav_raycast(P::new(0.25, 0.75), P::new(0.75, 0.25), only);
@@ -308,13 +308,13 @@ fn stacked_projections_and_walks_keep_the_selected_sheet() {
 
 fn desc() -> OffMeshLinkDesc2d {
     OffMeshLinkDesc2d {
-        start: P::new(-0.125, 0.5),
-        end: P::new(1.75, 0.5),
+        start: P::new(-0.125, 0.5).into(),
+        end: P::new(1.75, 0.5).into(),
         bidirectional: true,
         cost_multiplier: 1.25,
         area: area(3),
         tag: 77,
-        traversal: NavTraversalKind::OffMesh(2),
+        traversal: OffMeshKind(2),
         max_snap_distance: 0.125,
     }
 }
@@ -332,7 +332,7 @@ fn typed_links_snap_atomically_and_rays_ignore_them_across_rollback() {
     assert_eq!(world.capture_with_digest().1, initial);
     let mut tx = world.begin_transaction();
     tx.upsert_link(id, desc(), OffMeshLinkPolicy::Open);
-    let change = world.commit(tx).unwrap().0;
+    let change = world.commit(tx).unwrap().changes;
     assert_eq!(change.links, [id]);
     assert_eq!(change.topology, TopologyRevision(2));
     let view = world.view();
@@ -340,7 +340,10 @@ fn typed_links_snap_atomically_and_rays_ignore_them_across_rollback() {
     assert_eq!(view.find_link(false, 77, area(3)), None);
     let link = view.link(id).unwrap();
     assert_eq!(link.points[0], P::new(0., 0.5));
-    assert_eq!(link.faces.map(|k| k.tile), [A, B]);
+    assert_eq!(
+        link.incident_faces.each_ref().map(|faces| faces[0].tile),
+        [A, B]
+    );
     let hit = view
         .query()
         .nav_raycast(link.points[0], link.points[1], filter());
@@ -351,8 +354,8 @@ fn typed_links_snap_atomically_and_rays_ignore_them_across_rollback() {
     let (snapshot, digest) = world.capture_with_digest();
     let mut tx = world.begin_transaction();
     tx.unmount_tile(B);
-    let changes = world.commit(tx).unwrap().0;
-    assert_eq!(changes.tiles, [A, B]);
+    let changes = world.commit(tx).unwrap().changes;
+    assert_eq!(changes.static_tiles().collect::<Vec<_>>(), [A, B]);
     assert_eq!(changes.links, [id]);
     assert!(world.view().seams().is_empty());
     assert!(world.view().link(id).is_none());
@@ -365,7 +368,7 @@ fn typed_links_snap_atomically_and_rays_ignore_them_across_rollback() {
     let mut tx = world.begin_transaction();
     tx.remove_link(id);
     tx.remove_seam(44);
-    assert_eq!(world.commit(tx).unwrap().0.links, [id]);
+    assert_eq!(world.commit(tx).unwrap().changes.links, [id]);
     assert_eq!(world.view().policy(id), None);
 }
 

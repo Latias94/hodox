@@ -10,7 +10,7 @@ pub(super) struct Trace<'a> {
 
 impl<'a> Trace<'a> {
     pub fn new(id: u8, probe: &'a mut Probe<'a>) -> Self {
-        let mut hash = CanonicalHasher::new("hodox.gate-a.scenario.v1");
+        let mut hash = CanonicalHasher::new("hodox.gate-a.scenario.v2");
         hash.field(&[id]);
         Self { hash, id, probe }
     }
@@ -68,16 +68,19 @@ impl<'a> Trace<'a> {
                     id,
                     start,
                     end,
+                    crossing,
                     traversal,
                     tag,
                 } => {
                     self.hash.field(&[1]);
                     self.hash.field(&id.0.to_le_bytes());
+                    assert_eq!(crossing.link, id);
+                    self.hash.field(&[crossing.reverse as u8]);
+                    self.surface(crossing.from);
+                    self.surface(crossing.to);
                     self.point(start);
                     self.point(end);
-                    let NavTraversalKind::OffMesh(kind) = traversal else {
-                        panic!("untyped link")
-                    };
+                    let OffMeshKind(kind) = traversal;
                     self.hash.field(&kind.to_le_bytes());
                     self.hash.field(&tag.to_le_bytes());
                 }
@@ -86,26 +89,26 @@ impl<'a> Trace<'a> {
     }
 
     pub fn delta(&mut self, delta: &PortalDelta) {
-        self.count(delta.0.len());
-        for &(id, policy) in &delta.0 {
+        self.count(delta.link_policies.len());
+        for &(id, policy) in &delta.link_policies {
             self.hash.field(&id.0.to_le_bytes());
             self.hash.field(&[policy as u8]);
         }
-        self.count(delta.1.len());
-        for &event in &delta.1 {
+        self.count(delta.portals.len());
+        for event in &delta.portals {
             match event {
                 PortalChange::Added(p) => {
                     self.hash.field(&[0]);
-                    self.portal(p);
+                    self.portal(*p);
                 }
                 PortalChange::Updated(old, new) => {
                     self.hash.field(&[1]);
-                    self.portal(old);
-                    self.portal(new);
+                    self.portal(**old);
+                    self.portal(*new);
                 }
                 PortalChange::Removed(p) => {
                     self.hash.field(&[2]);
-                    self.portal(p);
+                    self.portal(*p);
                 }
             }
         }
@@ -116,20 +119,26 @@ impl<'a> Trace<'a> {
             PortalId::Seam(id, r) => (0, 0, id, 0, r),
             PortalId::IslandSeam(i, id, r) => (1, i.0, id, 0, r),
             PortalId::Segment((i, id), part, r) => (2, i.0, id, part, r),
-            PortalId::Link(id, r) => (3, 0, id.0, 0, r),
+            PortalId::Link(key) => {
+                assert_eq!((key.from, key.to), (p.from, p.to));
+                (3, 0, key.link.0, 0, key.reverse)
+            }
         };
         self.hash.field(&[kind, u8::from(reverse)]);
         self.hash.field(&island.to_le_bytes());
         self.hash.field(&id.to_le_bytes());
         self.hash.field(&part.to_le_bytes());
         for k in [p.from, p.to] {
-            self.hash.field(&k.island.0.to_le_bytes());
-            self.hash.field(&k.incarnation.0.to_le_bytes());
-            self.hash.field(&k.tile.0.to_le_bytes());
-            self.hash.field(&k.tile.1.to_le_bytes());
-            self.hash.field(&k.sheet.0.to_le_bytes());
-            self.hash.field(&k.face.0.to_le_bytes());
+            self.surface(k);
         }
         self.hash.field(&p.stamp);
+    }
+    pub fn surface(&mut self, k: SurfaceKey) {
+        self.hash.field(&k.island.0.to_le_bytes());
+        self.hash.field(&k.incarnation.0.to_le_bytes());
+        self.hash.field(&k.tile.0.to_le_bytes());
+        self.hash.field(&k.tile.1.to_le_bytes());
+        self.hash.field(&k.sheet.0.to_le_bytes());
+        self.hash.field(&k.face.0.to_le_bytes());
     }
 }

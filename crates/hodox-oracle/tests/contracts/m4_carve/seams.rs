@@ -19,7 +19,7 @@ fn interior_box_preserves_horizontal_vertical_and_diagonal_seams() {
         binding.edge_b = (0, 0);
         tx.register_seam(binding);
         let p = P::splat(0.25);
-        tx.upsert_obstacle(ID, DynamicObstacle::new(p, p));
+        tx.upsert_obstacle(ID, DynamicObstacle::aabb(p, p));
         world.commit(tx).unwrap();
         let report = world
             .step_tier1_carving_at(2, 1, CarveBudget::default())
@@ -67,13 +67,13 @@ fn one_sided_height_cut_stages_and_publishes_both_ends_together() {
         if unrelated {
             let mut tx = world.begin_transaction();
             let p = Q::new(1.75, 0., 0.5);
-            tx.upsert_obstacle(ObstacleId(1), DynamicObstacle::new(p, p));
+            tx.upsert_obstacle(ObstacleId(1), DynamicObstacle::aabb(p, p));
             world.commit(tx).unwrap();
         }
         edit(
             &mut world,
             3,
-            Some(DynamicObstacle::new(
+            Some(DynamicObstacle::aabb(
                 Q::new(0.9375, 0.625, 0.4375),
                 Q::new(1.0625, 1., 0.5625),
             )),
@@ -91,7 +91,13 @@ fn one_sided_height_cut_stages_and_publishes_both_ends_together() {
             .step_tier1_carving_at(5, 1, CarveBudget::default())
             .unwrap();
         assert_eq!(report.publications.len(), 1, "{report:?}");
-        assert_eq!(report.publications[0].changes.tiles, [A, B]);
+        assert_eq!(
+            report.publications[0]
+                .changes
+                .static_tiles()
+                .collect::<Vec<_>>(),
+            [A, B]
+        );
         let view = world.view();
         assert!(view.has_overlay(B));
         assert_eq!(
@@ -131,7 +137,7 @@ fn retiring_and_restoring_a_binding_releases_and_rebuilds_the_split_peer() {
     edit(
         &mut world,
         2,
-        Some(DynamicObstacle::new(
+        Some(DynamicObstacle::aabb(
             Q::new(0.9375, 0.625, 0.4375),
             Q::new(1.0625, 1., 0.5625),
         )),

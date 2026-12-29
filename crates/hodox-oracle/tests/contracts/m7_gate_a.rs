@@ -97,13 +97,13 @@ fn minimize_twenty_four_world_edits_to_the_two_that_open_a_route() {
             (
                 world.allocate_link_id().unwrap(),
                 OffMeshLinkDesc2d {
-                    start: P::new(from, y),
-                    end: P::new(to, y),
+                    start: P::new(from, y).into(),
+                    end: P::new(to, y).into(),
                     bidirectional: false,
                     area,
                     cost_multiplier: 1.,
                     tag: step,
-                    traversal: NavTraversalKind::OffMesh(1),
+                    traversal: OffMeshKind(1),
                     max_snap_distance: 0.01,
                 },
             )
@@ -147,9 +147,9 @@ fn gate_a_repeats_all_observations_with_backend_checks() {
     assert_eq!(
         first.gate_a_digest,
         [
-            0xb5, 0x76, 0x4c, 0xc2, 0x52, 0x5f, 0xe9, 0x70, 0x12, 0x3b, 0x8a, 0x7d, 0x44, 0x1b,
-            0x8a, 0xce, 0xc3, 0xbb, 0x22, 0x9b, 0xb4, 0xa5, 0xf8, 0x4e, 0x46, 0xc5, 0xa6, 0xfb,
-            0x8b, 0x61, 0x38, 0x09,
+            0x86, 0x9b, 0x39, 0xfc, 0xc1, 0x86, 0xe1, 0x34, 0x60, 0xc8, 0x61, 0xf7, 0xcb, 0xa4,
+            0x51, 0x6d, 0xa7, 0x51, 0xd8, 0xfa, 0xb3, 0xa2, 0xea, 0x8e, 0x27, 0x76, 0x6c, 0xea,
+            0xe4, 0x95, 0xde, 0xf4,
         ]
     );
 }
@@ -163,7 +163,11 @@ fn provisioned_hot_queries_allocate_nothing_in_all_four_scenarios() {
     let mut calls = [0; 4];
     let _report = run_gate_a_parity_with_probe(|scenario, query| {
         let counts = allocation_counter::measure(query);
-        assert_eq!(counts.count_total, 0, "scenario {scenario}");
+        assert_eq!(
+            (counts.count_total, counts.bytes_total),
+            (0, 0),
+            "scenario {scenario}"
+        );
         calls[usize::from(scenario - 1)] += 1;
     });
     assert!(calls.into_iter().all(|count| count > 0));

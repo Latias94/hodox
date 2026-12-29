@@ -63,7 +63,7 @@ fn mount(tx: &mut NavTransaction<Q>, p: IslandPose3d) {
     tx.mount_tile_on_island(SHIP, B, tile(Q::X));
     tx.register_seam_on_island(SHIP, seam());
 }
-fn gangway() -> OffMeshLinkDesc<LinkAnchor3d> {
+fn gangway() -> OffMeshLinkDesc3d {
     OffMeshLinkDesc {
         start: IslandLocal {
             island: PIER,
@@ -76,7 +76,7 @@ fn gangway() -> OffMeshLinkDesc<LinkAnchor3d> {
         bidirectional: true,
         area: area(),
         tag: 4,
-        traversal: NavTraversalKind::OffMesh(7),
+        traversal: OffMeshKind(7),
         max_snap_distance: 0.05,
         cost_multiplier: 1.,
     }
@@ -85,7 +85,7 @@ fn dock(policy: OffMeshLinkPolicy) -> (NavWorld3d, OffMeshLinkId) {
     let mut w = NavWorld3d::default();
     let id = w.allocate_link_id().unwrap();
     let mut tx = w.begin_transaction();
-    tx.upsert_anchored_link(id, gangway(), policy);
+    tx.upsert_link(id, gangway(), policy);
     tx.mount_tile(A, tile(BASE));
     tx.mount_tile(B, tile(BASE + Q::X));
     tx.register_seam(seam());
@@ -125,12 +125,15 @@ fn scenario_three_docking_boarding_and_rebase() {
     let route = plan(&old, p.local_to_world(BOARD), p.local_to_world(CABIN));
     assert!(route.corridor.surfaces().all(|s| s.island == SHIP));
     let p = pose(4., FRAC_PI_2);
-    let (motion, delta) = w.set_island_pose(SHIP, p).unwrap();
+    let NavPublication {
+        changes: motion,
+        delta,
+    } = w.set_island_pose(SHIP, p).unwrap();
     let view = w.view();
     assert_eq!(motion.moved, [SHIP]);
     assert_eq!(motion.pose, PoseRevision(1));
     assert_eq!(motion.topology, old.topology_revision());
-    assert!(motion.tile_keys.is_empty() && delta.1.is_empty());
+    assert!(motion.tile_keys.is_empty() && delta.portals.is_empty());
     assert!(core::ptr::eq(view.regional_graph(), old.regional_graph()));
     assert_eq!(
         old.tiles().leaf_count(),
@@ -160,30 +163,48 @@ fn scenario_three_docking_boarding_and_rebase() {
     close(p.local_to_world(retained), destination);
     let mut tx = w.begin_transaction();
     tx.set_link_policy(id, Open);
-    let (_, delta) = w.commit(tx).unwrap();
-    assert_eq!(delta.1.len(), 2);
+    let delta = w.commit(tx).unwrap().delta;
+    assert_eq!(delta.portals.len(), 2);
     let v = w.view();
     let cross = plan(&v, BASE + BOARD, destination);
     let l = v.link(id).unwrap();
     assert!(cross.steps.contains(&NavPathStep::OffMeshLink {
         id,
+        crossing: LinkCrossingKey {
+            link: id,
+            reverse: false,
+            from: l.incident_faces[0][0],
+            to: l.incident_faces[1][0]
+        },
         start: BASE + CABIN,
         end: p.local_to_world(BOARD),
         traversal: l.desc.traversal,
         tag: 4
     }));
     assert_eq!(
-        v.find_link_by_endpoints(l.faces[1], l.faces[0], true, 4, area()),
+        v.find_link_by_endpoints(
+            l.incident_faces[1][0],
+            l.incident_faces[0][0],
+            true,
+            4,
+            area()
+        ),
         Some(id)
     );
     assert_eq!(plan(&v, l.points[0], l.points[1]).cost, l.distance());
-    let (small, _) = w.set_island_pose(SHIP, pose(4.01, FRAC_PI_2)).unwrap();
+    let small = w
+        .set_island_pose(SHIP, pose(4.01, FRAC_PI_2))
+        .unwrap()
+        .changes;
     assert!(cross.corridor.validate(&small, &w.view()));
     assert!(
         v.regional_graph()
             .shares_surface_hierarchy(w.view().regional_graph())
     );
-    let (away, _) = w.set_island_pose(SHIP, pose(6., FRAC_PI_2)).unwrap();
+    let away = w
+        .set_island_pose(SHIP, pose(6., FRAC_PI_2))
+        .unwrap()
+        .changes;
     assert!(!cross.corridor.validate(&away, &w.view()));
     assert!(w.view().link(id).unwrap().distance() > l.distance());
     let mut boarded = cross.corridor;
@@ -196,7 +217,7 @@ fn scenario_three_docking_boarding_and_rebase() {
     );
     let mut tx = w.begin_transaction();
     tx.set_link_policy(id, DrainOnly);
-    let (drain, _) = w.commit(tx).unwrap();
+    let drain = w.commit(tx).unwrap().changes;
     assert!(!pending.corridor.validate(&drain, &w.view()));
     assert!(boarded.validate(&drain, &w.view()));
     assert!(w.shift_origin(BASE));
@@ -242,13 +263,13 @@ fn island_reuse_never_rebinds_old_keys_corridors_handles_or_anchored_links() {
     assert_eq!(empty.seams().len(), 1);
     let mut tx = w.begin_transaction();
     mount(&mut tx, p);
-    let (changes, _) = w.commit(tx).unwrap();
+    let changes = w.commit(tx).unwrap().changes;
     let v = w.view();
     let now = v.query().nearest_surface(a, Q::ZERO, filter()).unwrap();
     assert_eq!(now.key.incarnation.0, projection.key.incarnation.0 + 1);
     assert!(!out.corridor.validate(&changes, &v));
-    assert_eq!(v.resolve(&projection.poly), None);
-    assert!(old.resolve(&projection.poly).is_some());
+    assert!(v.resolve_surface(projection.key).is_none());
+    assert!(old.resolve_surface(projection.key).is_some());
 }
 
 #[test]
@@ -258,7 +279,7 @@ fn final_state_anchor_swap_can_be_cancelled_or_published_atomically() {
     let mut reverse = gangway();
     core::mem::swap(&mut reverse.start, &mut reverse.end);
     let mut tx = w.begin_transaction();
-    tx.upsert_anchored_link(second, reverse, Open);
+    tx.upsert_link(second, reverse, Open);
     w.commit(tx).unwrap();
     let root = w.capture();
     let swap = |w: &NavWorld3d| {
@@ -270,7 +291,12 @@ fn final_state_anchor_swap_can_be_cancelled_or_published_atomically() {
     };
     w.publish_provisional(swap(&w)).unwrap();
     assert_eq!(
-        w.provisional_view().unwrap().link(first).unwrap().faces[0].island,
+        w.provisional_view()
+            .unwrap()
+            .link(first)
+            .unwrap()
+            .incident_faces[0][0]
+            .island,
         SHIP
     );
     w.cancel_provisional(&w.provisional_token().unwrap())
@@ -281,12 +307,15 @@ fn final_state_anchor_swap_can_be_cancelled_or_published_atomically() {
     assert_eq!(w.commit(bad), Err(TransactionError::InvalidLink));
     assert!(Arc::ptr_eq(&root, &w.capture()));
     let before = w.view();
-    let (changes, delta) = w.commit(swap(&w)).unwrap();
+    let NavPublication { changes, delta } = w.commit(swap(&w)).unwrap();
     assert_eq!(changes.links, [first, second]);
-    assert_eq!(delta.1.len(), 4);
+    assert_replaced(&delta, 4);
     let v = w.view();
     for (a, b) in [(first, second), (second, first)] {
-        assert_eq!(v.link(a).unwrap().faces, before.link(b).unwrap().faces);
+        assert_eq!(
+            v.link(a).unwrap().incident_faces,
+            before.link(b).unwrap().incident_faces
+        );
     }
     assert_eq!(
         v.link(first).unwrap().points[0],
@@ -328,7 +357,10 @@ fn rollback_replays_every_pose_admission_and_world_waypoint_bit() {
 #[test]
 fn multi_island_queries_are_allocation_free_in_both_frames() {
     let (mut w, _) = dock(Open);
-    let (changes, _) = w.set_island_pose(SHIP, pose(4., FRAC_PI_4)).unwrap();
+    let changes = w
+        .set_island_pose(SHIP, pose(4., FRAC_PI_4))
+        .unwrap()
+        .changes;
     let view = w.view();
     let p = ship(&view);
     let q = view.query();
@@ -411,12 +443,12 @@ fn planar_world_anchor_detaches_and_rebinds_without_topology_churn() {
     tx.upsert_link(
         id,
         OffMeshLinkDesc2d {
-            start: P::splat(0.5),
-            end: P::new(3.75, 0.75),
+            start: P::splat(0.5).into(),
+            end: P::new(3.75, 0.75).into(),
             bidirectional: false,
             area: area(),
             tag: 2,
-            traversal: NavTraversalKind::OffMesh(2),
+            traversal: OffMeshKind(2),
             max_snap_distance: 0.01,
             cost_multiplier: 1.,
         },
@@ -424,7 +456,10 @@ fn planar_world_anchor_detaches_and_rebinds_without_topology_churn() {
     );
     w.commit(tx).unwrap();
     let initial = w.view();
-    let (m, d) = w
+    let NavPublication {
+        changes: m,
+        delta: d,
+    } = w
         .set_island_pose(SHIP, IslandPose2d::new(P::new(20., 0.), TAU).unwrap())
         .unwrap();
     assert_eq!(m.topology, initial.topology_revision());
@@ -433,10 +468,16 @@ fn planar_world_anchor_detaches_and_rebinds_without_topology_churn() {
             .regional_graph()
             .shares_surface_hierarchy(initial.regional_graph())
     );
-    assert!(matches!(d.1.as_slice(), [PortalChange::Removed(_)]));
+    assert!(matches!(
+        d.portals.as_slice(),
+        [PortalChange::Removed(_), PortalChange::Removed(_)]
+    ));
     assert!(w.view().link(id).is_none());
-    let (_, d) = w.set_island_pose(SHIP, pose).unwrap();
-    assert!(matches!(d.1.as_slice(), [PortalChange::Added(_)]));
+    let d = w.set_island_pose(SHIP, pose).unwrap().delta;
+    assert!(matches!(
+        d.portals.as_slice(),
+        [PortalChange::Added(_), PortalChange::Added(_)]
+    ));
     assert_eq!(w.view().link(id), initial.link(id));
     let saved = w.capture();
     assert_eq!(
@@ -469,22 +510,33 @@ fn two_ships_swap_world_berths_in_one_tick() {
     w.commit(tx).unwrap();
     let old = w.view();
     let route = plan(&old, a, b);
-    assert_eq!(old.link(id).unwrap().faces.map(|k| k.island), [SHIP, other]);
+    assert_eq!(
+        old.link(id)
+            .unwrap()
+            .incident_faces
+            .each_ref()
+            .map(|faces| faces[0].island),
+        [SHIP, other]
+    );
     let mut tx = w.begin_transaction();
     tx.set_island_pose(other, left);
     tx.set_island_pose(SHIP, right);
-    let (changes, delta) = w.commit(tx).unwrap();
+    let NavPublication { changes, delta } = w.commit(tx).unwrap();
     assert_eq!(changes.moved, [SHIP, other]);
     assert_eq!(changes.pose.0, old.pose_revision().0 + 1);
     assert_eq!(changes.topology, old.topology_revision());
-    assert_eq!(delta.1.len(), 2);
+    assert_replaced(&delta, 2);
     let view = w.view();
     assert!(
         view.regional_graph()
             .shares_surface_hierarchy(old.regional_graph())
     );
     assert_eq!(
-        view.link(id).unwrap().faces.map(|k| k.island),
+        view.link(id)
+            .unwrap()
+            .incident_faces
+            .each_ref()
+            .map(|faces| faces[0].island),
         [other, SHIP]
     );
     assert_eq!(view.link(id).unwrap().points, [a, b]);
@@ -493,3 +545,24 @@ fn two_ships_swap_world_berths_in_one_tick() {
 }
 
 mod audit;
+
+// Changing the endpoint pair retires the old directed identity.
+fn assert_replaced(delta: &PortalDelta, n: usize) {
+    assert_eq!(delta.portals.len(), 2 * n);
+    assert_eq!(
+        delta
+            .portals
+            .iter()
+            .filter(|e| matches!(e, PortalChange::Removed(_)))
+            .count(),
+        n
+    );
+    assert_eq!(
+        delta
+            .portals
+            .iter()
+            .filter(|e| matches!(e, PortalChange::Added(_)))
+            .count(),
+        n
+    );
+}

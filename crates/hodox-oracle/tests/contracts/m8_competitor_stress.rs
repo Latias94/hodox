@@ -158,7 +158,7 @@ fn recast_73_continuous_motion_across_partial_and_carved_portals() {
             let mut edit = w.begin_transaction_at(1);
             // Exact dyadic cuts keep this a test of the published portal.
             let mut obstacle =
-                DynamicObstacle2d::new(DVec2::new(0.9375, 0.4375), DVec2::new(1.0625, 0.5625));
+                DynamicObstacle2d::aabb(DVec2::new(0.9375, 0.4375), DVec2::new(1.0625, 0.5625));
             obstacle.padding = 0.375 - PROFILE.radius();
             edit.upsert_obstacle(ObstacleId(1), obstacle);
             w.commit(edit).unwrap();
@@ -222,7 +222,7 @@ fn roundtrip(w: &NavWorld2d, bundle: &cook::CookedBundle<2>) -> NavWorld2d {
         .unwrap()
         .encode()
         .unwrap();
-    assert_eq!(&bytes[..8], b"HODXCP\x01\0");
+    assert_eq!(&bytes[..8], b"HODXCP\x02\0");
     let decoded = cook::PortableCheckpoint::decode(&bytes).unwrap();
     let restored = cook::restore_checkpoint_2d(&decoded, bundle).unwrap();
     assert_eq!(w.digest(), restored.digest());
@@ -249,26 +249,32 @@ fn recast_477_235_116_landmass_192_streamed_link_rebinds_in_both_modes() {
             .cost_multiplier(0.8)
             .area(AREA)
             .tag(477)
-            .traversal(NavTraversalKind::OffMesh(192))
+            .traversal(OffMeshKind(192))
             .max_snap_distance(0.1);
         let mut tx = w.begin_transaction();
         tx.mount_tile(A, product(A));
         tx.upsert_link(id, desc, OffMeshLinkPolicy::Open);
         w.commit(tx).unwrap();
-        assert!(w.logical_state().links[&id].dormant);
+        assert!(
+            w.logical_state().links[&id].binding.as_ref().unwrap().state
+                != hodox::LinkBindingState::Active
+        );
         assert!(w.view().link(id).is_none());
         assert!(w.view().regional_graph().portals().is_empty());
         w = roundtrip(&w, &bundle);
         let snapshot = w.capture();
         let mut repeat = w.begin_transaction();
         repeat.upsert_link(id, desc, OffMeshLinkPolicy::Open);
-        assert!(w.commit(repeat).unwrap().0.links.is_empty());
+        assert!(w.commit(repeat).unwrap().changes.links.is_empty());
         assert!(Arc::ptr_eq(&snapshot, &w.capture()));
         let mut tx = w.begin_transaction();
         tx.mount_tile(far, product(far));
-        let (change, delta) = w.commit(tx).unwrap();
+        let NavPublication {
+            changes: change,
+            delta,
+        } = w.commit(tx).unwrap();
         assert_eq!(change.links, [id]);
-        assert_eq!(delta.1.len(), 1 + usize::from(both));
+        assert_eq!(delta.portals.len(), 4 * (1 + usize::from(both)));
         for view in [w.view(), roundtrip(&w, &bundle).view()] {
             assert_eq!(view.link(id).unwrap().desc, desc);
             for (start, end, allowed) in [(a, b, true), (b, a, both)] {
@@ -304,9 +310,9 @@ fn vleue_69_godot_124766_point_and_back_to_back_edits_keep_every_dirty_mark() {
         let center = DVec2::new(if tick % 2 == 0 { 2. } else { 6. }, 4.);
         for r in [0., 0.75, 0.125] {
             let size = DVec2::splat(r);
-            let obstacle = DynamicObstacle2d::new(center - size, center + size);
+            let obstacle = DynamicObstacle2d::aabb(center - size, center + size);
             let mut edit = w.begin_transaction_at(tick);
-            edit.upsert_obstacle(id, obstacle);
+            edit.upsert_obstacle(id, obstacle.clone());
             w.commit(edit).unwrap();
             let work = w.next_dirty_tile().unwrap();
             assert_ne!(prior, Some(work.group));
@@ -424,28 +430,28 @@ fn host_defaults_masks_and_empty_corridor_are_consistent() {
         (empty.len(), empty.current_surface(), empty.next_link()),
         (0, None, None)
     );
-    const LINK: OffMeshLinkDesc2d = OffMeshLinkDesc2d::new(DVec2::ZERO, DVec2::X);
-    let link = LINK;
+    let link = OffMeshLinkDesc2d::new(DVec2::ZERO, DVec2::X);
     assert!(link.bidirectional);
     assert_eq!(
         (
-            LINK.cost_multiplier,
-            LINK.area,
-            LINK.tag,
-            LINK.traversal,
-            LINK.max_snap_distance
+            link.cost_multiplier,
+            link.area,
+            link.tag,
+            link.traversal,
+            link.max_snap_distance
         ),
-        (1., AREA, 0, NavTraversalKind::OffMesh(0), 0.25)
+        (1., AREA, 0, OffMeshKind(0), 0.25)
     );
     let a = hodox_avoid::AvoidAgentInput::new(
         hodox_avoid::AvoidAgentId(1),
         hodox::verim::Vec2::X,
         0.35,
         1.,
+        1.,
     );
-    assert_eq!(a.height_span, [0., 1.8]);
+    assert_eq!(a.agent.height_span, [0., 1.8]);
     assert_eq!(
-        [a.velocity, a.preferred_velocity],
+        [a.agent.velocity, a.preferred_velocity],
         [hodox::verim::Vec2::ZERO; 2]
     );
 }

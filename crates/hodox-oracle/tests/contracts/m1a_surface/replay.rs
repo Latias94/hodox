@@ -76,13 +76,13 @@ fn spatial_link_snaps_to_distinct_floors_but_never_transfers_a_ray() {
     tx.upsert_link(
         id,
         OffMeshLinkDesc3d {
-            start,
-            end,
+            start: start.into(),
+            end: end.into(),
             bidirectional: false,
             cost_multiplier: 2.,
             area: area(1),
             tag: 5,
-            traversal: NavTraversalKind::OffMesh(4),
+            traversal: OffMeshKind(4),
             max_snap_distance: 0.125,
         },
         OffMeshLinkPolicy::Open,
@@ -91,13 +91,13 @@ fn spatial_link_snaps_to_distinct_floors_but_never_transfers_a_ray() {
     let view = world.view();
     let link = view.link(id).unwrap();
     assert_eq!(
-        link.faces.map(|k| k.sheet),
+        link.incident_faces.each_ref().map(|faces| faces[0].sheet),
         [SurfaceSheetId(0), SurfaceSheetId(1)]
     );
     assert_eq!(link.points.map(|v| v.y), [0., 3.]);
     let ray = view.query().nav_raycast(start, end, filter());
     assert_eq!(ray.position, link.points[0]);
-    assert_eq!(ray.last, Some(link.faces[0]));
+    assert_eq!(ray.last, Some(link.incident_faces[0][0]));
 }
 
 #[test]

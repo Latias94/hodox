@@ -222,9 +222,9 @@ fn scalar_contracts_preserve_finite_detail_and_detect_overflow() {
 #[test]
 fn offline_adapters_expose_both_source_formats() {
     use hodox_bake::{Bake3dSettings, RawSurface2d, RawSurface3d};
-    assert!(RawSurface2d::default().holes.is_empty());
+    assert!(RawSurface2d::default().domains.is_empty());
     assert!(RawSurface3d::default().triangles.is_empty());
-    assert!(Bake3dSettings::default().builder.agent_radius > 0.0);
+    assert!(Bake3dSettings::default().profile.radius() > 0.0);
 }
 
 #[test]

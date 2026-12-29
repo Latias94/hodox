@@ -22,12 +22,11 @@ fn local_queries_on_2048_tiles_match_the_two_tile_scene_without_allocations() {
     let (from, to) = (DVec2::new(0.25, 0.75), DVec2::new(1.75, 0.25));
     let lo = DVec2::new(0.125, 0.);
     let hi = DVec2::new(1.875, 1.);
-    let mut projection = small
+    let projection = small
         .query()
         .nearest_surface(to, DVec2::ZERO, FILTER)
         .unwrap();
-    let (_, face) = small.resolve(&projection.poly).unwrap();
-    projection.poly = large.bind(1574, face);
+    let face = small.resolve_surface(projection.key).unwrap().face;
     let ray = small.query().nav_raycast(from, to, FILTER);
     let (status, expected) = path(&small, from, to);
     let mut walls = [NavWallSegment2d::default(); 4];
@@ -45,7 +44,7 @@ fn local_queries_on_2048_tiles_match_the_two_tile_scene_without_allocations() {
     let mut actual = [NavWallSegment2d::default(); 4];
     let stats = allocation_counter::measure(|| {
         let hit = q.nearest_surface(to, DVec2::ZERO, FILTER).unwrap();
-        assert_eq!(large.resolve(&hit.poly), Some((1574, face)));
+        assert_eq!(crate::resolved_rank(&large, hit.key), Some((1574, face)));
         assert_eq!(hit, projection);
         assert_eq!(
             q.find_path(from, to, FILTER, WORK, &mut scratch, &mut output),
@@ -91,8 +90,8 @@ fn rotations_replacements_and_page_merges_preserve_global_ranks_and_old_views() 
             .unwrap();
         assert_eq!(local.key.tile, key);
         assert_eq!(local.key, hit.key);
-        assert_eq!(local.poly, hit.poly);
-        assert_eq!(view.resolve(&hit.poly), Some((rank, 1)));
+        assert_eq!(view.base_face(local.key), view.base_face(hit.key));
+        assert_eq!(crate::resolved_rank(view, hit.key), Some((rank, 1)));
         let mut walls = [NavWallSegment2d::default(); 4];
         let lo = DVec2::new(x + 0.125, 0.);
         let hi = DVec2::new(x + 0.875, 1.);
