@@ -34,13 +34,25 @@ pub type RawMesh2d = RawMesh<2>;
 pub type RawMesh3d = RawMesh<3>;
 
 /// Common horizontal grid, in local source units.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct TileGridSpec {
     /// Lower corner of tile (0,0).
     pub origin: [f64; 2],
     /// Side length in both horizontal directions.
     pub tile_size: f64,
 }
+// Preserve signed-zero equality and make even unvalidated NaN inputs reflexive.
+impl PartialEq for TileGridSpec {
+    fn eq(&self, other: &Self) -> bool {
+        let same = |a: f64, b: f64| a == b || a.to_bits() == b.to_bits();
+        self.origin
+            .into_iter()
+            .zip(other.origin)
+            .all(|(a, b)| same(a, b))
+            && same(self.tile_size, other.tile_size)
+    }
+}
+impl Eq for TileGridSpec {}
 impl TileGridSpec {
     /// Set the lower corner of tile (0, 0) and the tile side length.
     pub const fn new(origin: [f64; 2], tile_size: f64) -> Self {
@@ -74,6 +86,21 @@ impl TileGridSpec {
             bounds[axis] = [a, b];
         }
         Ok(bounds)
+    }
+    pub(crate) fn check_cell<const D: usize>(
+        self,
+        coord: TileCoord,
+        vertices: &[[f64; D]],
+    ) -> Result<()> {
+        self.validate().map_err(|_| CookError::GridMismatch)?;
+        let bounds = self.bounds(coord).map_err(|_| CookError::GridMismatch)?;
+        if vertices
+            .iter()
+            .any(|&p| (0..2).any(|i| !(bounds[i][0]..=bounds[i][1]).contains(&xyz(p)[2 * i])))
+        {
+            return Err(CookError::GridMismatch);
+        }
+        Ok(())
     }
     // Locate by the actual rounded grid planes. A quotient can round a point
     // immediately below a boundary up to the next integer.
@@ -350,6 +377,68 @@ impl<const D: usize> RawMesh<D> {
     pub fn with_wall_clearance(mut self, wall_clearance: WallClearanceConvention) -> Self {
         self.wall_clearance = wall_clearance;
         self
+    }
+
+    /// Cook an already indexed, CCW mesh without clipping, fan rotation or compaction.
+    /// Every vertex must fit the closed cell, including unused vertices. A nonzero
+    /// variant also supplies the identical default product required by HODXBN v1.
+    pub fn compile_single_tile(
+        &self,
+        coord: TileCoord,
+        mut grid: TileGridSpec,
+        island: IslandId,
+        variant: TileVariantId,
+    ) -> Result<CookedBundle<D>> {
+        grid.origin = grid.origin.map(zero);
+        let mut mesh = self.clone();
+        let sheets = sanitize(&mut mesh)?;
+        if self.triangles != mesh.triangles {
+            return Err(CookError::NonCanonical);
+        }
+        grid.check_cell(coord, &mesh.vertices)?;
+        let tile = CookedTile {
+            profile_index: 0,
+            vertex_sources: (0..mesh.vertices.len() as u32)
+                .map(|i| edge_id(i, i))
+                .collect(),
+            vertices: mesh.vertices,
+            logical_faces: (0..mesh.triangles.len() as u64)
+                .map(LogicalFaceId)
+                .collect(),
+            triangles: mesh.triangles,
+            areas: mesh.areas,
+            area_costs: mesh.area_costs,
+            sheets,
+        };
+        let key = TileKey {
+            island,
+            coord,
+            variant,
+        };
+        let mut tiles = BTreeMap::new();
+        if variant.0 != 0 {
+            tiles.insert(
+                TileKey {
+                    variant: TileVariantId(0),
+                    ..key
+                },
+                tile.clone(),
+            );
+        }
+        tiles.insert(key, tile);
+        let bundle = CookedBundle {
+            grid,
+            profiles: vec![ProfileProduct {
+                profile: self.profile,
+                wall_clearance: self.wall_clearance,
+            }],
+            tiles,
+            seams: BTreeMap::new(),
+            links: BTreeMap::new(),
+            debug_symbols: None,
+        };
+        bundle.validate()?;
+        Ok(bundle)
     }
 
     /// Compile one island and variant (both zero), preserving source indices.

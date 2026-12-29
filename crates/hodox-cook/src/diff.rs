@@ -4,7 +4,7 @@ mod envelope;
 
 pub use envelope::{CheckpointDiff, FieldDiff, diff_envelopes};
 
-use crate::{AuthoredLink, checkpoint::*, codec::Wire};
+use crate::{checkpoint::*, codec::Wire};
 use alloc::vec::Vec;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -200,10 +200,10 @@ fn tile(report: &mut Report<'_>, path: &str, left: &PortableTileState, right: &P
     // An absent product map means no overrides. Report even the first or
     // last changed label at its individual half-edge.
     let empty = EdgeClearance::new();
-    let (a, b) = (&left.variant_overrides, &right.variant_overrides);
+    let (a, b) = (&left.variant_edge_clearance, &right.variant_edge_clearance);
     for id in a.keys().merge_keys(b.keys()) {
         report.map(
-            &format!("{path}.variant_overrides[{id:?}]"),
+            &format!("{path}.variant_edge_clearance[{id:?}]"),
             a.get(id).unwrap_or(&empty),
             b.get(id).unwrap_or(&empty),
             scalar,
@@ -286,6 +286,17 @@ fn replacement(
     right: &PortableReplacement,
 ) {
     scalar(report, &format!("{path}.kind"), &left.kind(), &right.kind());
+    report.optional(
+        format!("{path}.origins"),
+        left.origins(),
+        right.origins(),
+        |r, p, a, b| match (a, b) {
+            (PortableFaceOrigins::Parents(x), PortableFaceOrigins::Parents(y)) => {
+                r.array(&format!("{p}.parents"), x, y)
+            }
+            _ => scalar(r, p, a, b),
+        },
+    );
     report.optional(format!("{path}.tile"), left.tile(), right.tile(), product);
     report.sequence(
         &format!("{path}.seams"),
@@ -331,9 +342,9 @@ fn seam(report: &mut Report<'_>, path: &str, left: &SeamBinding, right: &SeamBin
         right.incoming.knots(),
     );
 }
-fn descriptor(r: &mut Report<'_>, p: &str, x: &AuthoredLink, y: &AuthoredLink) {
-    r.array(&format!("{p}.start"), &x.start, &y.start);
-    r.array(&format!("{p}.end"), &x.end, &y.end);
+fn descriptor(r: &mut Report<'_>, p: &str, x: &PortableLinkDesc, y: &PortableLinkDesc) {
+    anchor(r, &format!("{p}.start"), &x.start, &y.start);
+    anchor(r, &format!("{p}.end"), &x.end, &y.end);
     fields!(
         r,
         format!("{p}."),
@@ -358,37 +369,35 @@ fn anchor(report: &mut Report<'_>, path: &str, left: &PortableAnchor, right: &Po
     report.array(&format!("{path}.point"), &left.point(), &right.point());
 }
 fn link(report: &mut Report<'_>, path: &str, left: &PortableLink, right: &PortableLink) {
-    fields!(report, format!("{path}."), left, right, policy, dormant);
+    fields!(report, format!("{path}."), left, right, policy);
     report.optional(
         format!("{path}.binding"),
         left.binding.as_ref(),
         right.binding.as_ref(),
         |report, path, left, right| {
             descriptor(report, &format!("{path}.desc"), &left.desc, &right.desc);
-            report.sequence(
-                &format!("{path}.anchors"),
-                &left.anchors,
-                &right.anchors,
-                anchor,
-            );
-            report.sequence(
-                &format!("{path}.faces"),
-                &left.faces,
-                &right.faces,
-                |report, path, left, right| {
-                    fields!(
-                        report,
-                        format!("{path}."),
-                        left,
-                        right,
-                        island,
-                        incarnation,
-                        tile,
-                        sheet,
-                        face
-                    );
-                },
-            );
+            fields!(report, format!("{path}."), left, right, state);
+            report.array(&format!("{path}.profiles"), &left.profiles, &right.profiles);
+            for i in 0..2 {
+                report.sequence(
+                    &format!("{path}.incident_faces[{i}]"),
+                    &left.incident_faces[i],
+                    &right.incident_faces[i],
+                    |report, path, left, right| {
+                        fields!(
+                            report,
+                            format!("{path}."),
+                            left,
+                            right,
+                            island,
+                            incarnation,
+                            tile,
+                            sheet,
+                            face
+                        )
+                    },
+                );
+            }
             report.sequence(
                 &format!("{path}.local_points"),
                 &left.local_points,
@@ -410,9 +419,55 @@ fn obstacle(
     left: &PortableObstacle,
     right: &PortableObstacle,
 ) {
-    report.array(&format!("{path}.min"), &left.min, &right.min);
-    report.array(&format!("{path}.max"), &left.max, &right.max);
-    fields!(report, format!("{path}."), left, right, padding, active);
+    use PortableObstacleShape::*;
+    fields!(
+        report,
+        format!("{path}."),
+        left,
+        right,
+        island,
+        padding,
+        active
+    );
+    let p = format!("{path}.shape");
+    match (&left.shape, &right.shape) {
+        (Aabb { min: a, max: b }, Aabb { min: c, max: d }) => {
+            report.array(&format!("{p}.min"), a, c);
+            report.array(&format!("{p}.max"), b, d);
+        }
+        (
+            Obb {
+                center: a,
+                half_extents: b,
+                yaw_rad: x,
+            },
+            Obb {
+                center: c,
+                half_extents: d,
+                yaw_rad: y,
+            },
+        ) => {
+            report.array(&format!("{p}.center"), a, c);
+            report.array(&format!("{p}.half_extents"), b, d);
+            scalar(report, &format!("{p}.yaw_rad"), x, y);
+        }
+        (
+            Convex {
+                footprint: a,
+                height_span: b,
+            },
+            Convex {
+                footprint: c,
+                height_span: d,
+            },
+        ) => {
+            report.sequence(&format!("{p}.footprint"), a, c, |r, path, x, y| {
+                r.array(path, x, y)
+            });
+            report.array(&format!("{p}.height_span"), b, d);
+        }
+        (a, b) => scalar(report, &p, a, b),
+    }
 }
 fn dirty(report: &mut Report<'_>, path: &str, left: &PortableDirtyWork, right: &PortableDirtyWork) {
     fields!(
@@ -470,7 +525,16 @@ fn compare_root(
         fields: out,
     };
     fields!(r, "", x, y, dimension);
-    r.array("bundle_digest", &x.bundle_digest, &y.bundle_digest);
+    match (&x.binding, &y.binding) {
+        (ProductBinding::Empty { grid: a }, ProductBinding::Empty { grid: b }) => {
+            r.array("binding.grid.origin", &a.origin, &b.origin);
+            scalar(r, "binding.grid.tile_size", &a.tile_size, &b.tile_size);
+        }
+        (ProductBinding::Bundle { digest: a }, ProductBinding::Bundle { digest: b }) => {
+            r.array("binding.digest", a, b)
+        }
+        (a, b) => scalar(r, "binding", a, b),
+    }
     r.array("origin", &x.origin, &y.origin);
     fields!(
         r,
@@ -521,4 +585,16 @@ fn compare_root(
     }
     .set(&left.seam_masks, &right.seam_masks);
     section!("DIRTY_QUEUE", dirty_queue, dirty);
+    let mut report = Report {
+        section: "AREA_OVERRIDES",
+        prefix,
+        fields: out,
+    };
+    crate::delta::visit_area_changes(left, right, |key, face, a, b| {
+        report.field(
+            format!("area_overrides[{key:?}].face[{face}]"),
+            a.as_ref(),
+            b.as_ref(),
+        )
+    });
 }

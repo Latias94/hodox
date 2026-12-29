@@ -46,7 +46,7 @@ pub(super) fn clearance<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>
         assert_eq!(diff.0[0].kind, DiffKind::MissingLeft);
         assert_eq!(
             diff.0[0].path,
-            format!("[{ADDRESS:?}].variant_overrides[{id:?}][({face}, {side})]")
+            format!("[{ADDRESS:?}].variant_edge_clearance[{id:?}][({face}, {side})]")
         );
         assert_eq!(compute_delta(&before, &after).tiles.len(), 1);
         close_delta(fixture, &before, &after, &live);
@@ -66,7 +66,7 @@ pub(super) fn clearance<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>
             fixture.digest(&live)
         );
         assert_eq!(
-            switched.tiles[&ADDRESS].variant_overrides[&id][&(face, side)],
+            switched.tiles[&ADDRESS].variant_edge_clearance[&id][&(face, side)],
             ERODED
         );
     }
@@ -99,7 +99,7 @@ pub(super) fn backing<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>) 
     bad.tiles
         .get_mut(&ADDRESS)
         .unwrap()
-        .variant_overrides
+        .variant_edge_clearance
         .entry(ALT)
         .or_default()
         .insert((999, 0), ERODED);
@@ -221,7 +221,10 @@ pub(super) fn pose_only_candidate<V: SurfacePoint, const D: usize>(
     live.publish_provisional(tx).unwrap();
     let cp = decoded(&fixture.export(&live));
     let candidate = cp.provisional.as_ref().unwrap();
-    assert!(candidate.links[&dormant].dormant);
+    assert_eq!(
+        candidate.links[&dormant].binding.as_ref().unwrap().state,
+        LinkBindingState::Suspended
+    );
     assert_eq!(cp.meta.topology, candidate.meta.topology);
     assert!(cp.meta.pose < candidate.meta.pose);
     assert_eq!(fixture.digest(&fixture.restore(&cp)), fixture.digest(&live));
@@ -268,7 +271,7 @@ pub(super) fn third_party_motion<V: SurfacePoint, const D: usize>(mut fixture: F
     tx.set_island_pose(third, IslandPose::new(point(4.35, 0.35), 0.).unwrap());
     tx.upsert_link(
         id,
-        link(point(0.25, 0.25), point(8.25, 0.25)),
+        link(point::<V>(0.25, 0.25), point::<V>(8.25, 0.25)),
         OffMeshLinkPolicy::Open,
     );
     live.commit(tx).unwrap();
@@ -278,13 +281,20 @@ pub(super) fn third_party_motion<V: SurfacePoint, const D: usize>(mut fixture: F
     live.publish_provisional(tx).unwrap();
     let cp = decoded(&fixture.export(&live));
     let after = cp.provisional.as_ref().unwrap();
-    let endpoints = |root: &PortableCheckpoint| {
-        let link = &root.links[&id];
-        assert!(link.dormant);
-        link.binding.as_ref().unwrap().faces.map(|face| face.island)
+    let availability = |root: &PortableCheckpoint| {
+        let binding = root.links[&id].binding.as_ref().unwrap();
+        assert!(binding.incident_faces[0].iter().all(|f| f.island == STATIC));
+        assert!(binding.incident_faces[1].is_empty());
+        binding.state
     };
-    assert_eq!(endpoints(&cp), [STATIC, SHIP]);
-    assert_eq!(endpoints(after), [STATIC, STATIC]);
+    assert_eq!(availability(&cp), LinkBindingState::Suspended);
+    assert_eq!(availability(after), LinkBindingState::WaitingForDestination);
+    assert!(
+        diff_checkpoints(&cp, after)
+            .0
+            .iter()
+            .any(|d| d.section == "LINKS" && d.path.ends_with(".binding.state"))
+    );
     assert_eq!(cp.meta.topology, after.meta.topology);
     assert!(cp.meta.pose < after.meta.pose);
     assert_eq!(fixture.export(&fixture.restore(&cp)), cp);

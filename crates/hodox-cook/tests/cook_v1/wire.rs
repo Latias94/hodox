@@ -8,7 +8,7 @@ pub(super) fn state() -> PortableCheckpoint {
     cp.meta.next_link_id = 3;
     cp.meta.next_group = 2;
     cp.meta.origin = [1., 0., 3.];
-    cp.meta.bundle_digest = [3; 32];
+    cp.meta.binding = ProductBinding::Bundle { digest: [3; 32] };
     cp.islands.insert(
         IslandId(1),
         PortableIsland {
@@ -19,7 +19,7 @@ pub(super) fn state() -> PortableCheckpoint {
     );
     cp.retired_islands.insert(IslandId(2), IslandIncarnation(2));
     let mut tile = PortableTileState::default();
-    tile.variant_overrides.insert(
+    tile.variant_edge_clearance.insert(
         TileVariantId(0),
         BTreeMap::from([((0, 2), WallClearanceConvention::SolidBoundary)]),
     );
@@ -47,26 +47,35 @@ pub(super) fn state() -> PortableCheckpoint {
         LINK,
         PortableLink {
             policy: OffMeshLinkPolicy::Open,
-            dormant: false,
             binding: Some(PortableLinkBinding {
-                desc,
-                anchors: [
-                    PortableAnchor::World(desc.start),
-                    PortableAnchor::World(desc.end),
-                ],
-                faces: [SurfaceKey::default(); 2],
+                desc: PortableLinkDesc {
+                    start: PortableAnchor::World(desc.start),
+                    end: PortableAnchor::World(desc.end),
+                    bidirectional: desc.bidirectional,
+                    cost_multiplier: desc.cost_multiplier,
+                    area: desc.area,
+                    tag: desc.tag,
+                    traversal: desc.traversal,
+                    max_snap_distance: desc.max_snap_distance,
+                },
+                state: LinkBindingState::Active,
+                incident_faces: [vec![SurfaceKey::default()], vec![SurfaceKey::default()]],
+                profiles: [Some(profile()); 2],
                 local_points: [desc.start, desc.end],
                 points: [desc.start, desc.end],
             }),
         },
     );
     let obstacle = PortableObstacle {
-        min: [0.; 3],
-        max: [1., 0., 1.],
+        island: IslandId(0),
+        shape: PortableObstacleShape::Aabb {
+            min: [0.; 3],
+            max: [1., 0., 1.],
+        },
         padding: 0.25,
         active: true,
     };
-    cp.obstacles.insert(ObstacleId(0), obstacle);
+    cp.obstacles.insert(ObstacleId(0), obstacle.clone());
     cp.face_masks.insert(TILE, vec![2]);
     cp.seam_masks.insert(((IslandId(0), 30), 4));
     cp.dirty_queue.insert(
@@ -74,7 +83,7 @@ pub(super) fn state() -> PortableCheckpoint {
         PortableDirtyWork {
             group: CoupledGroupId(1),
             first_enqueued_tick: 2,
-            footprints: vec![obstacle],
+            footprints: vec![obstacle.clone()],
             sheets: vec![SurfaceSheetId(0)],
             staged: Some(PortableReplacement::FullyBlocked),
         },
@@ -99,7 +108,7 @@ pub(super) fn flipped() -> PortableCheckpoint {
     b.retired_islands.get_mut(&IslandId(2)).unwrap().0 ^= 1;
     let tile = b.tiles.get_mut(&TILE).unwrap();
     tile.epoch.0 ^= 1;
-    tile.variant_overrides
+    tile.variant_edge_clearance
         .get_mut(&TileVariantId(0))
         .unwrap()
         .insert((0, 2), WallClearanceConvention::ErodedAgentCenter);
@@ -114,7 +123,12 @@ pub(super) fn flipped() -> PortableCheckpoint {
         .desc
         .tag ^= 1;
     b.links.get_mut(&LINK).unwrap().policy = OffMeshLinkPolicy::DrainOnly;
-    b.obstacles.get_mut(&ObstacleId(0)).unwrap().max[0] = b.meta.origin[0];
+    let PortableObstacleShape::Aabb { max, .. } =
+        &mut b.obstacles.get_mut(&ObstacleId(0)).unwrap().shape
+    else {
+        unreachable!()
+    };
+    max[0] = b.meta.origin[0];
     b.face_masks.get_mut(&TILE).unwrap()[0] ^= 1;
     b.dirty_queue.get_mut(&TILE).unwrap().first_enqueued_tick ^= 1;
     let candidate = b.provisional.as_mut().unwrap();
@@ -136,12 +150,12 @@ fn logical_diff_localizes_bits_and_absence_in_every_section() {
         ("TILES", "[(IslandId(0), TileCoord(0, 0))].epoch"),
         (
             "TILES",
-            "[(IslandId(0), TileCoord(0, 0))].variant_overrides[TileVariantId(0)][(0, 2)]",
+            "[(IslandId(0), TileCoord(0, 0))].variant_edge_clearance[TileVariantId(0)][(0, 2)]",
         ),
         ("SEAMS", "[(IslandId(0), 30)].provenance"),
         ("LINKS", "[OffMeshLinkId(0)].policy"),
         ("LINKS", "[OffMeshLinkId(0)].binding.desc.tag"),
-        ("OBSTACLES", "[ObstacleId(0)].max[0]"),
+        ("OBSTACLES", "[ObstacleId(0)].shape.max[0]"),
         ("FACE_MASKS", "[(IslandId(0), TileCoord(0, 0))][0]"),
         (
             "DIRTY_QUEUE",
@@ -203,16 +217,19 @@ fn logical_diff_distinguishes_anchor_frames_at_the_same_point() {
     let a = state();
     let mut b = a.clone();
     let binding = b.links.get_mut(&LINK).unwrap().binding.as_mut().unwrap();
-    binding.anchors[0] = PortableAnchor::IslandLocal {
-        island: binding.faces[0].island,
-        point: binding.desc.start,
+    let PortableAnchor::World(point) = binding.desc.start else {
+        unreachable!()
+    };
+    binding.desc.start = PortableAnchor::IslandLocal {
+        island: binding.incident_faces[0][0].island,
+        point,
     };
     let diff = diff_checkpoints(&a, &b);
     assert_eq!(diff.0.len(), 2);
     assert_eq!(diff.0[0].section, "LINKS");
-    assert!(diff.0[0].path.ends_with(".anchors[0].kind"));
+    assert!(diff.0[0].path.ends_with(".desc.start.kind"));
     assert_eq!(diff.0[0].kind, DiffKind::Changed);
-    assert!(diff.0[1].path.ends_with(".anchors[0].island"));
+    assert!(diff.0[1].path.ends_with(".desc.start.island"));
     assert_eq!(diff.0[1].kind, DiffKind::MissingLeft);
 }
 
@@ -247,7 +264,6 @@ fn sparse_closure_removal_order_and_digest_guards() {
         OffMeshLinkId(1),
         PortableLink {
             policy: OffMeshLinkPolicy::Closed,
-            dormant: false,
             binding: None,
         },
     );
@@ -255,14 +271,14 @@ fn sparse_closure_removal_order_and_digest_guards() {
     let empty = PortableCheckpoint::default();
     for (base, target) in [(&a, &b), (&b, &a), (&a, &empty), (&empty, &a), (&a, &a)] {
         let raw = target.encode().unwrap();
-        assert_eq!(&raw[..8], b"HODXCP\x01\0");
+        assert_eq!(&raw[..8], b"HODXCP\x02\0");
         assert_eq!(target.digest(), *blake3::hash(&raw).as_bytes());
         let decoded = PortableCheckpoint::decode(&raw).unwrap();
         assert_eq!(raw, decoded.encode().unwrap());
         assert_eq!(decoded.work_order(), target.work_order());
         let d = compute_delta(base, target);
         let bytes = d.encode().unwrap();
-        assert_eq!(&bytes[..8], b"HODXDL\x01\0");
+        assert_eq!(&bytes[..8], b"HODXDL\x02\0");
         let patch = SparseDelta::decode(&bytes).unwrap();
         assert_eq!(bytes, patch.encode().unwrap());
         let applied = apply_delta(base, &patch).unwrap();
@@ -285,9 +301,11 @@ fn candidate_nesting_is_rejected_by_both_protocols() {
     let mut root = state();
     let mut checkpoint = root.encode().unwrap();
     let mut delta = compute_delta(&base, &root).encode().unwrap();
-    // The final byte is the candidate's own absent-candidate flag.
-    *checkpoint.last_mut().unwrap() = 1;
-    *delta.last_mut().unwrap() = 1;
+    // The candidate flag precedes its empty area directory.
+    let flag = section(&checkpoint, 12) - 9;
+    checkpoint[flag] = 1;
+    let flag = delta.len() - 9;
+    delta[flag] = 1;
     assert_eq!(
         PortableCheckpoint::decode(&checkpoint),
         Err(CookError::NonCanonical)

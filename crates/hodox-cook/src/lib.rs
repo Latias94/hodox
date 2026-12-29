@@ -34,8 +34,8 @@
 //! | Protocol | Payload | Receiver |
 //! | --- | --- | --- |
 //! | HODXBN v1 | [`CookedBundle`] of profiles, tiles, seams and links | Verify the asset digest and mount the selected products. |
-//! | HODXCP v1 | [`PortableCheckpoint`] with pending work and optional streaming candidate | Bind to the matching stripped bundle. |
-//! | HODXDL v1 | [`SparseDelta`] between two checkpoints | Use [`apply_delta`] to check both base and target digests. |
+//! | HODXCP v2 | [`PortableCheckpoint`] with pending work and optional streaming candidate | Resolve each root’s product binding. |
+//! | HODXDL v2 | [`SparseDelta`] between two checkpoints | Use [`apply_delta`] to check both base and target digests. |
 //!
 //! Compare divergent roots with [`diff::diff_checkpoints`]. Treat the wire budget
 //! as a stream resource when processing a checkpoint followed by many deltas.
@@ -50,11 +50,14 @@
 //!
 //! * HODXBN tags 1–5 hold dimension/grid/flags, profiles, tiles, seams and
 //!   links. Flag bit zero selects the optional debug string table at tag 6.
-//! * HODXCP tags 1–11 follow the field order of [`PortableCheckpoint`].
+//! * HODXCP tags 1–12 follow the field order of [`PortableCheckpoint`].
 //!   The optional candidate stores the same ordered fields inline, with no
-//!   section directory and a mandatory absent candidate flag of its own.
+//!   section directory. Its absent candidate flag precedes its own area
+//!   overrides at tag 12. Each root binds its own asset or empty grid.
 //! * HODXDL tag 1 holds the base and target digests. Remaining tags are the
-//!   checkpoint tags plus one, omitting sections without changes.
+//!   checkpoint tags plus one, omitting sections without changes. Tag 12
+//!   replaces the entire candidate. Tag 13 edits individual committed faces,
+//!   including explicit tombstones for every removed override.
 //!
 //! The default decoders start a fresh [`BinaryBudget`]. For concatenated
 //! streams pass each exact frame to `decode_with_budget` with the same
@@ -114,6 +117,12 @@ pub enum CookError {
     InvalidReference,
     /// A seam lacks matching boundary geometry or source evidence.
     InvalidSeam,
+    /// The runtime cannot supply the source witnesses required by a seam.
+    MissingProvenance,
+    /// A product falls outside the declared tile grid.
+    GridMismatch,
+    /// Multiple islands claim a single bundle border identity.
+    BorderIdentityConflict,
     /// Delta belongs to a different base.
     BaseDigestMismatch,
     /// Reconstructed state does not match the declared target.

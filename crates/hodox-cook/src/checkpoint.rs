@@ -1,28 +1,72 @@
-//! HODXCP v1 logical roots, excluding physical pages and branch authority.
-use crate::{BinaryBudget, BinaryLimits, CookError, codec::*};
+//! HODXCP v2 logical roots, excluding physical pages and branch authority.
+use crate::{BinaryBudget, BinaryLimits, CookError, TileGridSpec, codec::*};
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
-use hodox::{identity::*, seam::SeamBinding, wire::WireProtocol};
+use hodox::{filter::NavAreaId, identity::*, seam::SeamBinding, wire::WireProtocol};
 
 mod model;
 pub(crate) mod validation;
 pub use model::*;
 
 /// Island-scoped tile address, without a product selection.
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub type TileAddress = hodox::TileKey;
+/// Island-scoped tile address for the standalone codec.
+#[cfg(not(any(feature = "2d", feature = "3d")))]
 pub type TileAddress = (IslandId, TileCoord);
 /// Source border identity scoped to its owning island.
 pub type PortableSeamKey = (IslandId, u64);
 
+/// Immutable products used by one root, independently of its successor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProductBinding {
+    /// No mounted surfaces. The grid remains available for future streaming.
+    Empty {
+        /// Local grid of the empty root.
+        grid: TileGridSpec,
+    },
+    /// Products from a validated HODXBN asset.
+    Bundle {
+        /// BLAKE3 digest of the stripped bundle.
+        digest: [u8; 32],
+    },
+}
+impl Wire for ProductBinding {
+    const MIN_BYTES: usize = 1 + TileGridSpec::MIN_BYTES;
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Empty { grid } => {
+                0u8.write(out);
+                grid.write(out);
+            }
+            Self::Bundle { digest } => {
+                1u8.write(out);
+                digest.write(out);
+            }
+        }
+    }
+    fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
+        match u8::read(r)? {
+            0 => Ok(Self::Empty {
+                grid: Wire::read(r)?,
+            }),
+            1 => Ok(Self::Bundle {
+                digest: Wire::read(r)?,
+            }),
+            _ => Err(CookError::NonCanonical),
+        }
+    }
+}
 /// World-wide state independent of directory layout.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldMetadata {
     /// Coordinate dimension, either two or three.
     pub dimension: u8,
-    /// Identity of the canonical bundle without debug symbols.
-    pub bundle_digest: [u8; 32],
+    /// Product source for this root.
+    pub binding: ProductBinding,
     /// Absolute origin; planar coordinates use [x, 0, y].
     pub origin: [f64; 3],
     /// Surface revision.
@@ -42,7 +86,9 @@ impl Default for WorldMetadata {
     fn default() -> Self {
         Self {
             dimension: 2,
-            bundle_digest: [0; 32],
+            binding: ProductBinding::Empty {
+                grid: TileGridSpec::origin_zero(1.),
+            },
             origin: [0.; 3],
             topology: TopologyRevision(0),
             pose: PoseRevision(0),
@@ -53,7 +99,7 @@ impl Default for WorldMetadata {
         }
     }
 }
-record!(WorldMetadata, dimension: u8, bundle_digest: [u8; 32], origin: [f64; 3],
+record!(WorldMetadata, dimension: u8, binding: ProductBinding, origin: [f64; 3],
     topology: TopologyRevision, pose: PoseRevision, admission: AdmissionRevision,
     next_link_id: u64, next_group: u64, connectivity_complete: bool);
 
@@ -83,6 +129,8 @@ pub struct PortableCheckpoint {
     pub dirty_queue: BTreeMap<TileAddress, PortableDirtyWork>,
     /// Validated successor; a candidate cannot itself contain a candidate.
     pub provisional: Option<Box<Self>>,
+    /// Sparse labels by immutable product and strictly increasing authored face index.
+    pub area_overrides: BTreeMap<TileProductKey, Vec<(u32, NavAreaId)>>,
 }
 impl Default for PortableCheckpoint {
     fn default() -> Self {
@@ -98,6 +146,7 @@ impl Default for PortableCheckpoint {
             seam_masks: BTreeSet::new(),
             dirty_queue: BTreeMap::new(),
             provisional: None,
+            area_overrides: BTreeMap::new(),
         }
     }
 }
@@ -125,6 +174,7 @@ impl PortableCheckpoint {
         frame.section(9, &self.seam_masks);
         frame.section(10, &self.dirty_queue);
         frame.section(11, &self.provisional);
+        frame.section(12, &self.area_overrides);
         frame.finish(WireProtocol::Checkpoint)
     }
     /// BLAKE3 of the canonical HODXCP frame for a validated state.
@@ -159,6 +209,7 @@ impl PortableCheckpoint {
             seam_masks: frame.read(9)?,
             dirty_queue: frame.read(10)?,
             provisional: frame.read(11)?,
+            area_overrides: frame.read(12)?,
         };
         frame.finish()?;
         result.validate_budgeted(Some(budget))?;
@@ -166,7 +217,7 @@ impl PortableCheckpoint {
     }
 }
 impl Wire for PortableCheckpoint {
-    const MIN_BYTES: usize = WorldMetadata::MIN_BYTES + 9 * 8 + 1;
+    const MIN_BYTES: usize = WorldMetadata::MIN_BYTES + 10 * 8 + 1;
     fn write(&self, out: &mut Vec<u8>) {
         self.meta.write(out);
         self.islands.write(out);
@@ -179,6 +230,7 @@ impl Wire for PortableCheckpoint {
         self.seam_masks.write(out);
         self.dirty_queue.write(out);
         self.provisional.is_some().write(out);
+        self.area_overrides.write(out);
     }
     fn read(reader: &mut Reader<'_, '_>) -> Result<Self> {
         let result = Self {
@@ -192,11 +244,14 @@ impl Wire for PortableCheckpoint {
             face_masks: Wire::read(reader)?,
             seam_masks: Wire::read(reader)?,
             dirty_queue: Wire::read(reader)?,
-            provisional: None,
+            provisional: {
+                if bool::read(reader)? {
+                    return Err(CookError::NonCanonical);
+                }
+                None
+            },
+            area_overrides: Wire::read(reader)?,
         };
-        if bool::read(reader)? {
-            return Err(CookError::NonCanonical);
-        }
         Ok(result)
     }
 }

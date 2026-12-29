@@ -7,8 +7,8 @@ extern crate alloc;
 
 use alloc::{sync::Arc, vec, vec::Vec};
 use hodox::{
-    DynamicObstacle, IslandPose, LinkAnchor, NavTile, NavWorld, OffMeshLinkDesc, PathOutput,
-    QueryBudget, QueryScratch, SearchOutcome, SurfacePoint, TileOwner, TileReplacement,
+    DynamicObstacle, IslandPose, LinkAnchor, LinkBindingState, NavTile, NavWorld, OffMeshLinkDesc,
+    PathOutput, QueryBudget, QueryScratch, SearchOutcome, SurfacePoint, TileOwner, TileReplacement,
     TransactionError, filter::*, identity::*,
 };
 use hodox_cook::{
@@ -105,7 +105,7 @@ fn bundle<const D: usize>() -> CookedBundle<D> {
             cost_multiplier: 1.,
             area: NavAreaId::new(0).unwrap(),
             tag: 4,
-            traversal: NavTraversalKind::OffMesh(4),
+            traversal: OffMeshKind(4),
             max_snap_distance: 0.125,
         },
     );
@@ -142,7 +142,7 @@ fn path<V: SurfacePoint>(world: &NavWorld<V>, x: f64) -> PathOutput<V> {
 fn decoded(checkpoint: &PortableCheckpoint) -> PortableCheckpoint {
     let bytes = checkpoint.encode().unwrap();
     let decoded = PortableCheckpoint::decode(&bytes).unwrap();
-    assert_eq!(&bytes[..8], b"HODXCP\x01\0");
+    assert_eq!(&bytes[..8], b"HODXCP\x02\0");
     assert_eq!(decoded.encode().unwrap(), bytes);
     decoded
 }
@@ -204,22 +204,22 @@ fn retire_remount<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>) {
 }
 
 fn obstacle<V: SurfacePoint>(min: [f64; 2], max: [f64; 2], active: bool) -> DynamicObstacle<V> {
-    DynamicObstacle {
-        min: point(min[0], min[1]),
-        max: point(max[0], max[1]),
-        padding: 0.0625,
-        active,
-    }
+    DynamicObstacle::aabb(point(min[0], min[1]), point(max[0], max[1]))
+        .with_padding(0.0625)
+        .active(active)
 }
-fn link<V: Copy>(start: V, end: V) -> OffMeshLinkDesc<V> {
+fn link<V: Copy>(
+    start: impl Into<LinkAnchor<V>>,
+    end: impl Into<LinkAnchor<V>>,
+) -> OffMeshLinkDesc<V> {
     OffMeshLinkDesc {
-        start,
-        end,
+        start: start.into(),
+        end: end.into(),
         bidirectional: true,
         cost_multiplier: 0.75,
         area: NavAreaId::new(0).unwrap(),
         tag: 93,
-        traversal: NavTraversalKind::OffMesh(7),
+        traversal: OffMeshKind(7),
         max_snap_distance: 0.125,
     }
 }
@@ -231,7 +231,7 @@ fn lifecycle<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>) {
     let dormant = live.allocate_link_id().unwrap();
     let unused = live.allocate_link_id().unwrap();
     let mut transaction = live.begin_transaction();
-    transaction.upsert_anchored_link(
+    transaction.upsert_link(
         mixed,
         link(
             LinkAnchor::World(point(0.25, 0.25)),
@@ -244,7 +244,7 @@ fn lifecycle<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>) {
     );
     transaction.upsert_link(
         dormant,
-        link(point(8.25, 0.25), point(9.75, 0.75)),
+        link(point::<V>(8.25, 0.25), point::<V>(9.75, 0.75)),
         OffMeshLinkPolicy::Open,
     );
     live.commit(transaction).unwrap();
@@ -258,10 +258,14 @@ fn lifecycle<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>) {
     transaction.upsert_obstacle(ObstacleId(11), obstacle([1., 0.], [1., 1.], false));
     live.commit(transaction).unwrap();
     let after = fixture.export(&live);
-    assert!(after.links[&dormant].dormant);
+    assert_eq!(
+        after.links[&dormant].binding.as_ref().unwrap().state,
+        LinkBindingState::Suspended
+    );
     assert!(after.links[&unused].binding.is_none());
+    let desc = after.links[&mixed].binding.as_ref().unwrap().desc;
     assert!(matches!(
-        after.links[&mixed].binding.as_ref().unwrap().anchors,
+        [desc.start, desc.end],
         [
             PortableAnchor::World(_),
             PortableAnchor::IslandLocal { island: SHIP, .. }
@@ -280,7 +284,11 @@ fn lifecycle<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>) {
         .unwrap()
         .with_epoch(TileEpoch(13));
         TileReplacement::Surface {
-            tile: Arc::new(tile),
+            tile: Arc::new(
+                tile.with_surface_ids(Some(vec![SurfaceSheetId(2)]), None)
+                    .unwrap(),
+            ),
+            origins: hodox::ReplacementFaceOrigins::Identity,
             seams: vec![],
         }
     };
@@ -302,7 +310,7 @@ fn lifecycle<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>) {
         live.stage_tile_replacement(
             &live.issue_publication_token(),
             work.group,
-            BERTH,
+            (STATIC, BERTH),
             TileReplacement::FullyBlocked
         )
         .unwrap(),
@@ -321,19 +329,24 @@ fn lifecycle<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D>) {
     ));
     let mut inherited = pending.clone();
     let yard = inherited.tiles.get_mut(&(STATIC, YARD)).unwrap();
-    let Some(PortableReplacement::Surface { tile, seams }) = yard.overlay.take() else {
+    let Some(PortableReplacement::Surface {
+        tile,
+        seams,
+        origins,
+    }) = yard.overlay.take()
+    else {
         unreachable!();
     };
     assert!(seams.is_empty());
     assert!(!tile.edge_clearance.is_empty());
-    yard.overlay = Some(PortableReplacement::Inherited(tile));
+    yard.overlay = Some(PortableReplacement::Inherited { tile, origins });
     let inherited_world = fixture.restore(&decoded(&inherited));
     assert_eq!(fixture.export(&inherited_world), inherited);
     let differences = diff_checkpoints(&pending, &inherited);
     assert_eq!(differences.0.len(), 1);
     assert!(differences.0[0].path.ends_with(".overlay.kind"));
     let yard = inherited.tiles.get_mut(&(STATIC, YARD)).unwrap();
-    let Some(PortableReplacement::Inherited(tile)) = yard.overlay.as_mut() else {
+    let Some(PortableReplacement::Inherited { tile, .. }) = yard.overlay.as_mut() else {
         unreachable!();
     };
     tile.profile = AgentProfile::new(0.125, 1., 0.25, 1.).unwrap();
@@ -413,7 +426,7 @@ fn close_delta<V: SurfacePoint, const D: usize>(
     expected: &NavWorld<V>,
 ) {
     let bytes = compute_delta(before, after).encode().unwrap();
-    assert_eq!(&bytes[..8], b"HODXDL\x01\0");
+    assert_eq!(&bytes[..8], b"HODXDL\x02\0");
     let delta = SparseDelta::decode(&bytes).unwrap();
     assert_eq!(delta.encode().unwrap(), bytes);
     let applied = apply_delta(before, &delta).unwrap();
@@ -430,7 +443,10 @@ fn reject_bad_references<V: SurfacePoint, const D: usize>(fixture: &Fixture<V, D
     let restore = |checkpoint| (fixture.restore_world)(checkpoint, &fixture.bundle).err();
 
     let mut wrong_bundle = checkpoint.clone();
-    wrong_bundle.meta.bundle_digest[0] ^= 1;
+    let hodox_cook::ProductBinding::Bundle { digest } = &mut wrong_bundle.meta.binding else {
+        unreachable!()
+    };
+    digest[0] ^= 1;
     assert_eq!(
         restore(&wrong_bundle),
         Some(CookError::BundleDigestMismatch)

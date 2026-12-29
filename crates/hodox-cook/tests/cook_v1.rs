@@ -212,7 +212,7 @@ fn link() -> AuthoredLink {
         cost_multiplier: 0.75,
         area: area(12),
         tag: 93,
-        traversal: NavTraversalKind::OffMesh(7),
+        traversal: OffMeshKind(7),
         max_snap_distance: 2.,
     }
 }
@@ -402,7 +402,7 @@ fn integer_triangle_sweep_matches_independent_shoelace_area() {
 }
 
 #[test]
-fn v1_wire_fingerprints() {
+fn bundle_v1_and_checkpoint_delta_v2_wire_fingerprints() {
     let planar = products(rect().compile(grid()).unwrap()).encode().unwrap();
     let spatial = products(ramp(rect()).compile(grid()).unwrap())
         .encode()
@@ -415,8 +415,8 @@ fn v1_wire_fingerprints() {
         [
             "fea0f15d9adab8d749062c11f0ee9311d6c77e86bfe99b8ef6cbea3090571ce2",
             "0bfab01922ccd062f76f6589a2e55a4e228c8b66fd837e8959a8a434f7bb1acf",
-            "3011f9040213927a81653fb57d7d035d1223d7d6cb45c87e2ba388ebb520a85f",
-            "a189be9377228b1c21447d84cced00aec23be2873990191fc473c682273e283f",
+            "c0e1eab81774c10d345fdc2b2d22340f66fbf8c8a207157303a4b8504a87cbd1",
+            "368fb3313e7d5cef342dee4533883f88646328d7a614a366176b3a25563270fc",
         ]
     );
 }

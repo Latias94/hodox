@@ -1,4 +1,4 @@
-//! HODXDL v1 carries only changed sections. Within a map, a present value
+//! HODXDL v2 carries only changed sections. Within a map, a present value
 //! replaces or inserts one logical record and a tombstone removes it.
 use crate::{
     BinaryBudget, BinaryLimits, CookError,
@@ -11,7 +11,8 @@ use alloc::{
     vec::Vec,
 };
 use hodox::{
-    identity::*, math::is_canonical_finite_f64 as finite, seam::SeamBinding, wire::WireProtocol,
+    filter::NavAreaId, identity::*, math::is_canonical_finite_f64 as finite, seam::SeamBinding,
+    wire::WireProtocol,
 };
 
 /// Sparse world fields. Each origin coordinate is independently replaceable.
@@ -19,8 +20,8 @@ use hodox::{
 pub struct MetadataDelta {
     /// New dimension.
     pub dimension: Option<u8>,
-    /// New stripped bundle identity.
-    pub bundle_digest: Option<[u8; 32]>,
+    /// Product source of the new root.
+    pub binding: Option<ProductBinding>,
     /// Changed XYZ components.
     pub origin: [Option<f64>; 3],
     /// New topology revision.
@@ -39,7 +40,7 @@ pub struct MetadataDelta {
 record!(
     MetadataDelta,
     dimension: Option<u8>,
-    bundle_digest: Option<[u8; 32]>,
+    binding: Option<ProductBinding>,
     origin: [Option<f64>; 3],
     topology: Option<TopologyRevision>,
     pose: Option<PoseRevision>,
@@ -55,7 +56,7 @@ impl MetadataDelta {
     fn between(a: WorldMetadata, b: WorldMetadata) -> Self {
         Self {
             dimension: changed(a.dimension, b.dimension),
-            bundle_digest: changed(a.bundle_digest, b.bundle_digest),
+            binding: changed(a.binding, b.binding),
             origin: core::array::from_fn(|i| changed(a.origin[i], b.origin[i])),
             topology: changed(a.topology, b.topology),
             pose: changed(a.pose, b.pose),
@@ -68,7 +69,7 @@ impl MetadataDelta {
     fn apply(self, m: WorldMetadata) -> WorldMetadata {
         WorldMetadata {
             dimension: self.dimension.unwrap_or(m.dimension),
-            bundle_digest: self.bundle_digest.unwrap_or(m.bundle_digest),
+            binding: self.binding.unwrap_or(m.binding),
             origin: core::array::from_fn(|i| self.origin[i].unwrap_or(m.origin[i])),
             topology: self.topology.unwrap_or(m.topology),
             pose: self.pose.unwrap_or(m.pose),
@@ -113,6 +114,8 @@ pub struct SparseDelta {
     pub dirty_queue: Changes<TileAddress, PortableDirtyWork>,
     /// Unchanged (`None`), removed (`Some(None)`), or replaced candidate.
     pub provisional: Option<Option<Box<PortableCheckpoint>>>,
+    /// One edit per changed parent face. Product removal requires explicit deletions.
+    pub area_overrides: Changes<(TileProductKey, u32), NavAreaId>,
 }
 fn changes<K: Copy + Ord, V: Clone + PartialEq>(
     a: &BTreeMap<K, V>,
@@ -131,9 +134,70 @@ fn changes<K: Copy + Ord, V: Clone + PartialEq>(
     }
     result
 }
+// Share the ordered face walk with the diagnostic diff. Skipping equal
+// entries keeps storage proportional to the number of changed faces.
+pub(crate) fn visit_area_changes(
+    base: &PortableCheckpoint,
+    target: &PortableCheckpoint,
+    mut visit: impl FnMut(TileProductKey, u32, Option<NavAreaId>, Option<NavAreaId>),
+) {
+    fn entries(
+        cp: &PortableCheckpoint,
+    ) -> impl Iterator<Item = ((TileProductKey, u32), NavAreaId)> + '_ {
+        cp.area_overrides
+            .iter()
+            .flat_map(|(&key, group)| group.iter().map(move |&(face, area)| ((key, face), area)))
+    }
+    let mut left = entries(base).peekable();
+    let mut right = entries(target).peekable();
+    while let Some(&(key, face)) = left
+        .peek()
+        .into_iter()
+        .chain(right.peek())
+        .map(|entry| &entry.0)
+        .min()
+    {
+        let a = left.next_if(|e| e.0 == (key, face)).map(|e| e.1);
+        let b = right.next_if(|e| e.0 == (key, face)).map(|e| e.1);
+        if a != b {
+            visit(key, face, a, b);
+        }
+    }
+}
+fn patch_areas(root: &mut PortableCheckpoint, delta: &SparseDelta) -> Result<()> {
+    // Never clear policy as a side effect of tile edits. Any missing tombstone
+    // leaves a dangling product or a mismatched target digest.
+    let mut edits = delta.area_overrides.iter().peekable();
+    while let Some(&(&(key, _), _)) = edits.peek() {
+        let prior = root.area_overrides.remove(&key).unwrap_or_default();
+        let mut prior = prior.into_iter().peekable();
+        let mut next = Vec::new();
+        while let Some((&(_, face), &area)) = edits.next_if(|((product, _), _)| *product == key) {
+            while let Some(entry) = prior.next_if(|e| e.0 < face) {
+                next.push(entry);
+            }
+            if prior.next_if(|e| e.0 == face).map(|e| e.1) == area {
+                return Err(CookError::NonCanonical);
+            }
+            if let Some(area) = area {
+                next.push((face, area));
+            }
+        }
+        next.extend(prior);
+        if !next.is_empty() {
+            root.area_overrides.insert(key, next);
+        }
+    }
+    Ok(())
+}
 /// Compute the unique minimal record patch between two validated states.
 pub fn compute_delta(base: &PortableCheckpoint, target: &PortableCheckpoint) -> SparseDelta {
+    let mut area_overrides = Changes::new();
+    visit_area_changes(base, target, |key, face, _, area| {
+        area_overrides.insert((key, face), area);
+    });
     SparseDelta {
+        area_overrides,
         base_digest: base.digest(),
         target_digest: target.digest(),
         meta: MetadataDelta::between(base.meta, target.meta),
@@ -205,6 +269,7 @@ pub fn apply_delta(base: &PortableCheckpoint, delta: &SparseDelta) -> Result<Por
     }
     patch(&mut result.islands, &delta.islands)?;
     patch(&mut result.retired_islands, &delta.retired_islands)?;
+    patch_areas(&mut result, delta)?;
     patch(&mut result.tiles, &delta.tiles)?;
     patch(&mut result.seams, &delta.seams)?;
     patch(&mut result.links, &delta.links)?;
@@ -236,6 +301,9 @@ fn optional<T: Default + PartialEq + Wire>(f: &mut Sections<'_, '_>, tag: u8) ->
 }
 impl SparseDelta {
     fn validate(&self, mut budget: Option<&mut BinaryBudget>) -> Result<()> {
+        if let Some(ProductBinding::Empty { grid }) = self.meta.binding {
+            grid.validate()?;
+        }
         let dim = self.meta.dimension.unwrap_or(3);
         if self.meta.dimension.is_some_and(|d| !matches!(d, 2 | 3))
             || !self.meta.origin.into_iter().flatten().all(finite)
@@ -304,6 +372,7 @@ impl SparseDelta {
         if let Some(candidate) = &self.provisional {
             f.section(12, candidate);
         }
+        section!(13 => area_overrides);
         Ok(f.finish(WireProtocol::Delta))
     }
     /// Decode with safe default limits.
@@ -332,6 +401,7 @@ impl SparseDelta {
             seam_masks: optional(&mut f, 10)?,
             dirty_queue: optional(&mut f, 11)?,
             provisional: if f.has(12) { Some(f.read(12)?) } else { None },
+            area_overrides: optional(&mut f, 13)?,
         };
         f.finish()?;
         result.validate(Some(budget))?;
