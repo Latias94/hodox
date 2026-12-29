@@ -80,7 +80,7 @@ cargo run -p hodox-bake --features 2d,3d-rerecast --example bake_cook_mount
 
 ## host_full_stack
 
-**08 · Integration, no feature flags required** · Run four fixed ticks at a large world offset. Only the nearby edit invalidates the route. Rebase walls, solve velocity, clamp motion, restore the walker and verify a portable checkpoint plus delta against direct capture.
+**08 · Integration, no feature flags required** · Run four fixed ticks at a large world offset. Only the nearby edit invalidates the route. Rebase walls, call `solve_orca_agent`, update the live corridor after `move_along_surface` and verify `HODXCP v2` plus `HODXDL v2` against direct capture.
 
 ```sh
 cargo run -p hodox-oracle --example host_full_stack

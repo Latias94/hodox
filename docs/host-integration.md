@@ -1,6 +1,6 @@
 # Integrating hodox into a fixed-tick host
 
-A pedestrian walks toward a ship. A crate lands across a tile seam, the deck turns, and the server corrects the last four ticks. Who decides whether the pedestrian can finish boarding?
+This guide targets `hodox v0.2.0`. A pedestrian walks toward a ship. A crate lands across a tile seam, the deck turns, and the server corrects the last four ticks. Who decides whether the pedestrian can finish boarding?
 
 The host records the boarding commitment and the pedestrian’s motion. `hodox` publishes the walkable surface and decides whether a **new** crossing can start. `hodox-avoid` proposes a velocity in the frame the host supplies. Keep those responsibilities separate through rollback.
 
@@ -16,7 +16,7 @@ The example uses two rooms, one pedestrian and four physics frames. The first cr
 
 | Owner | Store here | Update rule |
 | --- | --- | --- |
-| Sim World | Integer `SimTick`, authoritative transforms, velocity, goals, profile, route progress, platform attachment, active traversal and deterministic input log | Advance by a fixed `dt`. Restore all future-affecting state together. |
+| Sim World | Integer simulation tick, authoritative transforms, velocity, goals, profile, route progress, platform attachment, active traversal and deterministic input log | Advance by a fixed `dt`. Restore all future-affecting state together. |
 | Navigation writer | One `NavWorld2d` or `NavWorld3d` per logical world, plus retained `NavSnapshot` roots | Serialize edits. Hand readers immutable `NavView` values at a defined tick boundary. |
 | View World | Render transforms, camera, interpolation, animation blending and correction offsets | Sample the latest committed poses. Decay visual error over render frames. |
 
@@ -32,25 +32,37 @@ After a correction, restore the Sim World immediately. In the View World, save `
 - [Ramps and bridges](../crates/hodox/examples/hello_3d.rs) use XZ with +Y up. Positive right-handed yaw about +Y takes +X toward −Z. Keep the character’s foot elevation. At the same XZ, a probe at Y = 0.1 and another at Y = 3.1 can belong to different floors. Limit `nearest_surface` with world half-extents appropriate to the expected floor.
 - [Bake and mount](../crates/hodox-bake/examples/bake_cook_mount.rs) uses offline `hodox-bake`, then `hodox-cook` to encode, decode and mount HODXBN v1. Use the selected product’s `AgentProfile` in the filter. Two endpoints touching at a tile cut need source connectivity and an admitted interval for that profile. Preserve source indices and register both sides of a seam in one transaction.
 
+### Prepare assets offline
+
+Use `RawSurface2d::from_domains` and `bake_surface_2d` for a union of `WalkableDomain2d` regions. A walkable island in a hole is another domain. Subtract global obstacles after the union. For rectangular cells use `Tilemap2d::from_bool_grid_rect` with `bake_tilemap_2d`.
+
+For a voxelized level, create `TiledBaker3d` from indexed geometry or `TiledBaker3d::from_soup`. Use `occupied_tiles` for the initial build and `affected_tiles` over the old and new obstacle bounds for edits. Run `bake_tile` with increasing request revisions and the applicable `VoxelObstacle3d` inputs. Submit each result, even an empty one, to `TiledBuild3d::replace`. Check `compile()` for an empty scene. Recreate the build when the source or settings change.
+
+`hodox-cook` accepts `RawMesh2d` and `RawMesh3d` directly. Use `compile` for slicing, or `RawMesh::compile_single_tile(coord, grid, island, variant)` for one canonical indexed mesh whose vertices all fit the closed cell. Mount the resulting `HODXBN v1` asset with `mount_bundle_2d` or `mount_bundle_3d`. For direct mounts, `tx.mount_tile(coord, tile)` accepts a tile, shared tile or `TilePackage`.
+
 ## 2. The canonical host tick loop
 
 ```text
 Physics(F) -> NavTransaction & masks(F) -> budgeted carve(F+1)
-           -> corridor validation -> rebased ORCA -> nav_raycast clamp
+           -> corridor validation -> rebased ORCA -> move_along_surface
            -> commit motion and capture host state + navigation root
 ```
 
 Follow `Planner::tick` and `Planner::steer` in [host_full_stack.rs](../crates/hodox-oracle/examples/host_full_stack.rs). The example asserts its fixed scene and buffer bounds. Use explicit recovery policies for live inputs.
 
 1. **Finish physics F.** Gather final poses, obstacle bounds and boarding policy. Publish them with `begin_transaction_at(F)` and `world.commit(tx)`. A rejected transaction leaves the old root intact. Stop affected movement until the missing safety edits can be published.
-2. **Apply masks immediately.** Keep the returned `NavChangeSet` and `PortalDelta`. Invalidate affected route suffixes against this view before anyone can move. A blocked bridge must stay blocked even with zero rebuild budget.
-3. **Spend the F+1 allowance.** Call `step_tier1_carving_at(F + 1, max_tiles, limits)`. Consume `report.publications` in order, including each `changes` and `delta`. A deferred group can coexist with successful publications. Forward `NavChangeSet` and directed `PortalDelta` records to downstream macro planners—such as a `krisix-spatial` 2.5D FlowField scheduled at `F+2`—in strict tick order as the **single source of truth** for local passability. Never maintain an independent passability grid in a macro planner; if `hodox` applies a conservative safety mask or clips a 3D height band, the macro layer must observe the exact same blockage so crowds never charge into closed seams.
-4. **Validate the remaining corridor.** Apply `PathCorridor::validate` for every change set, retaining any earlier failure. Check the final view before steering. Replan on failure or a host-side goal or filter change. A global revision change alone is insufficient reason to rerun A* for every pedestrian.
-5. **Solve one batch from one view.** Gather positions, current velocities, preferences, obstacles and walls before writing any velocity back. Keep `QueryScratch`, `PathOutput` and `AvoidScratch` per worker. A valid `find_path` already includes pulled `steps`. Use `pull_funnel` to refresh a retained corridor after motion. Its first point is the stored entry to the current face. Steer from the actual position toward the next unconsumed corner.
-6. **Clamp every proposed walk.** Trace `nav_raycast(start, start + velocity * dt, filter)` on the same view. On `Clear`, use the returned surface position, including ramp height. On `Hit`, stop at or before the returned position and recheck any slide with a new trace. On `NoSurface`, hold position and recover an admitted start on the intended sheet. Feed back the applied displacement divided by `dt`. Call `corridor.advance(last)` only for the face actually reached. If the key is absent, discard the route with `PathOutput::clear()` and replan.
-7. **Capture a consistent tick.** Save the navigation root beside host components, input cursor and commitments. Record the world digest separately from a digest of the host state. A navigation digest cannot detect divergent velocities stored only in the ECS.
+2. **Apply masks immediately.** Keep both fields of the returned `NavPublication`. Its `changes` is a `NavChangeSet` and its `delta` is a `PortalDelta`. Invalidate affected route suffixes against this view before anyone can move. A blocked bridge must stay blocked even with zero rebuild budget.
+3. **Spend the F+1 allowance.** Call `step_tier1_carving_at(F + 1, max_tiles, limits)`. Consume every `report.publications` entry, even when `report.deferred` also contains failures. Forward `changes` and directed `delta` records in order to macro planners such as a `krisix-spatial` flow field at F+2.
+4. **Validate the route.** Apply `corridor.validate(&changes, &view)` for each publication in order. Preserve earlier failures. Use `revalidate(&view, filter)` to inspect the remaining dependencies under a new filter. `CostChanged` permits travel at a new price. Replan on `Blocked`, `TopologyChanged` or a changed goal.
+5. **Steer from one view.** Gather positions, current and preferred velocities, neighbors and walls before writing any decisions back. Reuse `QueryScratch`, `PathOutput` and solver storage per worker. `find_path` already supplies pulled `steps`.
+6. **Walk the connected surface.** Check each proposal with `move_along_surface`, apply host collision constraints and update the corridor from the actual walk as described below. Commit velocities from applied displacement divided by the fixed step.
+7. **Capture the tick.** Save the navigation root with host components, route progress, input cursor and traversal commitments. Compare world and host digests separately. A navigation digest cannot detect divergent velocities stored only in the ECS.
 
-`nav_raycast` traces a point through continuous portals. It cannot sweep a physical capsule or board an off-mesh link. For physical boundaries also enforce body clearance with the host controller or a suitable center-space product. Recheck any correction that moves the center off the traced segment.
+### Select a surface and goal
+
+Persist `SurfaceKey` and resolve it in the current view with `NavView::resolve_surface`. A resolved face can still be `masked`. Check the profile and effective `area`, then use `validate_location` with the filter to validate a retained `SurfaceLocation`. To acquire a new location use `nearest_surface` with tight half-extents and take the projection’s `location()`. Use `collect_incident_surfaces(point, extents, filter, &mut out)` at ambiguous edges or vertices.
+
+For several exits, pass a slice of explicit goal locations to `find_path_to_any`. It ignores inadmissible goals and returns the input index in `selected_goal` on success. Use `find_path_from_to_any` for an already identified start. For local probes, `visit_reachable_in_radius`, `sample_reachable_in_radius` and `distance_to_wall` stay on connected surfaces inside the search ball and exclude links. Only `LocalQueryOutcome::Complete` certifies the nearest wall result.
 
 | Search outcome | Host response |
 | --- | --- |
@@ -61,6 +73,14 @@ Follow `Planner::tick` and `Planner::steer` in [host_full_stack.rs](../crates/ho
 | `BudgetExhausted` | Reschedule with a deterministic work allowance. |
 | `ScratchTooSmall` | Increase state, corridor or output capacity and retry. |
 | `Invalidated` | Acquire a fresh view and replan the affected route. |
+
+### Move and keep the live corridor
+
+1. Form `SurfaceMotionRequest::stop(start, displacement, budget)` for `SurfaceMotionMode::Stop`, or `SurfaceMotionRequest::slide` for `Slide`. Supply the world-space displacement, including the travel length on a ramp. Pass the request, filter, scratch and a writable `SurfaceVisit` slice to `move_along_surface`.
+2. Inspect `motion.outcome`. `Complete`, `StoppedAtWall` and `SlidToStop` describe actual travel. Ignore the location on `InvalidStart`. On `BudgetExhausted` use only a verified prefix or retry. On `ScratchTooSmall` provide more visit slots and retry. The host still owns capsule sweeps and contacts. If physics changes the displacement, trace the corrected walk before using its visits.
+3. Call `corridor.move_position(motion.location, &visits[..motion.visited_count], &view, filter)`. `Valid` and `Spliced` retain the suffix. `CostChanged` also reprices it. `Blocked`, `Invalidated` and `ScratchTooSmall` preserve the prior route. Replan or reserve space and retry before steering. A walk cannot consume a pending off-mesh action.
+4. Call `query.pull_funnel_from(motion.location, &corridor, max_steps, budget, &mut scratch, &mut steps)`. The start counts toward `max_steps`. Pulling stops at the first link. `Complete` covers the requested lookahead, which may end before the goal.
+5. Save `corridor.export_state()` as host-owned `CorridorState`. After restoring the world, call `corridor.rebind_into(&state, &view, filter)`. Only `CorridorStatus::Valid` restores a populated route. Otherwise replan from the verified current location.
 
 ## 3. Wall clearance and local avoidance
 
@@ -73,19 +93,30 @@ Follow `Planner::tick` and `Planner::steer` in [host_full_stack.rs](../crates/ho
 
 Read `NavWallSegment::clearance` on **each** fragment. A single tile can contain original walls and carved center limits. Map the enum explicitly into `hodox_avoid::WallClearanceConvention`. Retain the disc radius for agent-agent collisions in both cases.
 
-### Assemble the batch
+### Prepare one velocity frame
 
-1. Choose a common origin, axes and vertical datum. Cover every agent’s possible travel over the prediction horizon plus its radius in the wall query bounds. For multiple floors, use closed height spans and separate batches where sheets should never interact.
-2. Use `collect_wall_segments` and consume exactly the returned count. On capacity failure, hold the batch or retry with larger buffers. A truncated wall set can admit an unsafe velocity.
-3. Convert centers with `sub_to_f32(batch_origin)` and walls with `rebased_ends_f32(batch_origin)`. Both subtract in `f64` before narrowing to `f32`. For 3D, project the centers into XZ and pair `rebased_height_span_f32(batch_origin.y)` with similarly rebased agent spans. At 2²⁴, casting first can collapse a one-meter segment to a point. Reject collapsed segments and rebuild the batch in a closer frame.
-4. Give each steering peer a stable, unique `AvoidAgentId`. Model a prescribed cart as a `PassiveObstacle`, so the pedestrian takes the full correction. Two reciprocal pedestrians normally split it equally. For symmetric approaches give both a consistent keep-right preference, with stable IDs resolving ties. Avoid per-frame random perturbations.
-5. Preallocate `AvoidScratch::with_batch_capacities(agents, obstacles, walls)` and one output slot per agent. `solve_orca_batch` uses a 1/60 s emergency step. For another fixed rate, pass the actual `time_step` to `solve_orca_batch_with_options`. Tune the prediction horizon separately. A longer horizon can make a tight turn infeasible.
+Collect all relevant walls with `collect_wall_segments` and consume only the returned count. On insufficient capacity, retry or hold. Cover the distance each agent could travel during `wall_horizon` plus its radius. At `2^24` a one-meter wall can collapse if narrowed first. Subtract the common origin in binary64. Use `sub_to_f32` for centers and `try_rebase_f32` for wall endpoints, elevation bounds and clearance. On failure choose a closer origin and retry. In 3D project onto XZ and use the same vertical datum for the agents’ closed height spans.
 
-The solver prioritizes walls, then passive obstacles, then reciprocal agents. `AvoidOutcome::Infeasible { fallback, violation }` reports a best effort and a positive constraint deficit in distance units. Log the deficit and affected IDs. A host can hold, queue, yield or ask its contact solver to separate overlapping bodies. Check any fallback geometrically. Even a `Feasible` proposal must pass the post-ORCA `nav_raycast` clamp. On `AvoidError`, discard the previous output still in the buffer.
+Build each `AvoidAgentInput` with `new(id, position, radius, max_speed, horizon)` or `from_neighbor`. The shared `agent` is an `AvoidNeighbor`. Give every agent a unique stable ID. Keep prescribed movers in `PassiveObstacle` inputs.
+
+| Input | Meaning |
+| --- | --- |
+| `max_speed`, `speed_limit` | Motion capability for neighbor reach and the current speed disc respectively. Keep `speed_limit` in `0..=max_speed`. |
+| `horizon`, `wall_horizon` | Agent prediction and wall prediction/sweep windows. Both must cover the positive finite `time_step` in seconds. |
+| `priority` | Reciprocal peers split corrections with complementary shares. Higher `u8` priority takes less. Equal priorities split evenly. |
+| `avoidance_group`, `avoidance_mask` | Use `AvoidNeighbor::avoidance_layers(group, mask)` or the individual builders. If only one mask selects the other group, that agent takes the full correction. |
+| `velocity`, `preferred_velocity` | Measured motion and desired motion in the same frame. |
+
+### Choose the solve
+
+- For one owner, provision `AvoidScratch::with_capacity(neighbors, obstacles, walls)`. Call `solve_orca_agent(&owner, &peers, &obstacles, &walls, time_step, &mut scratch)` with all relevant neighbors except the owner.
+- For a whole crowd, provision `AvoidBatchScratch::with_capacity(agents, obstacles, walls)` and one output slot per agent. Call `solve_orca_batch(&agents, &obstacles, &walls, time_step, &mut scratch, &mut out)` with the same frame inputs.
+
+On `AvoidError` discard stale output. Walls take precedence over passive obstacles and then agents. Treat `AvoidOutcome::Infeasible { fallback, violation }` as a recovery decision. Log affected IDs and the deficit, then hold, yield or check the fallback geometrically. Even a `Feasible` velocity must pass surface and physics checks.
 
 ## 4. Moving islands and boarding
 
-Author a ship as a `NavIsland` with immutable local tiles. An `IslandPose` applies translation and yaw. Use `local_to_world` for points and `local_dir_to_world` for headings. Rigid motion advances `PoseRevision` without rebuilding the tile mesh or invalidating an intra-island corridor. Refresh world corners. Pending cross-island links still require validation against anchor displacement and `max_snap_distance`.
+Mount a ship with `tx.mount_island(id, pose)` and `tx.mount_tile_on_island(id, coord, tile)`. Each `NavIsland` carries its own local tiles. An `IslandPose` applies translation and yaw. Use `local_to_world` for points and `local_dir_to_world` for headings. Rigid motion advances `PoseRevision` without rebuilding the tile mesh or invalidating an intra-island corridor. Refresh world corners. Pending cross-island links still require validation against anchor displacement and `max_snap_distance`.
 
 ### Filter physics micro-jitter with deadzones and hysteresis
 
@@ -108,6 +139,8 @@ Here `r` is the **world-space** offset from the rotating origin to the passenger
 
 ### Close a gangplank safely
 
+Use `OffMeshLinkDesc::new` with `LinkAnchor::World` or `LinkAnchor::IslandLocal` at each end. Stage `tx.create_link(desc, OffMeshLinkPolicy::Open)` and use the returned ID only after successful publication. Apply later policy changes with `tx.set_link_policy`. `view.link_binding(id)` exposes structural state and incident faces. `view.policy(id)` reports policy. A structurally active anchor can still be masked. Revalidate the specific `LinkCrossingKey` from `corridor.link_crossings()` before departure.
+
 See [moving_ship_boarding.rs](../crates/hodox/examples/moving_ship_boarding.rs) for a ship at `16_777_216`.
 
 | Policy | Host action |
@@ -124,9 +157,11 @@ See [moving_ship_boarding.rs](../crates/hodox/examples/moving_ship_boarding.rs) 
 
 **Tier 0** suits authored states. Package the door’s open and closed meshes under `TileVariantId` values. Zero selects the mounted base. Use `set_tile_variant` for the discrete switch, a query filter for agent-specific permissions or a link policy for boarding. Reapplying an unchanged selection has no additional effect.
 
-**Tier 1** suits new footprints. Submit `DynamicObstacle` bounds in the static island frame. Keep `padding` for extra margin because the profile radius already expands the box. In 3D include the vertical span so a beam can obstruct the top of a ramp without closing the lower floor. Rebuild from the selected immutable base with the current obstacle set. Repeatedly clipping yesterday’s overlay causes drift and cannot restore removed material.
+**Area policy** changes permissions or costs. Call `tx.set_face_area(base, area)` with a current `BaseFaceRef` or `tx.set_surface_area(key, area)` with a visible `SurfaceKey`. A base reference has no incarnation. Resolve saved keys afresh. Use `clear_face_area` or `clear_surface_area` to restore the authored label. An effective policy-only change advances `AdmissionRevision` alone. Sparse CoW `area_overrides` apply to every visible child of the same parent through `ReplacementFaceOrigins`. Check `view.effective_area(key)` before making a policy decision.
 
-When a settled physics body (for example from `baryx`) becomes a Tier 1 obstacle, snap its axis-aligned bounds in the host glue to a deterministic power-of-two **dyadic grid** (such as `1/256` m or `1/1024` m, exact in binary floating-point with zero rounding ambiguity) before calling `add_obstacle`. Snapping keeps exact rational denominators compact and prevents overlapping arbitrary-bit-width obstacles from inflating arithmetic limb counts toward `CarveBudget`.
+**Tier 1** suits new geometry. Pass `tx.upsert_obstacle(id, obstacle)` a `DynamicObstacle::aabb(min, max)`, `DynamicObstacle::obb(center, half_extents, yaw_rad)` or `DynamicObstacle::convex(footprint, height_span)`. The convex footprint is a `CarvePolygon2d`. For a deck, author coordinates in deck space and append `.on_island(ship)` to the obstacle. An unqualified shape uses the static island. The 3D height span can block only part of a ramp. `with_padding` adds clearance beyond the profile radius. Use `tx.remove_obstacle(id)` to remove a footprint.
+
+A host can snap settled footprints outward to a dyadic grid such as `1/256` m before submitting them. Preserve conservative coverage. Rebuild from the selected immutable base and the current obstacle set so removing a crate restores the floor.
 
 The [coupled carve replay](../crates/hodox/examples/dynamic_carve_and_rollback.rs) demonstrates a useful acceptance test.
 
@@ -137,18 +172,18 @@ The [coupled carve replay](../crates/hodox/examples/dynamic_carve_and_rollback.r
 | 42 | One replacement is staged privately. The seam remains closed. |
 | 43 | Both replacements publish together. The seam opens only on the two surviving intervals. |
 
-`max_tiles` limits attempts, including failures. `CarveBudget` limits per-face pieces, output faces and arithmetic limbs per construction. Monitor deferred groups and oldest waiting age. If a group never fits, revise the content or agree on a larger deterministic budget. Never clear its safety mask to meet a frame deadline.
+`max_tiles` limits attempts, including failures. `CarveBudget` limits per-face pieces, output faces and arithmetic limbs per construction. The queue prefers lower `deferral_count`, then earlier enqueue ticks and stable tile keys. A failed group keeps its masks and increments every member’s count, giving independent groups a turn. Monitor `dirty_group_count()` and `oldest_dirty_tick()` on the view. If a group never fits, revise the content or agree on a larger deterministic budget. Never clear its safety mask to meet a frame deadline.
 
 ### Cache geometry during rollback resimulation
 
-The built-in queue works without a cache. For expensive repeated inputs, a host using a custom builder can memoize immutable `TileReplacement` values by content hash. Include the builder version, construction limits, selected base and variant, profile, clearance overrides, sorted obstacle IDs and bounds, peer products, incident seam evidence and height intervals. Hash canonical bits. A tile coordinate or revision alone can name different input on a different branch.
+The built-in queue works without a cache. For expensive repeated inputs, a host using a custom builder can memoize immutable `TileReplacement` values by content hash. Include the builder version, construction limits, selected base and variant, profile, clearance overrides, sorted obstacle IDs, islands, shapes, padding and activation state, peer products, incident seam evidence and height intervals. Hash canonical bits. A tile coordinate or revision alone can name different input on a different branch.
 
-Keep queue order, attempt accounting and publication tick identical on cache hits and misses. The custom `step_dirty_queue` charges completed work, while `step_tier1_carving_at` charges attempts. Match the chosen schedule during both forward simulation and replay. With explicit staging, obtain current work from `next_dirty_tile`, verify all inputs and use current publication authority with `stage_tile_replacement`. Discard stale worker results. Never cache a token, a completed group decision or a removed mask. Test cold and warm replays against every tick digest.
+Preserve each child’s unique parent in `ReplacementFaceOrigins`. Keep queue order, attempt accounting and publication tick identical on cache hits and misses. The custom `step_dirty_queue` charges completed work, while `step_tier1_carving_at` charges attempts. Match the chosen schedule during both forward simulation and replay. With explicit staging, obtain current work from `next_dirty_tile`, verify all inputs and use current publication authority with `stage_tile_replacement`. Discard stale worker results. Never cache a token, a completed group decision or a removed mask. Test cold and warm replays against every tick digest.
 
 ### Make activation a two-phase host barrier
 
 1. **Prepare.** Stage physics colliders and streaming resources. Build a transaction with replacement products and renewed seam evidence. Call `publish_provisional` and retain its `ProvisionalToken`. Only `provisional_view()` sees the candidate. Ordinary readers continue using `view()`. Allow one pending decision per world.
-2. **Decide.** While waiting, serialize independent obstacle-only transactions through `commit` so both roots retain safety edits. Queue conflicting mounts, pose changes and carve publications until the gate closes. When all participants are ready, pause readers at a tick boundary, call `finalize_provisional`, install the prepared host resources and release readers together. On preparation failure call `cancel_provisional` and discard only the candidate resources.
+2. **Decide.** While waiting, serialize independent obstacle-only transactions through `commit` so surviving island occupants receive safety edits on both roots. Queue conflicting mounts, pose changes and carve publications until the gate closes. When all participants are ready, pause readers at a tick boundary, call `finalize_provisional`, install the prepared host resources and release readers together. On preparation failure call `cancel_provisional` and discard only the candidate resources.
 
 The host owns cross-subsystem atomicity. Handle failed decisions before releasing readers. Retire displaced products by `TileOwner` including generation so delayed cleanup cannot evict the next occupant. After rollback, reject old completions, recheck subsystem readiness and reacquire `provisional_token()` for a restored pending decision. [provisional_streaming.rs](../crates/hodox/examples/provisional_streaming.rs) checks both rejection and mask survival.
 
@@ -157,18 +192,42 @@ The host owns cross-subsystem atomicity. Handle failed decisions before releasin
 | Lifetime | Representation | What to retain |
 | --- | --- | --- |
 | Rollback in one process | `NavSnapshot` | An `Arc` root per retained tick plus the corresponding host state. `capture_with_digest` also records the canonical BLAKE3 world digest. |
-| Reconnect or replay on another machine | HODXCP v1 and HODXDL v1 | A checkpoint bound to the stripped HODXBN asset digest, a verified chain of deltas and the matching host checkpoint. |
+| Reconnect or replay on another machine | `HODXCP v2` and `HODXDL v2` | A checkpoint with independent root bindings, a verified chain of deltas and the matching host checkpoint. |
 | Savegame across content versions | Host semantic schema | Content version, stable entity and island identities, `SurfaceKey`, local position, goal, traversal metadata and migration policy. |
 
 ### Roll back a tick
 
-Use `capture()` after motion commitment. Retained roots share copy-on-write pages. Size the ring for the rollback window and release expired roots. On `restore`, restore host data at the same tick, reacquire views and replay the recorded inputs in order. Pending masks, partially staged groups, link allocation state and queue order affect future ticks. A list of visible triangles cannot reconstruct them. Keep `PolyHandle` within its owning view and discard previously issued publication authority.
+Use `capture()` after motion commitment. Retained roots share copy-on-write pages. Size the ring for the rollback window and release expired roots. On `restore`, restore host data at the same tick, reacquire views and replay the recorded inputs in order. Pending masks, partially staged groups, link allocation state and queue order affect future ticks. A list of visible triangles cannot reconstruct them. Restore sparse area policy and deferral counts with the root. Discard previously issued publication authority and rebind saved corridors in the new view.
+
+### Capture a mounted world
+
+This round trip assumes a single installed 2D bundle and no pending candidate. The receiver already has the matching asset. In a live host, handle decode and restore errors before publishing the recovered world.
+
+```rust
+use hodox::d2::prelude::*;
+use hodox_cook::{
+    BinaryBudget, CaptureScope, CookedBundle2d, PortableCheckpoint, RootProductSource,
+    capture_portable_2d, restore_portable_2d,
+};
+
+fn round_trip(world: &NavWorld2d, bundle: &CookedBundle2d) {
+    let _guard = DeterministicFpGuard::enter();
+    let saved = capture_portable_2d(
+        world, RootProductSource::Installed(bundle), None, CaptureScope::Full,
+    ).unwrap();
+    let bytes = saved.checkpoint.encode().unwrap();
+    let mut budget = BinaryBudget::default();
+    let checkpoint = PortableCheckpoint::decode_with_budget(&bytes, &mut budget).unwrap();
+    let restored = restore_portable_2d(&checkpoint, &saved.bundles, &mut budget).unwrap();
+    assert_eq!(restored.digest(), world.digest());
+}
+```
 
 ### Reconnect and diagnose
 
-1. Verify both peers have the same asset and protocol versions. Export using `export_checkpoint_2d` or `export_checkpoint_3d` against the matching bundle. Save the base checkpoint before computing `compute_delta(&base, &target)`. A runtime `PortalDelta` serves regional planners only.
-2. Decode exact frames with a shared `BinaryBudget` and host-selected `BinaryLimits`. `apply_delta` checks base and target digests. If the base is missing or mismatched, request a fresh checkpoint. Choose a full checkpoint when a large replacement makes the delta more expensive.
-3. Restore with `restore_checkpoint_2d` or `restore_checkpoint_3d`. Compare the recovered world digest with the sender’s world digest at the same tick. Compare checkpoint digests only with checkpoint digests. Validate host state separately.
+1. Use the dimension-specific `capture_portable` bridge (`capture_portable_2d` or `capture_portable_3d`). Pass the world, committed `RootProductSource`, optional provisional source and scope. `CaptureScope::Full` needs a source for any pending candidate. `CaptureScope::Committed` keeps only the cancellation root. Choose `Empty { grid }` for no surfaces, `Installed(&bundle)` for a known asset or `Runtime { grid }` for indexed products with verifiable provenance. Retain installed assets for sliced products whose cut lineage cannot be reconstructed.
+2. Transfer `PortableCapture.checkpoint` and any missing assets from `bundles`. Each root independently uses `ProductBinding::Empty` or `ProductBinding::Bundle` keyed by the stripped `HODXBN v1` digest. `HODXCP v2` section 12 holds `area_overrides`. The checkpoint also retains `PortableFaceOrigins`, `PortableObstacleShape::{Aabb, Obb, Convex}` with `island`, multi-incident `PortableLink` bindings and `PortableDirtyWork.deferral_count`. Use `compute_delta(&base, &target)` for `HODXDL v2`. Section 13 updates individual committed faces and requires explicit removal tombstones. A single edit is 131 bytes with either 1 or 4,096 existing overrides. A `PortalDelta` only updates planners.
+3. Reject incompatible frames. Checkpoint and delta v1 frames produce `WireError::UnsupportedVersion`. Use `decode_with_budget` on exact frames with one `BinaryBudget` and host-selected `BinaryLimits`. `apply_delta` verifies base and target digests. Request a fresh checkpoint on a missing or mismatched base. Use the matching `restore_portable` bridge (`restore_portable_2d` or `restore_portable_3d`) with the reconstructed checkpoint, bundle map and remaining budget. Compare same-tick world digests separately from checkpoint and host digests.
 4. Find the first divergent tick from recorded per-tick hashes. Compare a direct export and a delta-applied export at that tick using canonical encoded bytes and [`diff_checkpoints`](../crates/hodox-cook/src/diff.rs). Record `section`, `path`, `kind`, `left_bits` and `right_bits`. A missing key differs from a present zero. If navigation matches, inspect host inputs, active traversal, frame conversion and applied velocities.
 5. In the offline test harness, run [`ddmin_checked`](../crates/hodox-oracle/src/ddmin.rs) from the last matching checkpoint. Replay each candidate command subsequence with original tick numbers, fixed budgets and stable order. Require the same divergence signature and reject invalid input sequences. Keep the reduced trace as a regression. `ddmin` finds a sequence where no single deletion preserves the failure, which may still be longer than another possible trigger.
 
@@ -194,4 +253,4 @@ These cases describe integration hazards. Each link names a regression run again
 | Godot NavigationServer · An obstacle is expected to yield | Use `PassiveObstacle` and assign the full correction to the pedestrian. | [`godot_60354_64220_passive_disc_never_shares_responsibility`](../crates/hodox-oracle/tests/contracts/m8_competitor_stress/avoidance.rs) |
 | A\* Pathfinding Project · Deck walls collapse during float conversion | Call `rebased_ends_f32` and `rebased_height_span_f32` before handing walls to avoidance. | [`astar_moving_ship_subtracts_binary64_origin_before_wall_conversion`](../crates/hodox-oracle/tests/contracts/m8_competitor_stress/avoidance.rs) |
 
-For the underlying guarantees, see the [architecture map](../ARCHITECTURE.md), [publication rules](adr/ADR-0003-identities-revisions-and-nav-transactions.md), [carving and rollback contract](adr/ADR-0004-dynamic-topology-tier1-carving-and-cow-rollback.md), [query and avoidance contract](adr/ADR-0005-search-hierarchy-moving-islands-and-avoidance.md) and [wire formats](adr/ADR-0006-wire-formats-and-qualification-gates.md).
+See the [architecture map](../ARCHITECTURE.md) and [decision index](adr/README.md) for the v0.2.0 contracts.

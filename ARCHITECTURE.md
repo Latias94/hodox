@@ -1,43 +1,51 @@
 # hodox architecture
 
-This map describes the accepted `v0.1.0` design. The [decision index](docs/adr/README.md) links each boundary to its contract.
+In `v0.2.0` one writer publishes a navigation world. Workers plan and move against immutable views. The host commits motion and retains history. The [decision index](docs/adr/README.md) tracks ADR-0001 through ADR-0011, including the contracts that supersede earlier decisions.
 
-## From source geometry to a query
+## Geometry and dependencies
 
-1. An editor can use **`hodox-bake`** to turn heightfields, meshes, contours or tilemaps into canonical surfaces. Producers with surface data can enter directly at the next step.
-2. **`hodox-cook`** validates surfaces, slices tiles and preserves source connectivity across cuts. Each tile package carries explicit agent profiles. The compiler and HODX codecs can run in a shipping build. Baking stays offline.
-3. **`hodox`** mounts packages through a `NavTransaction`. A world publishes immutable views of the surface, island poses and admission rules. Readers see a consistent selection of tiles and seams.
-4. A query selects a profile, plans through the Tile-Portal graph, refines the route with triangle A* and pulls a path through the corridor with a linear double-deque funnel. Surface raycasts and local wall extraction read the same view.
-5. The host can pass walls, agent states and preferred velocities in one frame of reference to **`hodox-avoid`**. This independent ORCA/RVO solver returns a velocity decision for each agent. The host commits motion.
+[ADR-0001](docs/adr/ADR-0001-workspace-and-dependency-law.md) separates the three `#![no_std]` + `alloc` libraries from offline `std` baking. All four crates use Edition 2024, require Rust 1.88 and forbid unsafe code. Additive `2d` and `3d` facades share scalar types. XY represents planar motion. XZ with Y elevation represents walkable sheets, including overlapping floors.
 
-**`hodox-oracle`** checks the implementation independently with exact arithmetic, exhaustive search and differential replay. Its dependencies stay in the test environment.
+1. **Author offline.** In `hodox-bake`, the [2D planar arrangement](docs/adr/ADR-0010-offline-2d-planar-arrangement.md) (ADR-0010) unions `WalkableDomain2d` regions after subtracting each domain’s holes, then subtracts global obstacles and applies area regions. Rectangular tilemaps can supply indexed cells directly. The [incremental 3D pipeline](docs/adr/ADR-0011-offline-3d-incremental-tiled-baking.md) (ADR-0011) uses `TiledBaker3d` for padded voxel jobs. `TiledBuild3d` checks source identity and tile revisions, retains empty results and reconciles reciprocal border evidence. Keep `rerecast` offline.
+2. **Cook indexed geometry.** `hodox-cook` slices surfaces while retaining source connectivity. `RawMesh::compile_single_tile` preserves indices for an already canonical mesh inside one closed grid cell. `CookedBundle` uses the unchanged `HODXBN v1` layout.
+3. **Admit crossings.** Under [ADR-0002](docs/adr/ADR-0002-numerical-precision-and-seam-provenance.md), a seam needs source evidence and the active profile’s directed height intervals. Touching walls stay closed. Carry each wall’s `WallClearanceConvention` through to avoidance so the radius is charged once.
 
-## One simulation update
+## Publication, policy and moving islands
 
-Consider a moving platform docking beside two tiles while a crate blocks the seam between them.
+[ADR-0003](docs/adr/ADR-0003-identities-revisions-and-nav-transactions.md) and [ADR-0008](docs/adr/ADR-0008-surface-motion-incident-resolution-and-area-policies.md) define identity and transactions. Mount packages and submit all edits through `NavTransaction`. A commit returns `NavPublication` with `NavChangeSet` for remaining route dependencies and `PortalDelta` for the same directed regional graph used by search. Persist `SurfaceKey` and call `NavView::resolve_surface` to check the current incarnation, parent, effective area and mask.
 
-- The host submits the platform pose, typed `OffMeshLink` policy and obstacle footprint. The pose moves the platform's local corridor with it. Admission determines who may board.
-- A transaction masks both affected tiles in the same tick. Readers can use unaffected surfaces while replacement geometry is staged. The two tiles and their shared seam become visible together.
-- Commit emits a local `NavChangeSet` for corridor validation and a `PortalDelta` from the same regional graph used by search. Consumers schedule work in causal order, `PhysicsStep(F) -> NavPlan(F+1) -> FlowField(F+2..F+n)`.
-- The host records a paged copy-on-write `NavSnapshot` in its history ring. Restoring a masked tick also restores pending work. Fresh publication authority protects the restored branch from late results.
+| Revision | Example | Consequence |
+| --- | --- | --- |
+| `TopologyRevision` | Replace a product or publish a carve | Recheck affected geometry and connectivity. |
+| `PoseRevision` | Translate or yaw a rigid island | Refresh world corners and check pending cross-island anchor displacement. Deck-local geometry stays fixed. |
+| `AdmissionRevision` | Change a link policy or an effective face area | Recheck affected permissions and costs. A pure area edit leaves topology and pose intact. |
 
-## Ownership in the Latias94 family
+`set_face_area` addresses an immutable parent by `BaseFaceRef`. `set_surface_area` resolves a visible child to that parent. Sparse copy-on-write `area_overrides` are keyed by product and authored face. `ReplacementFaceOrigins` maps each replacement triangle to exactly one parent, so all its children see the same policy across rebuilds.
 
-| Owner | Responsibility |
-| --- | --- |
-| `verim` | Cross-ISA deterministic arithmetic and floating-point environment control |
-| `hodox` | Walkable surface topology, queries, island transforms, link admission, transactions, snapshots and portal changes |
-| `hodox-avoid` | Stateless local velocity coordination |
-| `krisix` / `krisix-spatial` / `krisix-crowd` | Macroscopic 2.5D `FlowField`, influence grids, CSR tactical graphs, EQS, HTN and SIMD decision-making for 50k-agent crowds |
-| `baryx` | Rigid body, character, vehicle, ragdoll and soft-body physics, including fracture |
-| `prepose` / `afterpose` | Skeletal pose compression, Motion Matching and Motion Warping |
-| `reelback` / host | Rollback history rings, input queues and transport |
-| Host | Tick scheduling, traversal progression, motion commitment and conversions between libraries |
+Each off-mesh link (`NavPathStep::OffMeshLink`) has three layers.
 
-Consumer-side bridges to `baryx`, `krisix`, `afterpose` and `reelback` let each repository release independently. Promote a conversion to a shared crate only after at least two hosts demonstrate a stable contract.
+1. `tx.create_link(desc, policy)` allocates the ID and stages the authored `OffMeshLinkDesc` with world or island-local anchors.
+2. Structural binding records the connected incident faces at each endpoint on the selected immutable products. A missing destination can leave a link dormant.
+3. Visible crossings depend on child containment, masks and admission. `LinkCrossingKey` identifies a directed pair by link, direction, source and destination. A carve over an anchor can suppress all crossings without snapping to another floor.
 
-## Where a surface ends
+The host records active traversals. `DrainOnly` prevents new departures while committed passengers finish.
 
-`2d` covers planar walkable surfaces. `3d` covers walkable sheets embedded in 3D, including ramps, bridges and overlapping floors. A change of sheet requires explicit connectivity or an admitted link.
+## Carving and rollback
 
-The host's `nara_nav` owns discrete `GridNav2d` tilemap A*/JPS until a second independent headless consumer justifies extraction. A future sibling `hodox-svo` could own volumetric free-flight and underwater navigation.
+[ADR-0004](docs/adr/ADR-0004-dynamic-topology-tier1-carving-and-cow-rollback.md) and ADR-0008 distinguish authored variant switches from Tier 1 carving. `upsert_obstacle` accepts AABBs, oriented boxes and convex footprints in the target `NavIsland` frame. An edit masks coupled tiles immediately. Rebuild each tile from its selected immutable base and the current obstacle set. Publish the group and seams together, keeping masks active on failure.
+
+`step_tier1_carving_at` charges attempts. The queue orders eligible work by deferral count, enqueue tick and logical tile key. Deferring a group increments its members’ counts so an expensive group cannot monopolize a small budget. A local `NavSnapshot` shares pages and preserves future decisions, including private stages, scheduling order, area overrides, link allocation and a pending streaming candidate. Restore issues fresh publication authority.
+
+## From a goal to a committed step
+
+- **Plan.** [ADR-0005](docs/adr/ADR-0005-search-hierarchy-moving-islands-and-avoidance.md) and ADR-0008 connect regional portals, triangle A\* and the funnel. `find_path_to_any` compares goals in one search. Bounded local queries include `distance_to_wall`, `visit_reachable_in_radius` and `sample_reachable_in_radius`.
+- **Steer.** Under [ADR-0007](docs/adr/ADR-0007-avoid-single-agent-and-symmetric-priority.md), `hodox-avoid` depends only on `verim`. `solve_orca_agent` accepts a host neighborhood and `solve_orca_batch` solves a whole frame. Both take an explicit `time_step`, use complementary shares for symmetric `u8` priorities and separate `wall_horizon` from agent prediction.
+- **Walk.** `move_along_surface` stops or slides on a continuous sheet. Give the actual visits to `PathCorridor::move_position`, then call `pull_funnel_from` at the live location. The host handles contacts, traversal progress and final displacement. Save `CorridorState` with host state and use `rebind_into` after recovery.
+
+Enter `DeterministicFpGuard` on every worker for each tick. Break ties by stable logical keys. Schedule publication and downstream planning in causal order, `PhysicsStep(F) → NavPlan(F+1) → FlowField(F+2..F+n)`. The host owns conversions to physics, animation and macro planners, plus its rollback ring and transport. See the [fixed-tick guide](docs/host-integration.md).
+
+## Portable state and verification
+
+[ADR-0006](docs/adr/ADR-0006-wire-formats-and-qualification-gates.md) and [ADR-0009](docs/adr/ADR-0009-portable-bindings-and-wire-v2.md) separate portable state from process-local snapshots. `HODXCP v2` gives committed and provisional roots independent `ProductBinding::{Empty, Bundle}` values. Section 12 carries `area_overrides`. `HODXDL v2` section 13 changes individual committed faces with explicit removal tombstones. Validate both digests when applying a delta.
+
+`hodox-oracle` checks geometry and route costs against independent references. Gate A checks cross-target replay. Gate B checks a real host migration. The `v0.1.0` Gate B pass in `nara` is historical. The `v0.2.0` cutover remains pending.

@@ -4,9 +4,9 @@
 
 # hodox
 
-**Same inputs, same paths—on every platform, every replay.**
+**Deterministic navigation for Rust · v0.2.0**
 
-Pure-Rust 2D & 3D walkable-surface navigation with moving islands, exact dynamic obstacle carving, copy-on-write rollback, canonical wire codecs, and stateless ORCA avoidance—bit-identical across x86, ARM, and WebAssembly.
+Plan routes on 2D and 3D walkable surfaces, steer around obstacles and rewind a simulation tick. Pure Rust, with bit-identical replay across five tested ARM, x86 and WebAssembly targets.
 
 [![CI](https://github.com/Latias94/hodox/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/hodox/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/hodox.svg)](https://crates.io/crates/hodox)
@@ -20,23 +20,21 @@ Pure-Rust 2D & 3D walkable-surface navigation with moving islands, exact dynamic
 
 </div>
 
-From Ancient Greek *hodós* (“path” or “way”). Part of the Latias94 deterministic simulation family alongside [`verim`](https://crates.io/crates/verim), [`baryx`](https://crates.io/crates/baryx-3d), [`krisix`](https://crates.io/crates/krisix), [`prepose`](https://crates.io/crates/prepose), [`afterpose`](https://crates.io/crates/afterpose), [`reelback`](https://crates.io/crates/reelback), and [`nara`](https://github.com/Latias94/nara).
-
 ## Highlights
 
-- **Cross-ISA 0-bit determinism.** Built on [`verim`](https://crates.io/crates/verim) 0.4 (`DeterministicFpGuard`, software subnormal/`-0.0` canonicalization, stable logical tie-breaking) with identical BLAKE3 digests across `aarch64 NEON`, `x86_64 SSE2`, `x86_64 AVX2`, `wasm32 Scalar4`, and `wasm32 SIMD128`.
-- **Additive 2D & 3D walkable surfaces.** Enable `2d`, `3d`, or both in one build with provenance-checked inter-tile seams, stacked-floor profile admission, and `#![no_std]` + `alloc` (`#![forbid(unsafe_code)]`) zero-allocation hot queries.
-- **Instant CoW rollback & clean-slate carving.** 32-way persistent `NavSnapshot` capture (`0.003 µs`) and restore (`0.67 µs`) over 2,048 tiles; Tier 1 exact dynamic carving masks cross-seam crossings immediately and publishes coupled tiles jointly from immutable bases.
-- **Moving rigid islands & provisional streaming.** `NavIsland` poses (`2^24` origin rebasing), anchored `Open → DrainOnly → Closed` gangplanks, and `ProvisionalToken` streaming with generation-checked `TileOwner` retirement.
-- **Stateless ORCA & bounded HODX Wire v1.** Standalone `verim`-only 3-tier avoidance (`hodox-avoid`) applying single-radius wall clearance, canonical `HODXBN`/`HODXCP`/`HODXDL v1` codecs (`hodox-cook`), and offline `spade`/`rerecast = "=1.0.0"` baking strictly isolated in `hodox-bake`.
+- **Plan and move.** Choose the cheapest reachable goal with `find_path_to_any`, stop or slide along walls and update the live corridor from the faces actually visited.
+- **Edit a running world.** Change a face’s area without rebuilding geometry. Carve boxes or convex footprints on moving islands and publish both sides of a blocked seam together.
+- **Board moving platforms.** Bind a gangplank to every connected incident face at its endpoints. Close admission while the host finishes committed crossings.
+- **Steer one agent or a crowd.** `solve_orca_agent` and `solve_orca_batch` share the same solver, with directed masks, symmetric priorities and a separate wall horizon.
+- **Rewind or reconnect.** Retain copy-on-write snapshots locally. Keep existing `HODXBN v1` assets and exchange `HODXCP v2` checkpoints and `HODXDL v2` deltas.
 
 ## 30-second quickstart
 
-Requires Rust **1.88+**. Add the dimensions you need:
+Use Rust **1.88+**. Enable either dimension or both.
 
 ```toml
 [dependencies]
-hodox = { version = "0.1", default-features = false, features = ["2d", "3d"] }
+hodox = { version = "0.2", default-features = false, features = ["2d", "3d"] }
 ```
 
 ### 2D · Mount a tile, find a path, and walk the surface
@@ -54,19 +52,31 @@ fn main() {
 
     let mut world = NavWorld2d::new();
     let mut tx = world.begin_transaction();
-    tx.mount_tile(TileCoord(0, 0), tile.into());
+    tx.mount_tile(TileCoord(0, 0), tile);
     world.commit(tx).unwrap();
 
     let view = world.view();
     let filter = NavQueryFilter::all(profile);
     let mut scratch = QueryScratch::with_capacity(32, 8);
     let mut route = PathOutput2d::with_capacity(8);
+    let query = view.query();
+    let start = DVec2::new(1., 3.);
+    let goal = DVec2::new(3., 1.);
+    let budget = QueryBudget(512);
     assert_eq!(
-        view.query().find_path(DVec2::new(1., 3.), DVec2::new(3., 1.), filter, QueryBudget(512), &mut scratch, &mut route),
+        query.find_path(start, goal, filter, budget, &mut scratch, &mut route),
         SearchOutcome::Complete,
     );
-    let walk = view.query().nav_raycast(DVec2::new(1., 3.), DVec2::new(2.25, 1.75), filter);
-    assert_eq!(walk.outcome, NavRaycastOutcome::Clear);
+    let here = query.nearest_surface(start, DVec2::ZERO, filter).unwrap().location();
+    let mut visits = [SurfaceVisit::default(); 8];
+    let walk = query.move_along_surface(
+        SurfaceMotionRequest::stop(here, goal - start, budget),
+        filter, &mut scratch, &mut visits,
+    );
+    assert_eq!(walk.outcome, SurfaceMotionOutcome::Complete);
+    assert_eq!(route.corridor.move_position(
+        walk.location, &visits[..walk.visited_count], &view, filter,
+    ), CorridorMoveOutcome::Valid);
 }
 ```
 
@@ -85,110 +95,133 @@ fn main() {
 
     let mut world = NavWorld3d::new();
     let mut tx = world.begin_transaction();
-    tx.mount_tile(TileCoord(0, 0), ramp.into());
+    tx.mount_tile(TileCoord(0, 0), ramp);
     world.commit(tx).unwrap();
 
     let (snapshot, digest) = world.capture_with_digest();
-    let hit = world.view().query().nearest_surface(DVec3::new(1., 0.6, 1.), DVec3::Y * 0.25, NavQueryFilter::all(profile)).unwrap();
+    let hit = world.view().query().nearest_surface(
+        DVec3::new(1., 0.6, 1.), DVec3::Y * 0.25, NavQueryFilter::all(profile),
+    ).unwrap();
     assert_eq!(hit.point.y, 0.5);
+    let mut tx = world.begin_transaction();
+    tx.unmount_tile(TileCoord(0, 0));
+    world.commit(tx).unwrap();
+    assert_ne!(world.digest(), digest);
     world.restore(&snapshot);
     assert_eq!(world.digest(), digest);
 }
 ```
 
-> Integrating into a game engine, ECS loop, or rollback/AI stack? Read [**Host Engine Integration Best Practices**](https://github.com/Latias94/hodox/blob/main/docs/host-integration.md) for canonical fixed-tick ordering, `1/256` m obstacle snapping, moving-island deadzones, ORCA wall rebasing, and flow-field projection.
+[Integrate a fixed-tick host](https://github.com/Latias94/hodox/blob/main/docs/host-integration.md) · [Run the examples](#examples)
 
 ## Benchmarks
 
-Single-threaded release measurements on Apple Silicon (`aarch64-macos`, 14 logical CPUs, `verim` NEON, `cargo run --release --locked --manifest-path bench/Cargo.toml`). Hot query and avoidance paths sustain **0 B heap allocations** (verified by counting-allocator tests).
+Apple Silicon (`macos aarch64`, 14 logical CPUs), `verim` NEON, single-threaded release build of `v0.2.0`. Reproduce with `cargo run --release --locked --manifest-path bench/Cargo.toml`.
 
-| Workload | p50 (µs) | p95 (µs) | p99 (µs) | Scale / notes |
-| --- | ---: | ---: | ---: | --- |
-| `cow_snapshot_capture` / `restore` | **0.003** / **0.67** | 0.003 / 0.83 | 0.003 / 1.04 | 2,048 tiles, 32-way persistent CoW |
-| `cow_first_write_retained` | **6.54** | 6.75 | 8.04 | Single retained tile write on 2,048 tiles |
-| `nearest_surface_2048_tiles` | **1.50** | 2.29 | 2.54 | `O(log N)` tile AABB culling |
-| `find_path_funnel_2d` / `moving_ship` | **38.58** / **2.25** | 47.08 / 2.38 | 53.42 / 2.42 | 8 tiles / moving deck at `2^24` |
-| `tier1_carve_2d_cross_seam` / `3d_ramp` | **866.2** / **553.0** | 1122.9 / 602.0 | 1278.6 / 621.2 | Exact clean-slate coupled carving |
-| `orca_batch_30` / `200` / `1000` | **21.96** / **402.0** / **2696.5** | 29.33 / 479.3 / 2896.0 | 32.17 / 508.5 / 3013.8 | 2 walls, 0 B hot-path alloc |
+| Workload | p50 (µs) | p95 (µs) | p99 (µs) |
+| --- | ---: | ---: | ---: |
+| Capture snapshot · 2,048 tiles | 0.003 | 0.003 | 0.004 |
+| Restore snapshot · 2,048 tiles | 0.791 | 0.958 | 1.208 |
+| Nearest surface · 2,048 tiles | 3.333 | 4.375 | 5.041 |
+| Find path · 3 goals | 35.292 | 41.709 | 45.625 |
+| Slide along surface | 4.666 | 4.792 | 5.959 |
+| ORCA · 1 agent with 32 peers | 1.250 | 1.292 | 1.333 |
+| ORCA · all 33 agents | 46.292 | 55.541 | 61.291 |
+
+For **one decision** in a 33-agent scene, `solve_orca_agent` took **1.250 µs** at p50 versus **46.292 µs** for the full batch. That is **37.0× faster** with bit-identical output for that agent.
 
 <details>
-<summary>All 18 measured workloads (including 2,048-tile pathing, walls, and HODXBN/CP/DL wire round-trips)</summary>
+<summary>All 30 workloads</summary>
 
-| Operation | Samples | p50 (µs) | p95 (µs) | p99 (µs) | max (µs) |
+| Operation | Samples | p50 (µs) | p95 (µs) | p99 (µs) | Max (µs) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `tier0_variant_switch` | 250 | 5.92 | 7.13 | 8.88 | 9.75 |
-| `cow_snapshot_capture` (2,048 tiles) | 250 | 0.003 | 0.003 | 0.003 | 0.003 |
-| `cow_first_write_retained` (2,048 tiles) | 250 | 6.54 | 6.75 | 8.04 | 8.96 |
-| `cow_snapshot_restore` (2,048 tiles) | 250 | 0.67 | 0.83 | 1.04 | 5.25 |
-| `cow_snapshot_drop` (2,048 tiles) | 250 | 0.58 | 0.67 | 0.83 | 1.21 |
-| `tier1_carve_2d_cross_seam` | 50 | 866.17 | 1122.92 | 1278.58 | 1278.58 |
-| `tier1_carve_3d_sloped_ramp` | 50 | 553.00 | 602.04 | 621.21 | 621.21 |
-| `find_path_funnel_2d` (8 tiles) | 250 | 38.58 | 47.08 | 53.42 | 65.04 |
-| `find_path_funnel_moving_ship` (`2^24`) | 250 | 2.25 | 2.38 | 2.42 | 3.08 |
-| `nav_raycast_and_walls` | 250 | 11.46 | 16.29 | 19.83 | 23.29 |
-| `nearest_surface_2048_tiles` | 250 | 1.50 | 2.29 | 2.54 | 2.88 |
-| `find_path_funnel_2048_tiles` | 50 | 3914.88 | 4407.96 | 4469.63 | 4469.63 |
-| `collect_wall_segments_2048_tiles` | 250 | 37.92 | 48.38 | 51.88 | 53.33 |
-| `cook_slice_and_encode_hodxbn` (32 tiles) | 50 | 76.58 | 116.75 | 147.92 | 147.92 |
-| `checkpoint_export_delta_restore` | 50 | 381.38 | 464.58 | 472.17 | 472.17 |
-| `orca_batch_30` | 250 | 21.96 | 29.33 | 32.17 | 36.38 |
-| `orca_batch_200` | 250 | 402.04 | 479.29 | 508.50 | 521.75 |
-| `orca_batch_1000` | 50 | 2696.54 | 2895.96 | 3013.75 | 3013.75 |
+| `tier0_variant_switch` | 250 | 7.375 | 9.667 | 11.584 | 20.625 |
+| `cow_snapshot_capture` (2,048 tiles) | 250 | 0.003 | 0.003 | 0.004 | 0.004 |
+| `cow_first_write_retained` (2,048 tiles) | 250 | 7.875 | 8.083 | 9.792 | 25.875 |
+| `cow_snapshot_restore` (2,048 tiles) | 250 | 0.791 | 0.958 | 1.208 | 2.458 |
+| `cow_snapshot_drop` (2,048 tiles) | 250 | 0.709 | 0.834 | 0.875 | 0.917 |
+| `tier1_carve_2d_cross_seam` | 50 | 872.833 | 1131.042 | 1240.375 | 1240.375 |
+| `tier1_carve_3d_sloped_ramp` | 50 | 532.833 | 607.292 | 623.459 | 623.459 |
+| `find_path_funnel_2d` (8 tiles) | 250 | 66.875 | 75.708 | 83.666 | 88.500 |
+| `set_face_area_commit` | 250 | 12.542 | 16.083 | 19.459 | 23.958 |
+| `find_path_funnel_moving_ship` (`2^24`) | 250 | 4.125 | 4.500 | 5.417 | 6.250 |
+| `find_path_to_any_3_goals` | 250 | 35.292 | 41.709 | 45.625 | 52.333 |
+| `move_along_surface_stop` | 250 | 1.791 | 1.834 | 2.334 | 2.542 |
+| `move_along_surface_slide` | 250 | 4.666 | 4.792 | 5.959 | 10.833 |
+| `nav_raycast_and_walls` | 250 | 16.083 | 17.042 | 19.958 | 22.291 |
+| `nearest_surface_2048_tiles` | 250 | 3.333 | 4.375 | 5.041 | 5.500 |
+| `find_path_funnel_2048_tiles` | 50 | 4442.208 | 4793.292 | 4922.917 | 4922.917 |
+| `collect_wall_segments_2048_tiles` | 250 | 51.375 | 62.542 | 67.333 | 74.583 |
+| `cook_slice_and_encode_hodxbn` (32 tiles) | 50 | 84.667 | 88.667 | 100.209 | 100.209 |
+| `hodxdl_v2_one_face_encode` | 50 | 0.292 | 0.417 | 1.833 | 1.833 |
+| `hodxdl_v2_one_face_decode` | 50 | 0.167 | 0.250 | 0.250 | 0.250 |
+| `hodxdl_v2_one_face_apply` | 50 | 29.334 | 38.916 | 45.375 | 45.375 |
+| `capture_portable_2d` | 50 | 59.917 | 60.500 | 62.125 | 62.125 |
+| `restore_portable_2d` | 50 | 394.083 | 438.416 | 522.333 | 522.333 |
+| `checkpoint_export_delta_restore` | 50 | 492.291 | 557.208 | 602.667 | 602.667 |
+| `orca_batch_30` | 250 | 32.500 | 41.417 | 42.042 | 55.375 |
+| `orca_batch_32` | 250 | 42.750 | 50.000 | 55.542 | 63.250 |
+| `orca_agent_32_peers` | 250 | 1.250 | 1.292 | 1.333 | 1.333 |
+| `orca_batch_33` | 250 | 46.292 | 55.541 | 61.291 | 73.291 |
+| `orca_batch_200` | 250 | 737.208 | 827.500 | 967.416 | 1615.750 |
+| `orca_batch_1000` | 50 | 4454.167 | 4587.917 | 4605.667 | 4605.667 |
 
 </details>
 
 ## Qualification
 
-Both [ADR-0006](https://github.com/Latias94/hodox/blob/main/docs/adr/ADR-0006-wire-formats-and-qualification-gates.md) release gates pass on `v0.1.0`:
+**Gate A passed for v0.2.0.** Four replay scenarios produced zero differing bits across `aarch64-macos+neon`, `x86_64-windows+sse2`, `x86_64-windows+avx2`, `wasm32-wasi+scalar` and `wasm32-wasi+simd128`. The combined BLAKE3 digest was `da876ef63000ccb4538e14d65e5f3711bea9b78a401c8ed57b5d561e6c3078cf`.
 
-- **Gate A (5-target cross-ISA parity):** `parity_runner` replays four deterministic scenarios (siege breach + `HODXCP/DL v1`, cross-seam + 3D ramp carving + rollback, moving ship at `2^24`, and 30/200-agent ORCA) with identical BLAKE3 digest `b5764cc2525fe970123b8a7d441b8acec3bb229bb4a5f84e46c5a6fb8b613809` across `aarch64-macos+neon`, `x86_64-windows+sse2`, `x86_64-windows+avx2`, `wasm32-wasi+scalar`, and `wasm32-wasi+simd128` (plus `BigRational`/Dijkstra oracles, `ddmin`, and 5,120-input fuzz smoke tests).
-- **Gate B (`nara` host migration):** All four anchors pass on `aarch64-macos` + Wasm32 compilation (`tests/hodox_gate_b.rs` — 2D holes/doorway/ORCA, 3D stacked ramps + moving `NavIsland` gangplank, provisional streaming cancel/retire, and `F40 → F44` rollback during pending carve + active traversal + `krisix-spatial` FlowField projection + portable `HODXCP`/`HODXDL` recovery).
+- Workspace nextest passed **461/461** on both macOS aarch64 and Windows x86_64 MSVC.
+- Fuzz nextest passed **15/15** across 5 drivers and 5,120+ inputs. Sandbox nextest passed **7/7** and doctests passed **9/9**, including the compile-fail guard.
+
+**Gate B is pending for v0.2.0.** The historical **v0.1.0** run passed in `nara` (`tests/hodox_gate_b.rs`). The next [host cutover](https://frankorz.com/hodox/benchmarks/qualification/) targets `solve_orca_agent`, `area_overrides`, `move_along_surface`, `WalkableDomain2d`, `TiledBaker3d` and `HODXCP/DL v2`.
 
 ## Workspace architecture
 
-Four publishable crates keep offline voxelization/triangulation strictly outside the `#![no_std]` runtime (`#![forbid(unsafe_code)]`, MSRV **1.88**):
+All four crates use Edition 2024, Rust 1.88+ and `#![forbid(unsafe_code)]`. The three runtime crates use `#![no_std]` with `alloc`.
 
 | Crate | Role | `no_std` | Dependencies |
 | --- | --- | :---: | --- |
-| [hodox](https://github.com/Latias94/hodox/tree/main/crates/hodox) | 2D/3D surfaces, seams, hierarchical A\*, funnel, `PathCorridor`, CoW `NavSnapshot`, `NavIsland`, Tier 1 carve | Yes (`alloc`) | `verim`, `blake3` (`pure`) |
-| [hodox-avoid](https://github.com/Latias94/hodox/tree/main/crates/hodox-avoid) | Standalone stateless 3-tier ORCA velocity solver & platform velocity frames | Yes (`alloc`) | `verim` only |
-| [hodox-cook](https://github.com/Latias94/hodox/tree/main/crates/hodox-cook) | Provenance-preserving 2D/3D tile slicer, `HODXBN`/`CP`/`DL v1` codecs, `diff_checkpoints`, `NavWorld` bridge | Yes (`alloc`) | `hodox`, `verim`, `blake3` |
-| [hodox-bake](https://github.com/Latias94/hodox/tree/main/crates/hodox-bake) | Offline 2D contours/tilemaps (`spade`) and 3D meshes/voxels/heightfields (`rerecast = "=1.0.0"`) | `std` | `hodox-cook`, optional `spade` / `rerecast` |
+| [hodox](https://github.com/Latias94/hodox/tree/main/crates/hodox) | 2D/3D routes, live corridors, motion, moving islands, area policy, carving and rollback | Yes (`alloc`) | `verim`, `blake3` (`pure`) |
+| [hodox-avoid](https://github.com/Latias94/hodox/tree/main/crates/hodox-avoid) | Single-agent and batch ORCA, platform velocity frames | Yes (`alloc`) | `verim` only |
+| [hodox-cook](https://github.com/Latias94/hodox/tree/main/crates/hodox-cook) | Indexed cooking, `HODXBN v1`, `HODXCP v2`, `HODXDL v2` and portable recovery | Yes (`alloc`) | `hodox`, `verim`, `blake3` |
+| [hodox-bake](https://github.com/Latias94/hodox/tree/main/crates/hodox-bake) | Offline `WalkableDomain2d`, tilemaps, heightfields and incremental `TiledBaker3d` | `std` | `hodox-cook`, optional `spade`, `rerecast`, `blake3` |
 
-Unpublished verification and tooling packages: [`hodox-oracle`](https://github.com/Latias94/hodox/tree/main/crates/hodox-oracle), [`bench/`](https://github.com/Latias94/hodox/tree/main/bench), [`fuzz/`](https://github.com/Latias94/hodox/tree/main/fuzz), [`sandbox/`](https://github.com/Latias94/hodox/blob/main/sandbox/README.md), and [`website/`](https://github.com/Latias94/hodox/tree/main/website).
+Verification and tooling live in [`hodox-oracle`](https://github.com/Latias94/hodox/tree/main/crates/hodox-oracle), [`bench/`](https://github.com/Latias94/hodox/tree/main/bench), [`fuzz/`](https://github.com/Latias94/hodox/tree/main/fuzz), [`sandbox/`](https://github.com/Latias94/hodox/blob/main/sandbox/README.md), and [`website/`](https://github.com/Latias94/hodox/tree/main/website).
 
 ## Cargo features
 
-All crates keep `default = []`. For a lean 3D `#![no_std]` runtime with ORCA and `HODXBN` mounting:
+All four crates use `default = []`. A 3D runtime with ORCA and bundle loading needs these dependencies.
 
 ```toml
 [dependencies]
-hodox = { version = "0.1", default-features = false, features = ["3d"] }
-hodox-avoid = { version = "0.1", default-features = false }
-hodox-cook = { version = "0.1", default-features = false, features = ["3d"] }
+hodox = { version = "0.2", default-features = false, features = ["3d"] }
+hodox-avoid = { version = "0.2", default-features = false }
+hodox-cook = { version = "0.2", default-features = false, features = ["3d"] }
 ```
 
 | Crate | Features | Effect |
 | --- | --- | --- |
 | `hodox` | `2d`, `3d`, `std` | Additive XY / XYZ facades (`hodox::d2`, `hodox::d3`) and optional `verim/std` AVX2 detection |
 | `hodox-avoid` | `std` | Optional `verim/std` runtime SIMD detection |
-| `hodox-cook` | `2d`, `3d`, `std` | Enables `mount_bundle_{2d,3d}`, `export_checkpoint_{2d,3d}`, and `restore_checkpoint_{2d,3d}` |
+| `hodox-cook` | `2d`, `3d`, `std` | Enables dimension-specific mounting, `capture_portable_2d` / `capture_portable_3d` and restore bridges |
 | `hodox-bake` | `2d`, `3d-rerecast` | Offline `spade` 2D triangulation / tilemap baking and `rerecast = "=1.0.0"` 3D baking |
 
 ## Examples
 
-Run any example from the workspace root (`cargo run -p <crate> --features <feat> --example <name>`):
+Run examples from the workspace root with `cargo run -p <crate> --example <name>`, adding the features listed below.
 
 | Example | Crate & features | What it demonstrates |
 | --- | --- | --- |
 | [`hello_2d`](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/hello_2d.rs) | `hodox` (`2d`) | 2D route, surface raycast, corridor advance, funnel pull |
 | [`hello_3d`](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/hello_3d.rs) | `hodox` (`3d`) | 3D ramp and stacked-sheet surface routing |
-| [`moving_ship_boarding`](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/moving_ship_boarding.rs) | `hodox` (`3d`) | Moving `NavIsland` deck with `DrainOnly` gangplank hysteresis |
+| [`moving_ship_boarding`](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/moving_ship_boarding.rs) | `hodox` (`3d`) | Moving `NavIsland` deck with `Open → DrainOnly → Closed` boarding |
 | [`dynamic_carve_and_rollback`](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/dynamic_carve_and_rollback.rs) | `hodox` (`2d`) | Cross-seam Tier 1 carving, budget deferral, and CoW rollback |
 | [`provisional_streaming`](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/provisional_streaming.rs) | `hodox` (`2d`) | Provisional tile replacement, cancel isolation, `TileOwner` retirement |
 | [`orca_doorway`](https://github.com/Latias94/hodox/blob/main/crates/hodox-avoid/examples/orca_doorway.rs) | `hodox-avoid` | Narrow-doorway crowd with single-radius wall clearance |
 | [`bake_cook_mount`](https://github.com/Latias94/hodox/blob/main/crates/hodox-bake/examples/bake_cook_mount.rs) | `hodox-bake` (`2d,3d-rerecast`) | Offline 2D/3D bake → `HODXBN v1` encode → runtime mount |
-| [`host_full_stack`](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/examples/host_full_stack.rs) | `hodox-oracle` (`--all-features`) | Fixed-tick host loop with `NavWorld`, `hodox-avoid`, and `HODXCP/DL v1` |
+| [`host_full_stack`](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/examples/host_full_stack.rs) | `hodox-oracle` (`--all-features`) | Fixed-tick `solve_orca_agent`, `move_along_surface`, corridor update and `HODXCP/DL v2` recovery |
 
 ## Documentation & verification
 

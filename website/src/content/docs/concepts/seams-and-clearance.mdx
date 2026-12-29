@@ -18,6 +18,8 @@ Register one `SeamBinding` for the pair. Its `CanonicalSeam` records the border,
 
 `AgentProfile::humanoid_default()` has a 0.35 m radius, 1.8 m height, 0.45 m climb and 45° slope limit. Select compatible products on both sides, intersect their spans and evaluate height differences across every piecewise segment. If the step rises from zero to 0.6 m in the middle and falls back to zero, testing only the endpoints would open an illegal crossing.
 
+A `max_climb` of zero admits a shared edge at the same elevation. A positive step still fails. For a masked or carved edge, query the current view. `ReplacementFaceOrigins` preserves the policy parent of each child, while `area_overrides` can change admission without opening an unconnected seam.
+
 ## Charge the radius once
 
 | Wall convention | Producer supplies | Solver adds |
@@ -25,4 +27,4 @@ Register one `SeamBinding` for the pair. Its `CanonicalSeam` records the border,
 | `SolidBoundary` | Physical boundary | One agent radius |
 | `ErodedAgentCenter` | Permitted center boundary for this profile | Zero additional radius |
 
-For a 1.4 m doorway and a 0.35 m radius, the center has 0.7 m of lateral freedom. Eroding the jambs again would consume all of it. Carry `NavWallSegment.clearance` through the host conversion. The [ORCA lab](../../sandbox/) lets you switch conventions while watching opposing crowds.
+For a 1.4 m doorway and a 0.35 m radius, the center has 0.7 m of lateral freedom. Eroding the jambs again would consume all of it. Use `NavWallSegment::try_rebase_f32` and carry each fragment’s clearance into `solve_orca_agent` or `solve_orca_batch`. The [ORCA lab](../../sandbox/) lets you switch conventions while watching opposing crowds.

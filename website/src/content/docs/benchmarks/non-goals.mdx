@@ -3,15 +3,17 @@ title: Scope and non-goals
 description: Where walkable surfaces end and the host, offline tools and other planners take over.
 ---
 
+In `v0.2.0`, the host commits motion, schedules work and retains its own state.
+
 | Need | Boundary |
 | --- | --- |
-| Recast-style voxelization | `hodox-bake` uses `rerecast` offline. Pass its output through `hodox-cook` and ship validated products. Runtime edits use variants or clean-slate carving. |
+| Recast-style voxelization | `TiledBaker3d` uses `rerecast` offline. Pass its output through `hodox-cook` and ship validated products. Runtime edits use variants or clean-slate carving. |
 | Free flight or underwater routing | `3d` follows walkable sheets with XZ projection and Y heights. Volumetric SVO navigation would need a separate planner. |
 | Discrete grid A\* or JPS | The host's `nara_nav` owns `GridNav2d`. A baked tilemap here becomes triangles. |
-| Character movement | The host handles rigid bodies, sweeps, contacts, active traversal, animation and collision response. A surface ray cannot predict every collision. |
+| Character movement | The host handles rigid bodies, sweeps, contacts, active traversal, animation and collision response. `move_along_surface` stops or slides on connected sheets and leaves off-mesh traversal to the host. |
 | Moving islands | Translation and yaw preserve gravity-relative walkability. Pitch, roll and deforming decks fall outside the rigid pose contract. |
 | Crowd intent | ORCA chooses a local velocity. The host owns goals, traffic policy, recovery and any macro flow field. |
 | ECS and netcode | The host schedules ticks, retains history, transports inputs and reconciles branches. |
-| Savegames | HODX checkpoints cover portable navigation state. Ship the matching asset and save the rest of the game separately. |
+| Savegames | `HODXCP v2` and `HODXDL v2` cover navigation. Keep the assets for each bound root and save the game state separately. |
 
 The [performance table](../benchmarks/) measures isolated operations. It cannot predict a whole frame with physics, rendering, IO and host-specific movement.

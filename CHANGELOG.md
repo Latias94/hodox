@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+### Breaking Changes
+
+- Upgrade checkpoint and delta readers and writers together to `HODXCP v2` and `HODXDL v2`. Both reject v1 frames with `WireError::UnsupportedVersion`. Existing `HODXBN v1` assets keep their binary layout.
+- Pass `time_step` directly to `solve_orca_batch`, allocate `AvoidBatchScratch::with_capacity(agents, obstacles, walls)` and specify the prediction horizon on each `AvoidAgentInput`.
+- Read `NavPublication.changes` and `.delta` from `commit`. Use `NavChangeSet.tile_keys` for island-scoped edits and `PortalDelta.link_policies` and `.portals` for directed updates.
+- Create links with `tx.create_link(desc, policy)`. Use `OffMeshKind` for the traversal and `LinkCrossingKey` for each directed portal. Update corridor consumers to use island-scoped `tile_keys()`.
+- Supply `ReplacementFaceOrigins` for custom surface replacements and identify dirty tiles by island and coordinate. Construct obstacles with `DynamicObstacle::aabb`, `obb` or `convex`.
+- Use `[f64; 2]` contour points and `RawSurface2d::from_contour` or `from_domains` for planar inputs. Set `Tilemap2d.cell_size` to `[width, height]` and replace `Bake3dSettings.builder` with typed sampling, winding and area volume fields.
+
+### Added
+
+- Choose among goals with `find_path_to_any`, inspect incident surfaces and run bounded wall-distance, visitation and sampling queries on the connected sheet.
+- Stop or slide with `move_along_surface`, update the live route with `PathCorridor::move_position` and refresh corners with `pull_funnel_from`. Save a `CorridorState` and restore it with `rebind_into`.
+- Relabel a parent and its carved children with `set_face_area` or `set_surface_area`. Sparse copy-on-write `area_overrides` change admission without rebuilding geometry.
+- Carve oriented boxes and convex footprints in moving island frames with `.on_island(...)`.
+- Solve one agent against host-provided `AvoidNeighbor` values with `solve_orca_agent` and `AvoidScratch::with_capacity`. The same inputs produce the same decision as the batch solver.
+- Capture and restore committed and provisional roots with independent `ProductBinding` values. `RawMesh::compile_single_tile` preserves the indices of a canonical mesh within one grid cell.
+- Bake nested `WalkableDomain2d` regions, overlapping obstacles and rectangular tilemaps. Rebuild individual 3D tiles with `TiledBaker3d` and merge revision-checked results with `TiledBuild3d`.
+
+### Changed
+
+- Off-mesh endpoints retain multiple connected incident faces. Carving can hide crossings while preserving the binding for recovery.
+- Reciprocal avoidance uses complementary shares from `u8` priorities, directed masks, a per-tick `speed_limit` and a separate `wall_horizon`. The solver also exposes 2D platform velocity conversions.
+- Portable state preserves face origins, obstacle shapes and islands, multi-incident links and deferred work. A single committed face edit encodes to 131 bytes with either 1 or 4,096 existing overrides. Removals use explicit canonical tombstones.
+
+### Fixed
+
+- Allow zero climb and compute the same shared-edge elevation from both triangle windings so a continuous floor remains traversable.
+- Preserve disc separation when a large common velocity would otherwise hide the correction for reciprocal agents or passive obstacles.
+- Check the output speed disc exactly so rounding cannot admit a velocity just above `speed_limit`.
+- Prevent repeatedly deferred carve groups from starving independent dirty work under a small tick budget.
+
+### Removed
+
+- Removed the global `WIRE_VERSION`. Query `WireProtocol::version()` for each protocol.
+- Removed view-local polygon handles and slot binding. Persist `SurfaceKey` and look it up with `NavView::resolve_surface`.
+- Removed `AvoidParams`, `AvoidOptions` and `solve_orca_batch_with_options` in favor of explicit solver inputs.
+- Removed `mount_tile_owned` and `mount_tile_package`. Pass a tile, shared tile or `TilePackage` directly to `tx.mount_tile`. Use `TilePackage::with_owner` for generation-checked retirement.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added
@@ -20,3 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hodox-cook`: Added `#![no_std]` + `alloc` provenance-preserving 2D/3D tile slicing (`RawMesh2d`, `RawMesh3d`, `TileGridSpec`, `TileGridSpec2d`), canonical bounded HODX Wire v1 codecs (`HODXBN v1` `CookedBundle`, `HODXCP v1` `PortableCheckpoint`, `HODXDL v1` `SparseDelta`, cumulative `BinaryBudget`/`BinaryLimits`), structural checkpoint differencing (`diff::diff_checkpoints`), and the `NavWorld` mount/export/restore bridge (`mount_bundle_{2d,3d}`, `export_checkpoint_{2d,3d}`, `restore_checkpoint_{2d,3d}`).
 - `hodox-bake`: Added offline `std` surface baking for 2D contours/holes and solid tilemaps (`bake_2d_contours`, `Tilemap2d` via `spade`, `2d` feature) and 3D triangle soups, tiled voxel worlds, and heightfields (`bake_3d_mesh`, `TiledVoxelBaker`, `Heightfield3d` via `rerecast = "=1.0.0"`, `3d-rerecast` feature) with translation-invariant and triangle-permutation-invariant canonical bundle output.
 - Tooling, Verification & Docs: Added `hodox-oracle` (`BigRational` exact geometry and exhaustive Dijkstra oracles, `ddmin` failure minimizer, counting-allocator zero-allocation gates, and 5-target cross-ISA `parity_runner` matching BLAKE3 digest `b5764cc2525fe970123b8a7d441b8acec3bb229bb4a5f84e46c5a6fb8b613809` across `aarch64-macos+neon`, `x86_64-windows+sse2`, `x86_64-windows+avx2`, `wasm32-wasi+scalar`, and `wasm32-wasi+simd128`), 8 runnable examples, host integration guide, 18-operation release percentile benchmark harness (`bench/`), 5 fuzz drivers (`fuzz/`), interactive WASM32 sandbox (`sandbox/`), Astro Starlight documentation site (`website/`), and verified ADR-0006 Gate B host migration in `nara`.
+
+[Unreleased]: https://github.com/Latias94/hodox/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Latias94/hodox/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Latias94/hodox/releases/tag/v0.1.0

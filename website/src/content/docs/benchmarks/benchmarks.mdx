@@ -1,55 +1,59 @@
 ---
 title: Release benchmarks
-description: Single-worker Apple Silicon measurements for 18 navigation, rollback, wire and crowd workloads.
+description: Apple Silicon latency percentiles for 30 hodox v0.2.0 workloads.
 ---
 
 ## Benchmark conditions
 
-**Measured** on `aarch64-macos` Apple Silicon (14 logical CPUs), `verim` NEON, release profile, one worker, one warm-up, nearest rank. Latencies are observations on this hardware. Gate A compares output bits across targets independently of timing.
+Apple Silicon (`macos aarch64`, 14 logical CPUs), `verim` NEON, single-threaded release build of `v0.2.0`. Each row reports microseconds per operation. Compare measurements on the same system and build profile.
 
-**0 B** covers provisioned hot queries and avoidance after setup. The oracle tests use a counting allocator. Allocating scratch, cooking, publishing edits and retaining divergent pages have separate costs.
+For **one decision** in a 33-agent scene, `solve_orca_agent` took **1.250 µs** at p50 versus **46.292 µs** for the full batch. That is **37.0× faster** with bit-identical output for that agent. Use the batch when you need every decision.
 
-## All 18 operations
-
-Single unified release run on `main` (`edfc918`, latencies in **microseconds**):
+## All 30 workloads
 
 | Operation | Samples | p50 (µs) | p95 (µs) | p99 (µs) | Max (µs) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `tier0_variant_switch` | 250 | 5.916 | 7.125 | 8.875 | 9.750 |
-| `cow_snapshot_capture` (2,048 tiles) | 250 | 0.003 | 0.003 | 0.003 | 0.003 |
-| `cow_first_write_retained` (2,048 tiles) | 250 | 6.541 | 6.750 | 8.042 | 8.958 |
-| `cow_snapshot_restore` (2,048 tiles) | 250 | 0.667 | 0.833 | 1.041 | 5.250 |
-| `cow_snapshot_drop` (2,048 tiles) | 250 | 0.583 | 0.667 | 0.834 | 1.208 |
-| `tier1_carve_2d_cross_seam` | 50 | 866.167 | 1122.917 | 1278.583 | 1278.583 |
-| `tier1_carve_3d_sloped_ramp` | 50 | 553.000 | 602.041 | 621.208 | 621.208 |
-| `find_path_funnel_2d` (8 tiles) | 250 | 38.583 | 47.084 | 53.417 | 65.042 |
-| `find_path_funnel_moving_ship` (`2^24`) | 250 | 2.250 | 2.375 | 2.417 | 3.084 |
-| `nav_raycast_and_walls` | 250 | 11.458 | 16.292 | 19.833 | 23.292 |
-| `nearest_surface_2048_tiles` | 250 | 1.500 | 2.291 | 2.541 | 2.875 |
-| `find_path_funnel_2048_tiles` | 50 | 3914.875 | 4407.958 | 4469.625 | 4469.625 |
-| `collect_wall_segments_2048_tiles` | 250 | 37.917 | 48.375 | 51.875 | 53.334 |
-| `cook_slice_and_encode_hodxbn` (32 tiles) | 50 | 76.583 | 116.750 | 147.917 | 147.917 |
-| `checkpoint_export_delta_restore` | 50 | 381.375 | 464.584 | 472.167 | 472.167 |
-| `orca_batch_30` | 250 | 21.958 | 29.333 | 32.166 | 36.375 |
-| `orca_batch_200` | 250 | 402.041 | 479.291 | 508.500 | 521.750 |
-| `orca_batch_1000` | 50 | 2696.541 | 2895.959 | 3013.750 | 3013.750 |
+| `tier0_variant_switch` | 250 | 7.375 | 9.667 | 11.584 | 20.625 |
+| `cow_snapshot_capture` (2,048 tiles) | 250 | 0.003 | 0.003 | 0.004 | 0.004 |
+| `cow_first_write_retained` (2,048 tiles) | 250 | 7.875 | 8.083 | 9.792 | 25.875 |
+| `cow_snapshot_restore` (2,048 tiles) | 250 | 0.791 | 0.958 | 1.208 | 2.458 |
+| `cow_snapshot_drop` (2,048 tiles) | 250 | 0.709 | 0.834 | 0.875 | 0.917 |
+| `tier1_carve_2d_cross_seam` | 50 | 872.833 | 1131.042 | 1240.375 | 1240.375 |
+| `tier1_carve_3d_sloped_ramp` | 50 | 532.833 | 607.292 | 623.459 | 623.459 |
+| `find_path_funnel_2d` (8 tiles) | 250 | 66.875 | 75.708 | 83.666 | 88.500 |
+| `set_face_area_commit` | 250 | 12.542 | 16.083 | 19.459 | 23.958 |
+| `find_path_funnel_moving_ship` (`2^24`) | 250 | 4.125 | 4.500 | 5.417 | 6.250 |
+| `find_path_to_any_3_goals` | 250 | 35.292 | 41.709 | 45.625 | 52.333 |
+| `move_along_surface_stop` | 250 | 1.791 | 1.834 | 2.334 | 2.542 |
+| `move_along_surface_slide` | 250 | 4.666 | 4.792 | 5.959 | 10.833 |
+| `nav_raycast_and_walls` | 250 | 16.083 | 17.042 | 19.958 | 22.291 |
+| `nearest_surface_2048_tiles` | 250 | 3.333 | 4.375 | 5.041 | 5.500 |
+| `find_path_funnel_2048_tiles` | 50 | 4442.208 | 4793.292 | 4922.917 | 4922.917 |
+| `collect_wall_segments_2048_tiles` | 250 | 51.375 | 62.542 | 67.333 | 74.583 |
+| `cook_slice_and_encode_hodxbn` (32 tiles) | 50 | 84.667 | 88.667 | 100.209 | 100.209 |
+| `hodxdl_v2_one_face_encode` | 50 | 0.292 | 0.417 | 1.833 | 1.833 |
+| `hodxdl_v2_one_face_decode` | 50 | 0.167 | 0.250 | 0.250 | 0.250 |
+| `hodxdl_v2_one_face_apply` | 50 | 29.334 | 38.916 | 45.375 | 45.375 |
+| `capture_portable_2d` | 50 | 59.917 | 60.500 | 62.125 | 62.125 |
+| `restore_portable_2d` | 50 | 394.083 | 438.416 | 522.333 | 522.333 |
+| `checkpoint_export_delta_restore` | 50 | 492.291 | 557.208 | 602.667 | 602.667 |
+| `orca_batch_30` | 250 | 32.500 | 41.417 | 42.042 | 55.375 |
+| `orca_batch_32` | 250 | 42.750 | 50.000 | 55.542 | 63.250 |
+| `orca_agent_32_peers` | 250 | 1.250 | 1.292 | 1.333 | 1.333 |
+| `orca_batch_33` | 250 | 46.292 | 55.541 | 61.291 | 73.291 |
+| `orca_batch_200` | 250 | 737.208 | 827.500 | 967.416 | 1615.750 |
+| `orca_batch_1000` | 50 | 4454.167 | 4587.917 | 4605.667 | 4605.667 |
 
-## What the clock includes
+## Reading the results
 
-The harness warms up once per workload and records 250 samples, or 50 for heavy operations. It enters the FP guard and prepares inputs before the timer. Returned values are dropped after timing. Sorted durations use nearest rank, so p99 equals the maximum for 50 samples.
-
-- **Snapshots.** Capture averages 128 retained roots per timed batch. The first write changes one tile while a saved root remains live. Restore starts from a divergent branch. Drop releases its last divergent root. The standalone Tier 0 switch uses one tile.
-- **Carving.** Each sample commits a box and steps Tier 1 with a two-tile allowance. The planar box crosses a seam. The spatial box clips a sloped ramp.
-- **Queries.** The small strip spans eight tiles. The ship rotates near `2^24` before timing. On the 64 × 32 grid, nearest lookup uses half-unit extents, the wall box spans 4 × 4 at the southern edge and the long route includes a second explicit funnel pull across at least 64 tiles.
-- **Wire.** Cooking slices 32 tiles and includes encode and decode. The checkpoint test exports a pending carve, computes a delta, round-trips both frames, applies the patch and restores a world.
-- **ORCA.** One batch, two solid walls, no passive obstacles and a one-second horizon. Timings cover all agents together.
+- Snapshot capture retains shared pages. The first write with a live snapshot and the cost of restoring or dropping a root appear separately.
+- The two motion rows measure the `Stop` and `Slide` responses. The three-goal search and the full 2,048-tile path have different inputs.
+- The one-face `HODXDL v2` frame is 131 bytes with either 1 or 4,096 existing overrides. Encoding, decoding and applying the patch are separate operations.
 
 ## Reproduce
 
-Run the [standalone harness](https://github.com/Latias94/hodox/blob/main/bench/src/main.rs) from the workspace root with an external build directory. The first command produces the full table. The second runs an 8/3-sample smoke pass.
+With an external Cargo target directory, run the [benchmark harness](https://github.com/Latias94/hodox/blob/main/bench/src/main.rs) from the workspace root.
 
 ```sh
-: "${CARGO_TARGET_DIR:?Set an external build directory first}"
 cargo run --release --locked --manifest-path bench/Cargo.toml
-cargo run --release --locked --manifest-path bench/Cargo.toml -- --quick
 ```

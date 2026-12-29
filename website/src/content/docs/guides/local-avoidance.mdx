@@ -1,33 +1,41 @@
 ---
 title: Local avoidance
-description: Build a reusable ORCA batch with explicit velocities, walls and recovery policy.
+description: Compare one ORCA decision with a full batch and set horizons, priorities and masks.
 ---
 
-`hodox-avoid` depends only on `verim`. The host supplies unique IDs, positions, current and preferred velocities, maximum speeds, radii and closed height spans. A spatial hash finds relevant neighbors. Disjoint height spans keep traffic above a bridge separate from traffic below it.
+`hodox-avoid` depends only on `verim`. Add `hodox-avoid = "0.2"` to use either solver. For one decision, pass a complete neighborhood to `solve_orca_agent`. For simultaneous decisions, use `solve_orca_batch` and read every result before updating positions.
 
-## Size one batch
+## Compare both entry points
 
 ```rust
 use hodox_avoid::*;
 use hodox_avoid::verim::{Vec2, fp_guard::DeterministicFpGuard};
 
 fn main() {
-    let mut scratch = AvoidScratch::with_batch_capacities(2, 0, 0);
-    let mut out = [AvoidOutcome::Feasible(Vec2::ZERO); 2];
     let _fp = DeterministicFpGuard::enter();
+    let time_step = 1.0 / 60.0;
+    let owner = AvoidNeighbor::new(AvoidAgentId(1), -Vec2::X, 0.2, 1.5, 1.0)
+        .priority(8).avoidance_layers(1, 3);
     let agents = [
-        AvoidAgentInput::new(AvoidAgentId(1), -Vec2::X, 0.2, 1.)
-            .preferred_velocity(Vec2::X),
-        AvoidAgentInput::new(AvoidAgentId(2), Vec2::X, 0.2, 1.)
-            .preferred_velocity(-Vec2::X),
+        AvoidAgentInput::from_neighbor(owner).preferred_velocity(Vec2::X)
+            .speed_limit(1.0).wall_horizon(0.5),
+        AvoidAgentInput::new(AvoidAgentId(2), Vec2::X, 0.2, 1.0, 1.0)
+            .preferred_velocity(-Vec2::X).avoidance_group(2).avoidance_mask(1),
     ];
-    solve_orca_batch(&agents, &[], &[], AvoidParams::new(1.),
-        &mut scratch, &mut out).unwrap();
-    println!("{out:?}");
+    let mut single = AvoidScratch::with_capacity(1, 0, 0);
+    let one = solve_orca_agent(&agents[0], &[agents[1].agent], &[], &[],
+        time_step, &mut single).unwrap();
+
+    let mut batch = AvoidBatchScratch::with_capacity(2, 0, 0);
+    let mut out = [AvoidOutcome::Feasible(Vec2::ZERO); 2];
+    solve_orca_batch(&agents, &[], &[], time_step, &mut batch, &mut out).unwrap();
+    assert_eq!(one, out[0]);
 }
 ```
 
-Allocate `AvoidScratch::with_batch_capacities(agents, passive_obstacles, walls)` and one output slot per agent before stepping. A 30-agent doorway with two wall segments needs `(30, 0, 2)`. Reuse the buffers for zero-allocation solves. `AvoidError::ScratchTooSmall` and `InvalidInput` leave output untouched. Discard that batch's stale values.
+Size `AvoidScratch::with_capacity(neighbors, obstacles, walls)` without the owner. `AvoidBatchScratch::with_capacity(agents, obstacles, walls)` counts every agent. Preallocate one output per batch member. Keep IDs unique, exclude the owner from its own peer list and reuse scratch across ticks. Discard stale output on `AvoidError`.
+
+`AvoidAgentInput::new` takes ID, position, radius, `max_speed` and `horizon`. The shared `agent` fields describe the peer. Its `max_speed` describes motion capability. The owner’s `speed_limit` bounds this decision in `0..=max_speed`. Both `horizon` and `wall_horizon` must cover the positive, finite `time_step` in seconds. The latter sets the wall prediction and sweep interval.
 
 ## Understand the decision
 
@@ -37,8 +45,8 @@ The solver intersects permitted velocity half-planes with a speed disc. LP1 solv
 
 ## Doorways and head-on ties
 
-Forward wall clearance unchanged. Use a stable right-hand preference for two lanes and a consistent agent ID for exact ties. `AvoidOptions.responsibility` assigns a share to the lower ID and the complement to the other agent. A passive disc takes no reciprocal action. Set `time_step` to the host interval through `solve_orca_batch_with_options` when it differs from the default 1/60 s. Test the same batch in reverse order and compare by ID.
+Forward each wall fragment’s clearance and keep positions, velocities and height spans in one frame. Choose stable passing preferences. `AvoidNeighbor::avoidance_layers(group, mask)` sets both directed filtering inputs. If neither mask selects the other group, the pair is ignored. If only one selects the other, that agent takes the full correction. Reciprocal peers use the shorter horizon and complementary shares based on `u8` priorities. The higher priority takes less and equal priorities split evenly. A passive disc never yields.
 
 ## Moving decks
 
-`platform_world_velocity(v_island, omega_y, lever_arm, yaw_rad, v_local)` adds translation, angular velocity crossed with the world-space lever arm and the rotated local velocity. Project the result into the common batch plane. A `WallSegment` is stationary in that frame. For a deck-only batch, use `collect_wall_segments_on_island` and `nav_raycast_on_island` to keep the walls and agents in local axes. Apply `platform_local_velocity` when returning to a moving frame. Adding the deck velocity again would double the motion.
+`platform_world_velocity(v_island, omega_y, lever_arm, yaw_rad, v_local)` adds translation, angular velocity crossed with the world-space lever arm and the rotated local velocity. Project the result into the common batch plane. A `WallSegment` is stationary in that frame. For a deck-only batch, use `collect_wall_segments_on_island` and `nav_raycast_on_island` to keep the walls and agents in local axes. Apply `platform_local_velocity` when returning to a moving frame. Use `platform_world_velocity_2d` and `platform_local_velocity_2d` for XY motion. Apply platform motion once.

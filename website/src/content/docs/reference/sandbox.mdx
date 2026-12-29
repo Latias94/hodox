@@ -3,7 +3,7 @@ title: WASM sandbox
 description: Run the navigation lab and embed its four Rust simulations in a browser.
 ---
 
-[Open the live navigation lab](/hodox/sandbox/). Rust advances at 30 fixed ticks per second. Canvas draws a horizontal projection in a 16 × 8 meter frame.
+The lab uses `hodox v0.2.0`. [Open the live navigation lab](/hodox/sandbox/). Rust advances at 30 fixed ticks per second. Canvas draws a horizontal projection in a 16 × 8 meter frame.
 
 | ID | Scenario | Try this |
 | --- | --- | --- |
@@ -16,13 +16,13 @@ description: Run the navigation lab and embed its four Rust simulations in a bro
 
 ## Build the standalone lab
 
-Use stable Rust and Python 3. Set `CARGO_TARGET_DIR` to an absolute directory outside the checkout. Match the CLI to `sandbox/Cargo.lock`. From the repository root run
+Use stable Rust, cargo-nextest and Python 3. Set `CARGO_TARGET_DIR` to an absolute directory outside the checkout. Match the CLI to `sandbox/Cargo.lock`. From the repository root run
 
 ```sh
 : "${CARGO_TARGET_DIR:?Set an external build directory first}"
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130 --locked
-cargo test --locked --manifest-path sandbox/Cargo.toml
+cargo nextest run --locked --manifest-path sandbox/Cargo.toml
 cargo build --release --locked --target wasm32-unknown-unknown \
   --manifest-path sandbox/Cargo.toml
 site="$CARGO_TARGET_DIR/web"
@@ -33,7 +33,7 @@ cp sandbox/index.html sandbox/app.js "$site/"
 python3 -m http.server 8000 --bind localhost --directory "$site"
 ```
 
-Open `http://localhost:8000/`. The [documentation build](../contributing/#build-the-site) stages the same lab under `/hodox/sandbox/`.
+Open `http://localhost:8000/`. The browser uses `wasm32-unknown-unknown`. The five-target [Gate A](../../benchmarks/qualification/) digest includes separate WASI executions. The [documentation build](../contributing/#build-the-site) stages the same lab under `/hodox/sandbox/`.
 
 ## Embed the simulation
 

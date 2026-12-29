@@ -3,7 +3,7 @@ title: Feature flags
 description: Feature forwarding and dependency boundaries for the four application crates.
 ---
 
-Cargo unifies features additively. An application can import both `hodox::d2` and `hodox::d3` in one binary. Select dimensions on the crate whose API you call. Enabling a runtime dimension alone does not enable the cook bridge.
+All four `0.2` crates start with empty default features. Cargo unifies features additively. An application can import both `hodox::d2` and `hodox::d3` in one binary. Select dimensions on the crate whose API you call. Enabling a runtime dimension alone does not enable the cook bridge.
 
 | Crate | Feature | Effect |
 | --- | --- | --- |
@@ -11,15 +11,15 @@ Cargo unifies features additively. An application can import both `hodox::d2` an
 | | `2d` | Planar world and query facade. |
 | | `3d` | Spatial sheet world and query facade. |
 | | `std` | Forwards `verim/std`. |
-| `hodox-avoid` | `default = []` | Full planar velocity solver, including vertical spans. |
+| `hodox-avoid` | `default = []` | `solve_orca_agent` and `solve_orca_batch`, including vertical spans. |
 | | `std` | Forwards `verim/std`. No navigation dependency. |
-| `hodox-cook` | `default = []` | Indexed compilation and portable codecs in either dimension. |
+| `hodox-cook` | `default = []` | Indexed compilation including `compile_single_tile` and `HODXBN v1`, `HODXCP v2`, `HODXDL v2` codecs. |
 | | `2d` | Enables `hodox/2d` and the 2D bridge. |
 | | `3d` | Enables `hodox/3d` and the 3D bridge. |
 | | `std` | Forwards `hodox/std` and `verim/std`. |
 | `hodox-bake` | `default = []` | Shared baking types, no producer selected. Requires `std`. |
-| | `2d` | Enables `spade` with `std` and `hodox-cook/2d`. |
-| | `3d-rerecast` | Enables `rerecast` with `std` and `hodox-cook/3d`. |
+| | `2d` | Enables `WalkableDomain2d`, `spade` with `std` and `hodox-cook/2d`. |
+| | `3d-rerecast` | Enables `TiledBaker3d`, `blake3`, `rerecast` with `std` and `hodox-cook/3d`. |
 
 Keep the offline producer in a separate tool. Inspect the resolved graph in the workspace with
 

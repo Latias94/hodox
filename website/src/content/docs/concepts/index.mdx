@@ -29,7 +29,9 @@ A `NavView` retains the state visible when it was created. Acquire another view 
 
 The regional graph uses island, tile and sheet. A weak component can prove separation. A shared component still needs directed search. Refinement distinguishes arrivals at different portal intervals and charges the final leg to the goal. Discounted links can make a straight-line estimate too expensive.
 
-`find_path` shares a work budget across planning, triangle A\* and the linear double-deque funnel. The funnel pulls each continuous run tight, restores slope creases and keeps off-mesh traversals explicit. `pull_funnel` can regenerate corners from a valid corridor.
+`find_path` shares a work budget across planning, triangle A\* and the linear double-deque funnel. The funnel pulls each continuous run tight, restores slope creases and keeps off-mesh traversals explicit. `find_path_to_any` searches once across explicit goal locations. Read `selected_goal` to recover the winning input index. When a start face is known, use `find_path_from_to_any` to preserve that identity.
+
+For a connected neighborhood, use `visit_reachable_in_radius`, `sample_reachable_in_radius` or `distance_to_wall` with a work budget and scratch. Only a complete wall query certifies a minimum. These queries exclude off-mesh links.
 
 ## Read the result
 
@@ -43,4 +45,4 @@ The regional graph uses island, tile and sheet. A weak component can prove separ
 | `ScratchTooSmall` | Increase storage before retrying. |
 | `Invalidated` | Acquire a fresh view and replan affected work. |
 
-Use [local avoidance](../guides/local-avoidance/) to propose motion and a surface raycast to check it. The [host guide](../guides/host-integration/) puts these steps in tick order.
+Use [local avoidance](../guides/local-avoidance/) to propose motion and `move_along_surface` to stop or slide. Pass the actual visits to `PathCorridor::move_position` and refresh corners with `pull_funnel_from`. The [host guide](../guides/host-integration/) puts these steps in tick order.

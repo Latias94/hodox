@@ -13,11 +13,18 @@ Tile AABB culling prunes distant subtrees before per-tile triangle tests. For a 
 
 | Tier | Example | Operation |
 | --- | --- | --- |
+| Policy | Change a road’s cost or permissions | `set_face_area` or `set_surface_area` updates sparse CoW `area_overrides`. |
 | 0 | Breach a known wall | `set_tile_variant` selects a prebaked `TileVariantId`. Zero selects the base. Repeating the selection is idempotent. |
 | 1 | Place a crate anywhere | `upsert_obstacle` masks affected faces, then `step_tier1_carving_at` spends a fixed tile allowance. |
 | 2 | Load a harbor region | Mount validated packages and islands through a transaction or [streaming barrier](../../guides/host-integration/#coordinate-streaming). |
 
+## Relabel a parent
+
+`NavView::resolve_surface` returns the current triangle, mask, effective area and immutable `BaseFaceRef`. Pass the parent to `tx.set_face_area` or the visible key to `tx.set_surface_area`. `ReplacementFaceOrigins` assigns exactly one authored parent to each visible child. All children inherit the policy, including after a rebuild. Clear it with `clear_face_area` or `clear_surface_area`. An effective area-only edit advances `AdmissionRevision` without changing topology or pose.
+
 ## Rebuild from the selected base
+
+Stage `tx.upsert_obstacle(id, obstacle)` with `DynamicObstacle::aabb`, `DynamicObstacle::obb` or `DynamicObstacle::convex`. Use `.on_island(ship)` for deck-local coordinates. Keep the obstacle attached as the island moves. Use `remove_obstacle` to clear it.
 
 For each parent triangle, gather the current obstacle set in logical order. Use exact rational intersections to subtract the union of blocked regions. Reconcile shared cuts in one edge parameterization. Children retain the parent sheet, area and height plane. Removing all obstacles recovers the selected immutable geometry without accumulated clipping drift.
 
@@ -26,7 +33,7 @@ For a 3D ramp with floor height `h(x,z)` and agent height `H`, intersect the foo
 ## Publish both sides together
 
 1. At the edit tick, mask both sides of a cross-seam obstacle. The mask already applies with zero rebuild budget.
-2. With a one-tile budget, keep the first replacement private. Queue age and stable keys determine the next attempt.
+2. With a one-tile budget, keep the first replacement private. Eligible work is ordered by deferral count, enqueue tick and tile key. Deferring the whole group gives other tiles a turn.
 3. Validate both tiles and the shared border, publish them together and clear the resolved masks. Arithmetic or work limits leave the region blocked. A superseding edit invalidates stale work.
 
-Capture between steps two and three. `restore` must recover private progress, queue ordering and masks while refreshing publication authority. Replay with the same budgets and compare the publication tick and digest. Try [dynamic carving](../../examples/#dynamic_carve_and_rollback).
+Capture between steps two and three. `restore` must recover private progress, area overrides, queue ordering and masks while refreshing publication authority. Replay with the same budgets and compare the publication tick and digest. Try [dynamic carving](../../examples/#dynamic_carve_and_rollback).

@@ -18,7 +18,7 @@ Keep the guard alive through queries, avoidance and authoritative integration on
 
 ## Preserve local distances
 
-Use `f64` for local geometry, including intersections and height samples. Precision fixtures exercise legal triangles at the `1e-20` scale. An absolute welding epsilon can erase a valid connection. Optional compact export checks winding, connectivity and protected passages and can return `QuantizationLoss`.
+Use `f64` for local geometry, including intersections and height samples. An absolute welding epsilon can erase a valid connection. Optional compact export checks winding, connectivity and protected passages and can return `QuantizationLoss`.
 
 At `2^24` (16,777,216), adjacent positive `f32` values above that origin are two units apart. Casting the endpoints of a one-meter wall first can change its length. Subtract the origin in binary64, then narrow the offsets. For example, `16_777_216.25 - 16_777_216.0` leaves exactly `0.25`.
 
@@ -26,4 +26,6 @@ Use `shift_origin` to change the world reference while retaining island-local ge
 
 ## Compare runs
 
-`capture_with_digest` pairs a retained root with a canonical BLAKE3 digest. Compare matching ticks before and after restore. The [five-target Gate A run](../../benchmarks/qualification/) covers NEON, two x86-64 builds and two executed WASI builds. A browser build of `wasm32-unknown-unknown` is a separate integration check.
+`capture_with_digest` pairs a retained root with a canonical BLAKE3 digest. Compare matching ticks before and after restore. Include pending work, `deferral_count`, sparse `area_overrides` and link allocation in the state you restore. `HODXCP v2` and `HODXDL v2` carry portable recovery data. Retain `CorridorState` and active traversal progress with the host.
+
+The [v0.2.0 five-target Gate A run](../../benchmarks/qualification/) covers NEON, two x86-64 builds and two executed WASI builds. A browser build of `wasm32-unknown-unknown` is a separate integration check.

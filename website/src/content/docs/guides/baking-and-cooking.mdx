@@ -7,9 +7,22 @@ Enable `hodox-bake/2d` or `hodox-bake/3d-rerecast` in an offline tool. If the ed
 
 ## Planar contours and cells
 
-`bake_surface_2d` takes a `RawSurface2d`. Supply a valid outer contour, holes and area overrides. The producer validates constraints before inserting them into the `spade` constrained triangulation. Reject self-intersections, incompatible touching rings and holes outside the contour. Test an almost-touching hole by checking both area and reachability.
+Each `WalkableDomain2d` contributes its outer ring minus its own holes. `bake_surface_2d` builds an exact arrangement, unions domains, subtracts global obstacles and applies area regions. Higher priorities win, with later regions breaking ties. Reject self-intersecting rings. Represent a walkable island inside a hole as another domain.
 
-`Tilemap2d::from_bool_grid` takes row-major cells, lower-left origin, with `true` for area zero. `bake_tilemap_2d` emits two CCW triangles per walkable cell. Orthogonal neighbors share an edge. Checkerboard corners get separate indices so agents cannot slip through a point contact. The suite enumerates **all 512 masks of a 3 × 3 grid**, including `EmptySurface` for the empty mask.
+```rust
+use hodox_bake::{RawSurface2d, WalkableDomain2d, bake_surface_2d};
+
+fn main() {
+    let square = |a, b| vec![[a, a], [b, a], [b, b], [a, b]];
+    let shore = WalkableDomain2d::new(square(0., 10.)).with_holes(vec![square(2., 8.)]);
+    let island = WalkableDomain2d::new(square(4., 6.));
+    let source = RawSurface2d::from_domains(vec![shore, island]);
+    let mesh = bake_surface_2d(&source).unwrap();
+    assert!(!mesh.triangles.is_empty());
+}
+```
+
+`Tilemap2d::from_bool_grid` takes row-major cells, lower-left origin, with `true` for area zero. `bake_tilemap_2d` emits two CCW triangles per walkable cell. Orthogonal neighbors share an edge. Checkerboard corners get separate indices so agents cannot slip through a point contact. For rectangular cells, pass `[width, height]` as the cell size to `from_bool_grid_rect` or `from_area_grid_rect`.
 
 Planar producers preserve the declared footprint. For `ErodedAgentCenter`, supply boundaries already inset for the chosen profile. [Run the tilemap quickstart](../../getting-started/quickstart/#bake-cook-and-mount).
 
@@ -23,11 +36,17 @@ The workspace pins `rerecast = "=1.0.0"` for offline voxelization. Keep triangle
 | Independently rasterized tiles | `bake_tiled_3d_to_bundle` | Pad each tile, share a vertical datum and resolution, then reconcile reciprocal spans. Ambiguous matches stay closed. |
 | Regular XZ height samples | `bake_heightfield_3d_to_bundle` | Keep binary64 elevations, bypass voxelization and test each triangle's slope independently. |
 
-Voxel builds erode by radius for an agent-center product. Direct heightfields preserve the supplied footprint. In a stacked scene, keep full XYZ identity when deduplicating vertices. Shared XZ coordinates can belong to different floors.
+`Bake3dSettings` controls cell spacing, winding, area volumes and clearance. Voxel builds erode by radius only for `ErodedAgentCenter`. Direct heightfields preserve the footprint. Retain full XYZ identity when deduplicating stacked floors.
+
+## Rebuild a few tiles
+
+1. Create `TiledBaker3d::new` from an `IndexedSurface3d`, or use `TiledBaker3d::from_soup`. Start `TiledBuild3d::new(&baker)` and enumerate `occupied_tiles()`.
+2. When an obstacle moves, rebuild the union of `affected_tiles` for the previous and current bounds. Supply every `VoxelObstacle3d` touching the padded tile to `bake_tile(coord, request_revision, obstacles)`.
+3. Call `build.replace(result)` even for an empty result. Increasing per-tile revisions prevent a late job from restoring obsolete geometry. A different source fingerprint requires a fresh build. `build.compile()` reconciles reciprocal borders and returns `None` for an empty scene.
 
 ## Ship the cooked asset
 
-1. Choose the profile, area costs and wall convention. Compile the indexed surface with `TileGridSpec::origin_zero(size)` or set an explicit horizontal origin. The `_to_bundle` helpers include this step.
+1. Choose the profile, area costs and wall convention. Compile the indexed surface with `TileGridSpec::origin_zero(size)` or set an explicit horizontal origin. The `_to_bundle` helpers include this step. Use `RawMesh::compile_single_tile(coord, grid, island, variant)` to preserve canonical CCW triangle and vertex indices without clipping. Even unused vertices must fit the closed grid cell.
 2. Encode the `CookedBundle2d` or `CookedBundle3d` as `HODXBN v1`. Decode it again and compare the canonical bytes. Test a path through a real seam and a blocked ray into a hole.
 3. Ship the bytes. Decode with limits in the loader and call `mount_bundle_2d` or `mount_bundle_3d`. For custom streaming, register a shared cooked seam once when mounting both endpoints.
 

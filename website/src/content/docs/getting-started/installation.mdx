@@ -3,13 +3,15 @@ title: Installation
 description: Select the Rust crates for surface queries, offline assets and local steering.
 ---
 
-Use **Rust 1.88 or newer** with Edition 2024. For a local build, put your application next to a checkout named `hodox`. These paths are relative to the application's `Cargo.toml`.
+The `v0.2.0` crates use Edition 2024 and require **Rust 1.88 or newer**. For the quickstart, add these dependencies to `Cargo.toml`.
 
 ```toml
 [dependencies]
-hodox = { path = "../hodox/crates/hodox", features = ["2d", "3d"] }
-hodox-cook = { path = "../hodox/crates/hodox-cook", features = ["2d", "3d"] }
+hodox = { version = "0.2", default-features = false, features = ["2d", "3d"] }
+hodox-cook = { version = "0.2", default-features = false, features = ["2d", "3d"] }
 ```
+
+Add `hodox-avoid = "0.2"` for steering. Put `hodox-bake` in your offline tool with `version = "0.2"` and the relevant [producer features](../feature-flags/).
 
 Enable only `2d` for XY maps, only `3d` for walkable XZ surfaces with Y elevation, or both for a mixed simulation. Both facades use the same scalar types. All default feature sets are empty.
 

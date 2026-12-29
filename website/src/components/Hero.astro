@@ -12,7 +12,7 @@ const { id } = Astro.locals.starlightRoute.entry;
     <div class="landing">
       <div>
         <div class="edition">
-          <span>v0.1.0</span> Rust 1.88+ <b>·</b> MIT OR Apache-2.0
+          <span>v0.2.0</span> Rust 1.88+ <b>·</b> MIT OR Apache-2.0
         </div>
         <h1 id="_top" data-page-title>
           hodox
@@ -38,10 +38,10 @@ const { id } = Astro.locals.starlightRoute.entry;
     </div>
     <div class="numbers">
       {[
-        '1.50 µs|Nearest surface (2,048 tiles)',
-        '6.54 µs|CoW single-tile write (2,048 tiles)',
-        '22.0 µs|ORCA crowd (30 agents)',
-        '0 B|Hot-path allocation',
+        '3.333 µs|Nearest surface (2,048 tiles)',
+        '7.875 µs|CoW single-tile write (2,048 tiles)',
+        '32.500 µs|ORCA crowd (30 agents)',
+        '1.250 µs|ORCA agent (32 peers)',
       ].map((item) => {
         const [value, label] = item.split('|');
         return (
@@ -53,7 +53,7 @@ const { id } = Astro.locals.starlightRoute.entry;
       })}
     </div>
     <a class="conditions" href="/hodox/benchmarks/benchmarks/">
-      Apple Silicon · 5-target Gate A bit-exact · See benchmark conditions →
+      Apple Silicon · p50 · Five matching Gate A targets · See benchmark conditions →
     </a>
   </>
 )}

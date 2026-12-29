@@ -3,14 +3,21 @@ title: HODX wire formats
 description: Choose an asset, portable checkpoint, sparse delta or process-local snapshot.
 ---
 
-| Representation | Producer | Consumer contract |
+| Representation | Data | Consumer contract |
 | --- | --- | --- |
-| `HODXBN v1` | `CookedBundle2d` or `CookedBundle3d` | Validate geometry, profiles, links and seam evidence before mounting. |
-| `HODXCP v1` | `PortableCheckpoint` | Resolve against the matching asset. Restore logical state, pending work and its order. |
-| `HODXDL v1` | `compute_delta` | Check the base digest, apply changed sections and verify the target digest. |
+| `HODXBN v1` | `CookedBundle2d` or `CookedBundle3d` | Unchanged binary layout. Verify the asset and its seam evidence before mounting. |
+| `HODXCP v2` | `PortableCheckpoint` | Resolve each root’s `ProductBinding` and restore pending work in order. |
+| `HODXDL v2` | `SparseDelta` | Check the base digest, apply changed sections and verify the target digest. |
 | `NavSnapshot` | `world.capture()` | Share in-process pages and restore fresh branch authority. |
 
-A snapshot retains memory references meaningful in this process. For portable recovery, use `export_checkpoint_2d` or `export_checkpoint_3d` and the matching restore bridge. The runtime `PortalDelta` describes graph changes for planners. It cannot reconstruct a checkpoint.
+A snapshot retains memory references meaningful in this process. Checkpoint and delta decoders reject v1 frames with `WireError::UnsupportedVersion`. The runtime `PortalDelta` describes graph changes for planners. It cannot reconstruct a checkpoint.
+
+## Bind each root independently
+
+Use `capture_portable_2d` or `capture_portable_3d` with a `RootProductSource` for the committed world and, under `CaptureScope::Full`, another for any streaming candidate. Choose `Empty { grid }`, `Installed(&bundle)` or `Runtime { grid }`. Sliced products with missing cut provenance need the installed asset. Each root stores `ProductBinding::Empty` with its grid or `ProductBinding::Bundle` with the stripped asset digest. Keep the deduplicated bundles for `restore_portable_2d` or `restore_portable_3d`.
+
+- **Checkpoint section 12** holds sparse `area_overrides`. Other records preserve `PortableFaceOrigins`, `PortableObstacleShape::{Aabb, Obb, Convex}` and the owning `island`, multi-incident `PortableLink` bindings and `PortableDirtyWork.deferral_count`.
+- **Delta section 13** edits individual committed faces. Removing an override requires an explicit canonical tombstone. One face edit occupies **131 bytes** with either 1 or 4,096 existing overrides. A changed provisional candidate is replaced as a unit in section 12.
 
 ## Read a bounded frame
 
@@ -28,7 +35,7 @@ fn check_patch(base: &PortableCheckpoint, target: &PortableCheckpoint) {
     let bytes = compute_delta(base, target).encode().unwrap();
     let patch = SparseDelta::decode(&bytes).unwrap();
     let restored = apply_delta(base, &patch).unwrap();
-    assert!(diff_checkpoints(&restored, target).0.is_empty());
+    assert!(diff_checkpoints(&restored, target).is_empty());
     assert_eq!(restored.encode().unwrap(), target.encode().unwrap());
 }
 ```

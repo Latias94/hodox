@@ -11,7 +11,7 @@ A `NavIsland` carries a rigid translation and yaw about gravity. The deck keeps 
 - `PoseRevision` lets a moving deck carry a local corridor. Re-evaluate remaining cross-island endpoints against their snap limits.
 - `AdmissionRevision` lets a gate reject new traversals while the host finishes existing ones.
 
-`IslandIncarnation` distinguishes successive occupants of the same `IslandId`. A saved `SurfaceKey` includes that incarnation, tile, sheet and logical face. Resolve it against the new view before use. A physical `PolyHandle` only resolves in its owning view.
+`IslandIncarnation` distinguishes successive occupants of the same `IslandId`. A saved `SurfaceKey` includes that incarnation, tile, sheet and logical face. Call `NavView::resolve_surface` in the new view and check the returned mask and area. Mount a deck-local OBB or convex obstacle with `tx.upsert_obstacle(id, obstacle.on_island(ship))`.
 
 ## Pin the landing
 
@@ -20,15 +20,19 @@ A `NavIsland` carries a rigid translation and yaw about gravity. The deck keeps 
 ```rust
 use hodox::{OffMeshLinkDesc, d3::prelude::*};
 
-fn gangplank(pier: DVec3, ship: IslandId) -> OffMeshLinkDesc<LinkAnchor3d> {
+fn gangplank(pier: DVec3, ship: IslandId) -> OffMeshLinkDesc<DVec3> {
     OffMeshLinkDesc::new(
         LinkAnchor3d::World(pier),
         LinkAnchor3d::IslandLocal { island: ship, point: DVec3::new(0.5, 0., 1.) },
-    ).tag(42).traversal(NavTraversalKind::OffMesh(1))
+    ).tag(42).traversal(OffMeshKind(1))
 }
 ```
 
-Allocate an ID with `world.allocate_link_id()` and pass the description to `tx.upsert_anchored_link(id, desc, OffMeshLinkPolicy::Open)`. Validation sees the final proposed state. A dormant link can rebind when its destination streams in.
+Call `tx.create_link(desc, OffMeshLinkPolicy::Open)` and commit the transaction before using the ID. Inspect the three layers separately.
+
+1. `OffMeshLinkDesc` retains the authored anchors.
+2. `view.link_binding(id)` exposes the structural binding, including all connected incident faces at each endpoint. A missing landing can rebind when its destination streams in.
+3. Visible directed crossings use `LinkCrossingKey` with the link ID, direction and both `SurfaceKey` values. A carve can hide a crossing without moving its anchor. Check the pending crossing and `view.policy(id)` before departure.
 
 ## Close the gangplank
 
@@ -38,4 +42,4 @@ Allocate an ID with `world.allocate_link_id()` and pass the description to `tx.u
 | `DrainOnly` | Wait or replan. | Finish the existing crossing. |
 | `Closed` | Entry stays blocked. | Apply the host's interruption policy. The lab returns unfinished passengers to the pier. |
 
-After landing, call `complete_next_link(id)` on the corridor. Validate the remaining deck route and pull new world-space corners after a pose change. [Run the ship example](../../examples/#moving_ship_boarding).
+After landing, call `complete_next_link(id)` on the corridor. Validate the remaining deck route and use `pull_funnel_from` at the live location after a pose change. [Run the ship example](../../examples/#moving_ship_boarding).
