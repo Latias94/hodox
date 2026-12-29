@@ -34,6 +34,7 @@ pub enum NavPathStep<V> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Crossing {
     Portal {
+        identity: SurfaceCrossing,
         outgoing: [DVec3; 2],
         incoming: [DVec3; 2],
         crease: bool,
@@ -201,7 +202,7 @@ impl PathCorridor {
         changes: Option<&NavChangeSet>,
         view: &NavView<V>,
     ) -> bool {
-        self.status(changes, view, None) == CorridorStatus::Valid
+        self.status(changes, view, None, self.len()) == CorridorStatus::Valid
     }
     /// Recheck all remaining visits and crossings with the caller's current filter.
     pub fn revalidate<V: SurfacePoint>(
@@ -209,28 +210,38 @@ impl PathCorridor {
         view: &NavView<V>,
         filter: impl core::borrow::Borrow<NavQueryFilter>,
     ) -> CorridorStatus {
-        self.status(None, view, Some(filter.borrow()))
+        self.status(None, view, Some(filter.borrow()), self.len())
+    }
+    pub(super) fn check_prefix<V: SurfacePoint>(&self, view: &NavView<V>, count: usize) -> bool {
+        self.status(None, view, None, count) == CorridorStatus::Valid
     }
     fn status<V: SurfacePoint>(
         &self,
         changes: Option<&NavChangeSet>,
         view: &NavView<V>,
         filter: Option<&NavQueryFilter>,
+        count: usize,
     ) -> CorridorStatus {
         use CorridorStatus::*;
         let graph = view.regional_graph();
         let touched = |coord| changes.is_none_or(|c| c.tile_keys.binary_search(&coord).is_ok());
-        if self.visits.is_empty()
-            || self
-                .products
-                .iter()
-                .any(|p| touched(p.coord) && graph.product(p.coord) != Some(&p.stamp))
+        let full = count == self.len();
+        if count == 0
+            || full
+                && self
+                    .products
+                    .iter()
+                    .any(|p| touched(p.coord) && graph.product(p.coord) != Some(&p.stamp))
         {
             return TopologyChanged;
         }
         let mut status = Valid;
-        for v in &self.visits {
+        for v in &self.visits[..count] {
             if touched(v.key.tile_key()) {
+                if !full && graph.product(v.key.tile_key()) != self.product_stamp(v.key.tile_key())
+                {
+                    return TopologyChanged;
+                }
                 let Some(face) = view.resolve_surface(v.key) else {
                     return TopologyChanged;
                 };
@@ -359,3 +370,327 @@ pub type PathOutput2d = PathOutput<verim::DVec2>;
 #[cfg(feature = "3d")]
 #[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type PathOutput3d = PathOutput<verim::DVec3>;
+
+/// Result of incorporating a continuous walk into the remaining route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorridorMoveOutcome {
+    /// The live face remains on the continuous prefix.
+    Valid,
+    /// A reverse walk back to the continuous prefix was inserted.
+    Spliced,
+    /// Admission failed or the walk would bypass a pending traversal.
+    Blocked,
+    /// The walk or a geometry dependency no longer matches.
+    Invalidated,
+    /// The complete splice would exceed reserved storage. Nothing changed.
+    ScratchTooSmall,
+}
+
+/// Logical crossing data for a saved route. Geometry is rebuilt on rebind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CorridorEntry {
+    /// First visit, with an island-local position (XY embedded as XZ).
+    Start(DVec3),
+    /// Continuous crossing in the preceding face's winding.
+    Portal(SurfaceCrossing),
+    /// Directed traversal, including the rate charged on departure.
+    Link {
+        /// Directed pair of incident faces.
+        crossing: LinkCrossingKey,
+        /// Saved unit cost.
+        rate: f64,
+        /// Original anchors for the cross-island displacement limit.
+        world: [DVec3; 2],
+    },
+}
+/// One saved dependency. A host can encode the fields without engine handles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorridorVisitState {
+    /// Island, occupant, tile, sheet and logical face.
+    pub surface: SurfaceKey,
+    /// Effective policy at planning time.
+    pub area: NavAreaId,
+    /// Effective cost per unit length.
+    pub rate: f64,
+    /// Fingerprint of the visible geometry and product selection.
+    pub product: [u8; 32],
+    /// Seam or link dependency fingerprint, absent for interior edges.
+    pub dependency: Option<[u8; 32]>,
+    /// How the route reached this face.
+    pub entry: CorridorEntry,
+}
+/// Host-owned logical route, independent of a publication or scratch arena.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorridorState {
+    /// Ordered suffix including the live face.
+    pub visits: Vec<CorridorVisitState>,
+    /// Destination in its occupant's local coordinates (XY embedded as XZ).
+    pub goal: DVec3,
+}
+impl PathCorridor {
+    fn product_stamp(&self, key: TileKey) -> Option<&[u8; 32]> {
+        let i = self.products.binary_search_by_key(&key, |p| p.coord).ok()?;
+        Some(&self.products[i].stamp)
+    }
+    /// Resolve the destination in the current pose of its original occupant.
+    pub fn goal<V: SurfacePoint>(&self, view: &NavView<V>) -> Option<SurfaceLocation<V>> {
+        let key = self.visits.last()?.key;
+        if view.resolve_surface(key)?.masked
+            || view.regional_graph().product(key.tile_key()) != self.product_stamp(key.tile_key())
+        {
+            return None;
+        }
+        let point = view
+            .island(key.island)?
+            .pose
+            .local_to_world(V::from_xyz(self.goal));
+        point
+            .xyz()
+            .is_finite()
+            .then_some(SurfaceLocation { key, point })
+    }
+    /// Allocate a logical copy of the remaining route for host persistence.
+    pub fn export_state(&self) -> CorridorState {
+        let visits = self
+            .visits
+            .iter()
+            .map(|v| CorridorVisitState {
+                surface: v.key,
+                area: v.area,
+                rate: v.rate,
+                product: *self.product_stamp(v.key.tile_key()).expect("indexed visit"),
+                dependency: v.via.map(|p| p.dependency_stamp),
+                entry: match v.crossing {
+                    None => CorridorEntry::Start(v.entry),
+                    Some(Crossing::Portal { identity, .. }) => CorridorEntry::Portal(identity),
+                    Some(Crossing::Link {
+                        crossing,
+                        rate,
+                        world,
+                        ..
+                    }) => CorridorEntry::Link {
+                        crossing,
+                        rate,
+                        world,
+                    },
+                },
+            })
+            .collect();
+        CorridorState {
+            visits,
+            goal: self.goal,
+        }
+    }
+    /// Rebuild an owned corridor from a logical save, validating every face,
+    /// opening, cost, traversal and endpoint against the restored publication.
+    pub fn rebind<V: SurfacePoint>(
+        state: &CorridorState,
+        view: &NavView<V>,
+        filter: impl core::borrow::Borrow<NavQueryFilter>,
+    ) -> Result<Self, CorridorStatus> {
+        use CorridorStatus::*;
+        let f = filter.borrow();
+        let mut route = Self {
+            visits: Vec::with_capacity(state.visits.len()),
+            products: Vec::with_capacity(state.visits.len()),
+            goal: state.goal,
+        };
+        for record in &state.visits {
+            let key = record.surface;
+            let face = view.resolve_surface(key).ok_or(TopologyChanged)?;
+            if view.regional_graph().product(key.tile_key()) != Some(&record.product) {
+                return Err(TopologyChanged);
+            }
+            if face.masked || face.tile.profile() != f.profile || !f.areas.contains(face.area) {
+                return Err(Blocked);
+            }
+            let visit = match (route.current_tail(), record.entry) {
+                (None, CorridorEntry::Start(p)) => {
+                    let v = view
+                        .corridor_start(
+                            SurfaceLocation {
+                                key,
+                                point: V::from_xyz(p),
+                            },
+                            f,
+                            true,
+                        )
+                        .ok_or(TopologyChanged)?;
+                    if v.entry != p {
+                        return Err(TopologyChanged);
+                    }
+                    v
+                }
+                (Some(prev), CorridorEntry::Portal(identity)) => view
+                    .portal_visit(prev, key, identity, false, f)
+                    .ok_or(TopologyChanged)?,
+                (
+                    Some(prev),
+                    CorridorEntry::Link {
+                        crossing,
+                        rate,
+                        world,
+                    },
+                ) if crossing.from == prev && crossing.to == key => {
+                    if world.iter().any(|p| !p.is_finite()) {
+                        return Err(TopologyChanged);
+                    }
+                    let mut visit = view.link_visit(crossing, f).ok_or(Blocked)?;
+                    let Some(Crossing::Link {
+                        rate: current,
+                        world: anchors,
+                        ..
+                    }) = &mut visit.crossing
+                    else {
+                        return Err(TopologyChanged);
+                    };
+                    if *current != rate {
+                        return Err(CostChanged);
+                    }
+                    *anchors = world;
+                    visit
+                }
+                _ => return Err(TopologyChanged),
+            };
+            if visit.via.map(|p| p.dependency_stamp) != record.dependency {
+                return Err(TopologyChanged);
+            }
+            if (visit.area, visit.rate) != (record.area, record.rate) {
+                return Err(CostChanged);
+            }
+            route.visits.push(visit);
+        }
+        let key = route.current_tail().ok_or(TopologyChanged)?;
+        let goal = view
+            .corridor_start(
+                SurfaceLocation {
+                    key,
+                    point: V::from_xyz(state.goal),
+                },
+                f,
+                true,
+            )
+            .ok_or(TopologyChanged)?;
+        if goal.entry != state.goal {
+            return Err(TopologyChanged);
+        }
+        route.reindex(view);
+        match route.revalidate(view, f) {
+            Valid => Ok(route),
+            status => Err(status),
+        }
+    }
+    fn current_tail(&self) -> Option<SurfaceKey> {
+        self.visits.last().map(|v| v.key)
+    }
+    fn reindex<V: SurfacePoint>(&mut self, view: &NavView<V>) {
+        self.products.clear();
+        self.index_products(|key| {
+            (
+                view.tiles()[&key].epoch(),
+                *view.regional_graph().product(key).unwrap(),
+            )
+        })
+        .expect("capacity checked before splice");
+    }
+    /// Incorporate visits from [`NavQuery::move_along_surface`]. Only the
+    /// continuous prefix before the first pending link can be consumed.
+    /// Errors preserve the entire route. An empty walk can update the current face.
+    pub fn move_position<V: SurfacePoint>(
+        &mut self,
+        current: SurfaceLocation<V>,
+        visited: &[SurfaceVisit],
+        view: &NavView<V>,
+        filter: impl core::borrow::Borrow<NavQueryFilter>,
+    ) -> CorridorMoveOutcome {
+        use CorridorMoveOutcome::*;
+        let f = filter.borrow();
+        match self.revalidate(view, f) {
+            CorridorStatus::Blocked => return Blocked,
+            CorridorStatus::TopologyChanged => return Invalidated,
+            _ => {}
+        }
+        let first = self.visits[0].key;
+        if visited
+            .first()
+            .is_some_and(|v| v.surface != first || v.entered_via.is_some())
+            || visited.last().map_or(first, |v| v.surface) != current.key
+        {
+            return Invalidated;
+        }
+        let end = self
+            .visits
+            .iter()
+            .position(|v| matches!(v.crossing, Some(Crossing::Link { .. })))
+            .unwrap_or(self.len());
+        let mut join = (0, 0);
+        let reverse = |i: usize| {
+            view.portal_visit(
+                visited[i - 1].surface,
+                visited[i].surface,
+                visited[i].entered_via?,
+                true,
+                f,
+            )
+        };
+        for (i, v) in visited.iter().enumerate() {
+            let Some(face) = view.resolve_surface(v.surface) else {
+                return Invalidated;
+            };
+            if face.masked || face.tile.profile() != f.profile || !f.areas.contains(face.area) {
+                return Blocked;
+            }
+            if i != 0 && reverse(i).is_none() {
+                return Invalidated;
+            }
+            if let Some(j) = self.visits[..end]
+                .iter()
+                .position(|old| old.key == v.surface)
+            {
+                join = (i, j);
+            } else if self.visits[end..].iter().any(|old| old.key == v.surface) {
+                return Blocked;
+            }
+        }
+        let Some(start) = view.corridor_start(current, f, false) else {
+            return Invalidated;
+        };
+        let (at, skip) = join;
+        // Trace backwards, erasing loops at repeated side-step faces. Replay
+        // this same sequence after preflight, without a temporary vector.
+        let backtrack = || {
+            let mut i = visited.len().saturating_sub(1);
+            core::iter::from_fn(move || {
+                if i <= at {
+                    return None;
+                }
+                let key = visited[i].surface;
+                let j = at
+                    + visited[at..=i]
+                        .iter()
+                        .position(|v| v.surface == key)
+                        .unwrap();
+                i = j - 1;
+                Some(j)
+            })
+        };
+        let extra = backtrack().count();
+        let len = self.len() - skip + extra;
+        if extra > 0 && (len > self.visits.capacity() || len > self.products.capacity()) {
+            return ScratchTooSmall;
+        }
+        self.advance_to_visit(skip);
+        if extra > 0 {
+            self.visits.resize(len, start);
+            self.visits.copy_within(0..len - extra, extra);
+            for (i, j) in backtrack().enumerate() {
+                self.visits[i + 1] = reverse(j).expect("preflighted opening");
+            }
+        }
+        self.visits[0] = start;
+        if extra > 0 {
+            self.reindex(view);
+        }
+        if extra == 0 { Valid } else { Spliced }
+    }
+}

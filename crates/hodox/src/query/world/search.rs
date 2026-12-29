@@ -1,7 +1,8 @@
 //! Exact search on the directed midpoint/anchor graph. Pulling changes geometry,
 //! while the published cost remains the settled discrete route cost.
-use super::scratch::{Arrival, Frontier, Queue, StateKey};
+use super::scratch::{Arrival, Frontier, Goal, Queue, StateKey};
 use super::*;
+use crate::query::MultiGoalSearchResult;
 use SearchOutcome::*;
 
 fn distance(a: DVec3, b: DVec3) -> f64 {
@@ -54,7 +55,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
         scale
     }
-    fn across(
+    pub(super) fn across(
         &self,
         source: SurfaceKey,
         side: u8,
@@ -97,6 +98,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             ),
             via,
             crossing: Crossing::Portal {
+                identity: portal.identity(side, interval_index),
                 outgoing,
                 incoming,
                 crease,
@@ -158,7 +160,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 Some(self.across(source, side, portal, interval_index))
             }
             Arrival::Link(key) => Some(self.through(key, f)),
-            Arrival::Goal => return Err(Invalidated),
+            Arrival::Goal(_) => return Err(Invalidated),
         };
         if t.is_some_and(|edge| edge.key != key) {
             return Err(Invalidated);
@@ -178,6 +180,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
 }
 struct Solution {
     last: usize,
+    selected: usize,
     point: DVec3,
     cost: f64,
     kind: SearchOutcome,
@@ -185,8 +188,8 @@ struct Solution {
 struct Planner<'a, V> {
     root: &'a NavSnapshot<V>,
     filter: &'a NavQueryFilter,
-    goal: SurfaceKey,
-    target: DVec3,
+    goals: &'a [Goal],
+    multi: bool,
     partial: bool,
 }
 impl<V: SurfacePoint> Planner<'_, V> {
@@ -195,20 +198,19 @@ impl<V: SurfacePoint> Planner<'_, V> {
         from: SurfaceKey,
         start: DVec3,
         budget: &mut QueryBudget,
-        scratch: &mut QueryScratch,
+        regions: &mut Queue<RegionKey>,
+        open: &mut Frontier,
     ) -> Result<Solution, SearchOutcome> {
         let root = self.root;
         let f = self.filter;
-        let coarse = region(from) != region(self.goal) && !self.partial;
+        let Goal {
+            key: goal,
+            point: target,
+            ..
+        } = self.goals[0];
+        let coarse = !self.multi && region(from) != region(goal) && !self.partial;
         if coarse {
-            root.regions_to(
-                region(from),
-                region(self.goal),
-                f,
-                budget,
-                &mut scratch.regions,
-                true,
-            )?;
+            root.regions_to(region(from), region(goal), f, budget, regions, true)?;
         }
         // The single-frame bound cannot compare positions in different frames.
         let scale = if root.islands.len() > 1 {
@@ -216,22 +218,30 @@ impl<V: SurfacePoint> Planner<'_, V> {
         } else {
             root.lower_bound(f)
         };
-        let heuristic = |p| {
-            let bound = distance(p, self.target) * scale;
+        let heuristic = |p, budget: &mut QueryBudget| -> Result<f64, SearchOutcome> {
+            if scale == 0. {
+                return Ok(0.);
+            }
+            let mut bound = f64::INFINITY;
+            for goal in self.goals {
+                if self.multi {
+                    budget.charge()?;
+                }
+                bound = bound.min(distance(p, goal.point) * scale);
+            }
             // Leave room for rounding in the sum of short discounted edges.
-            if bound.is_finite() {
+            Ok(if bound.is_finite() {
                 (bound * (1. - 1e-12)).max(0.)
             } else {
                 0.
-            }
+            })
         };
-        let open = &mut scratch.frontier;
         open.clear();
         open.relax(
             StateKey(from, Arrival::Start),
             start,
             0.,
-            heuristic(start),
+            heuristic(start, budget)?,
             None,
         )?;
         let mut fallback = None;
@@ -239,34 +249,40 @@ impl<V: SurfacePoint> Planner<'_, V> {
             budget.charge()?;
             let state = open.states[i];
             let key = state.key.0;
-            if state.key.1 == Arrival::Goal {
+            if let Arrival::Goal(selected) = state.key.1 {
                 return Ok(Solution {
                     last: state.parent.unwrap(),
-                    point: self.target,
+                    selected,
+                    point: state.point,
                     cost: state.g,
                     kind: Complete,
                 });
             }
             let unit = root.face_cost(key, f);
             let walk = |point| state.g + distance(state.point, point) * unit;
-            if key == self.goal {
-                open.relax(
-                    StateKey(key, Arrival::Goal),
-                    self.target,
-                    walk(self.target),
-                    0.,
-                    Some(i),
-                )?;
+            for goal in self.goals {
+                if self.multi {
+                    budget.charge()?;
+                }
+                if key == goal.key {
+                    open.relax(
+                        StateKey(key, Arrival::Goal(goal.index)),
+                        goal.point,
+                        walk(goal.point),
+                        0.,
+                        Some(i),
+                    )?;
+                }
             }
             if self.partial {
                 let tile = &root.tiles[&key.tile_key()];
                 let face = tile.index(key);
                 let tri = tile.points(face).map(V::xyz);
-                let local_target = if key.island == self.goal.island {
-                    self.target
+                let local_target = if key.island == goal.island {
+                    target
                 } else {
                     root.frame(key.island)
-                        .world_to_local(V::from_xyz(root.world(self.goal.island, self.target)))
+                        .world_to_local(V::from_xyz(root.world(goal.island, target)))
                         .xyz()
                 };
                 if let Some(p) = projection::closest(
@@ -282,6 +298,7 @@ impl<V: SurfacePoint> Planner<'_, V> {
                             rank,
                             Solution {
                                 last: i,
+                                selected: 0,
                                 point: p,
                                 cost: rank.1,
                                 kind: Partial,
@@ -291,7 +308,7 @@ impl<V: SurfacePoint> Planner<'_, V> {
                 }
             }
             for edge in root.transitions(key, f) {
-                if coarse && scratch.regions.index(region(edge.key.0)).is_none() {
+                if coarse && regions.index(region(edge.key.0)).is_none() {
                     continue;
                 }
                 let [a, b] = edge.anchors();
@@ -306,7 +323,7 @@ impl<V: SurfacePoint> Planner<'_, V> {
                     _ => distance(a, b),
                 };
                 let cost = walk(a) + span * rate;
-                open.relax(edge.key, b, cost, heuristic(b), Some(i))?;
+                open.relax(edge.key, b, cost, heuristic(b, budget)?, Some(i))?;
             }
         }
         if root.incomplete {
@@ -420,31 +437,134 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         {
             return root.failure();
         }
-        let (from, p) = (origin.key, origin.point.xyz());
-        let (goal, target) = (destination.key, destination.point.xyz());
         let plan = Planner {
             root,
             filter: f,
-            goal,
-            target,
+            multi: false,
             partial,
+            goals: &[Goal {
+                index: 0,
+                key: destination.key,
+                point: destination.point.xyz(),
+            }],
         };
+        plan.execute(origin, &mut budget, &mut scratch.search, out)
+            .map_or_else(|e| e, |s| s.kind)
+    }
+
+    /// Search once from a world position to the cheapest admitted explicit goal.
+    /// Invalid goals are ignored. No admissible endpoint yields `Unknown`.
+    /// Reserve one scratch goal per admitted input and an arrival per terminal.
+    pub fn find_path_to_any(
+        &self,
+        start: V,
+        goals: &[SurfaceLocation<V>],
+        filter: impl Borrow<NavQueryFilter>,
+        budget: QueryBudget,
+        scratch: &mut QueryScratch,
+        out: &mut PathOutput<V>,
+    ) -> MultiGoalSearchResult<V> {
+        let f = filter.borrow();
+        let origin = self.0.root.anchor(start, f).map(|a| SurfaceLocation {
+            key: a.key,
+            point: a.point,
+        });
+        self.plan_any(origin, goals, f, budget, scratch, out)
+    }
+
+    /// As [`Self::find_path_to_any`], retaining the start's explicit sheet identity.
+    pub fn find_path_from_to_any(
+        &self,
+        start: SurfaceLocation<V>,
+        goals: &[SurfaceLocation<V>],
+        filter: impl Borrow<NavQueryFilter>,
+        budget: QueryBudget,
+        scratch: &mut QueryScratch,
+        out: &mut PathOutput<V>,
+    ) -> MultiGoalSearchResult<V> {
+        let f = filter.borrow();
+        self.plan_any(
+            self.local_location(start, None, f),
+            goals,
+            f,
+            budget,
+            scratch,
+            out,
+        )
+    }
+
+    fn plan_any(
+        &self,
+        origin: Option<SurfaceLocation<V>>,
+        goals: &[SurfaceLocation<V>],
+        f: &NavQueryFilter,
+        mut budget: QueryBudget,
+        scratch: &mut QueryScratch,
+        out: &mut PathOutput<V>,
+    ) -> MultiGoalSearchResult<V> {
+        out.clear();
         let result = (|| {
-            let solution = plan.solve(from, p, &mut budget, scratch)?;
-            plan.reconstruct(&solution, &scratch.frontier, &mut scratch.route, out)?;
-            funnel::pull(
-                root,
-                &out.corridor,
-                &mut budget,
-                &mut scratch.hulls,
-                &mut out.steps,
-            )?;
-            Ok(solution.kind)
+            let origin = origin.ok_or(Unknown)?;
+            scratch.goals.clear();
+            for (index, &location) in goals.iter().enumerate() {
+                budget.charge()?;
+                if let Some(hit) = self.local_location(location, None, f) {
+                    push(
+                        &mut scratch.goals,
+                        Goal {
+                            index,
+                            key: hit.key,
+                            point: hit.point.xyz(),
+                        },
+                    )?;
+                }
+            }
+            if scratch.goals.is_empty() {
+                return Err(Unknown);
+            }
+            let plan = Planner {
+                root: &self.0.root,
+                filter: f,
+                goals: &scratch.goals,
+                multi: true,
+                partial: false,
+            };
+            plan.execute(origin, &mut budget, &mut scratch.search, out)
         })();
-        result.unwrap_or_else(|e| {
-            out.clear();
-            e
-        })
+        match result {
+            Ok(s) => MultiGoalSearchResult {
+                outcome: Complete,
+                selected_goal: Some(s.selected),
+                goal_location: out.corridor.goal(self.0),
+            },
+            Err(outcome) => MultiGoalSearchResult {
+                outcome,
+                selected_goal: None,
+                goal_location: None,
+            },
+        }
+    }
+}
+
+impl<V: SurfacePoint> Planner<'_, V> {
+    fn execute(
+        &self,
+        origin: SurfaceLocation<V>,
+        budget: &mut QueryBudget,
+        buffers: &mut scratch::SearchBuffers,
+        out: &mut PathOutput<V>,
+    ) -> Result<Solution, SearchOutcome> {
+        let scratch::SearchBuffers {
+            frontier,
+            regions,
+            route,
+            hulls,
+        } = buffers;
+        let solution = self.solve(origin.key, origin.point.xyz(), budget, regions, frontier)?;
+        self.reconstruct(&solution, frontier, route, out)
+            .and_then(|()| funnel::pull(self.root, &out.corridor, budget, hulls, &mut out.steps))
+            .inspect_err(|_| out.clear())?;
+        Ok(solution)
     }
 }
 
@@ -526,7 +646,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         out: &mut Vec<RegionKey>,
     ) -> SearchOutcome {
         out.clear();
-        let q = &mut scratch.regions;
+        let q = &mut scratch.search.regions;
         let result = self
             .0
             .root
@@ -546,5 +666,73 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             };
             i = j;
         }
+    }
+}
+
+impl<V: SurfacePoint> NavView<V> {
+    pub(in crate::query) fn corridor_start(
+        &self,
+        location: SurfaceLocation<V>,
+        f: &NavQueryFilter,
+        local: bool,
+    ) -> Option<Visit> {
+        let hit = self
+            .query()
+            .local_location(location, local.then_some(location.key.island), f)?;
+        self.root
+            .visit(StateKey(hit.key, Arrival::Start), hit.point.xyz(), f)
+            .ok()
+    }
+
+    // Source and destination have already been resolved and admitted by the
+    // caller. Reverse the actual half-edge, never just the pair of face keys.
+    pub(in crate::query) fn portal_visit(
+        &self,
+        from: SurfaceKey,
+        to: SurfaceKey,
+        identity: SurfaceCrossing,
+        reverse: bool,
+        f: &NavQueryFilter,
+    ) -> Option<Visit> {
+        let root = &self.root;
+        let side = identity.edge;
+        if side >= 3 {
+            return None;
+        }
+        let p = root.portal(from, side, f)?;
+        let index = p.intervals.iter().position(|&s| s == identity.interval)?;
+        if p.dest != to || p.identity(side, index) != identity {
+            return None;
+        }
+        let (source, side, portal) = if reverse {
+            let other = if let Some((_, other)) = p.border {
+                other
+            } else {
+                let tile = &root.tiles[&from.tile_key()];
+                (tile.opposite()[tile.index(from) as usize][side as usize]? % 3) as u8
+            };
+            let back = root.portal(to, other, f)?;
+            if back.dest != from || back.intervals.get(index) != Some(&identity.interval) {
+                return None;
+            }
+            (to, other, back)
+        } else {
+            (from, side, p)
+        };
+        let transition = root.across(source, side, portal, index);
+        root.visit(transition.key, transition.anchors()[1], f).ok()
+    }
+    pub(in crate::query) fn link_visit(
+        &self,
+        link: LinkCrossingKey,
+        f: &NavQueryFilter,
+    ) -> Option<Visit> {
+        let id = PortalId::Link(link);
+        self.root.graph.portals().get(&id)?;
+        if !self.root.admits(id, f) {
+            return None;
+        }
+        let edge = self.root.through(link, f);
+        self.root.visit(edge.key, edge.anchors()[1], f).ok()
     }
 }

@@ -33,7 +33,7 @@ pub type NavRaycastResult2d = NavRaycastResult<verim::DVec2>;
 #[cfg_attr(docsrs, doc(cfg(feature = "3d")))]
 pub type NavRaycastResult3d = NavRaycastResult<DVec3>;
 
-/// Caller storage cannot hold all matching segments.
+/// Caller storage cannot hold all matching query results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryCapacityError;
 
@@ -128,6 +128,30 @@ fn normal<V: SurfacePoint>(a: V, b: V) -> V {
     V::from_xyz(safe_normal(a.plane(), b.plane()))
 }
 
+pub(super) fn local_bounds<V: SurfacePoint>(
+    pose: IslandPose<V>,
+    bounds_min: V,
+    bounds_max: V,
+) -> (DVec3, DVec3) {
+    let (min, max) = (bounds_min.xyz(), bounds_max.xyz());
+    let (lo, hi) = if pose.yaw_rad == 0. {
+        (
+            pose.world_to_local(bounds_min),
+            pose.world_to_local(bounds_max),
+        )
+    } else {
+        let a = pose.world_to_local(bounds_min).xyz();
+        let b = pose.world_to_local(bounds_max).xyz();
+        let center = a * 0.5 + b * 0.5;
+        let extent = pose.local_extents(max * 0.5 - min * 0.5);
+        (V::from_xyz(center - extent), V::from_xyz(center + extent))
+    };
+    let error = pose
+        .roundtrip_extents(bounds_min)
+        .max(pose.roundtrip_extents(bounds_max));
+    (lo.xyz() - error, hi.xyz() + error)
+}
+
 fn intersects(a: DVec3, b: DVec3, min: DVec3, max: DVec3) -> bool {
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
     for i in 0..3 {
@@ -170,42 +194,105 @@ pub(super) struct Portal<'a> {
     pub border: Option<(PortalId, u8)>,
 }
 impl Portal<'_> {
-    fn contains(&self, t: f64) -> bool {
-        let i = self.intervals.partition_point(|span| span[1] < t);
-        self.intervals.get(i).is_some_and(|span| span[0] <= t)
+    pub(super) fn identity(&self, edge: u8, index: usize) -> SurfaceCrossing {
+        let seam = self.border.map(|(id, _)| match id {
+            PortalId::Seam(id, _) => (IslandId(0), id),
+            PortalId::IslandSeam(island, id, _) => (island, id),
+            PortalId::Segment(key, ..) => key,
+            PortalId::Link(_) => unreachable!(),
+        });
+        SurfaceCrossing {
+            edge,
+            seam,
+            interval: self.intervals[index],
+        }
     }
-    fn admits_point(&self, mut a: DVec2, mut b: DVec2, p: DVec2) -> bool {
+    pub(super) fn interval(&self, t: f64) -> Option<usize> {
+        let i = self.intervals.partition_point(|span| span[1] < t);
+        self.intervals.get(i).filter(|span| span[0] <= t).map(|_| i)
+    }
+    pub(super) fn admits_point(&self, mut a: DVec2, mut b: DVec2, p: DVec2) -> bool {
         if self.reverse {
             core::mem::swap(&mut a, &mut b);
         }
-        self.contains(project_segment(flat(p), flat(a), flat(b)))
+        self.interval(project_segment(flat(p), flat(a), flat(b)))
+            .is_some()
     }
-    fn admits_crossing(&self, from: DVec2, to: DVec2, a: DVec2, b: DVec2) -> bool {
+    pub(super) fn crossing_interval(
+        &self,
+        from: DVec2,
+        to: DVec2,
+        a: DVec2,
+        b: DVec2,
+    ) -> Option<usize> {
         let (a, b) = if self.reverse { (b, a) } else { (a, b) };
         let cmp = |threshold| compare_intersection_parameter(from, to, a, b, threshold);
         let i = self.intervals.partition_point(|span| cmp(span[1]).is_gt());
         self.intervals
             .get(i)
-            .is_some_and(|span| cmp(span[0]).is_ge())
+            .filter(|span| cmp(span[0]).is_ge())
+            .map(|_| i)
     }
+}
+
+pub(super) struct FanExit {
+    pub key: SurfaceKey,
+    pub clockwise: bool,
+    pub wall: Option<usize>,
+}
+
+/// Solid complement of the admitted intervals, in the owner's winding.
+pub(super) fn fragments(
+    a: DVec3,
+    b: DVec3,
+    portal: Option<Portal<'_>>,
+) -> impl Iterator<Item = (usize, [DVec3; 2])> {
+    let reverse = portal.is_some_and(|p| p.reverse);
+    let spans = portal.map_or(&[][..], |p| p.intervals);
+    let [u, v] = if reverse { [b, a] } else { [a, b] };
+    (0..=spans.len()).filter_map(move |fragment| {
+        let i = if reverse {
+            spans.len() - fragment
+        } else {
+            fragment
+        };
+        let start = if i == 0 { 0. } else { spans[i - 1][1] };
+        let end = spans.get(i).map_or(1., |s| s[0]);
+        if start >= end {
+            return None;
+        }
+        let at = |t| u * (1. - t) + v * t;
+        Some((
+            fragment,
+            if reverse {
+                [at(end), at(start)]
+            } else {
+                [at(start), at(end)]
+            },
+        ))
+    })
 }
 
 impl<V: SurfacePoint> NavSnapshot<V> {
     // At a vertex, the incident faces form a ring or an open fan. Explore
     // both directions from the current face, crossing only admitted edges
     // that contain the vertex. Coincident disconnected fans stay separate.
-    fn vertex_exit(
+    pub(super) fn vertex_exit(
         &self,
         start: SurfaceKey,
         vertex: DVec2,
         target: DVec2,
         f: &NavQueryFilter,
-    ) -> Result<SurfaceKey, (SurfaceKey, usize)> {
-        let mut best = None;
-        let mut wall = None;
+        mut charge: impl FnMut() -> Option<()>,
+    ) -> Option<FanExit> {
+        let mut best: Option<FanExit> = None;
+        let mut wall: Option<FanExit> = None;
         for clockwise in [true, false] {
             let mut key = start;
             for _ in 0..self.face_count {
+                if key != start {
+                    charge()?;
+                }
                 let tile = &self.tiles[&key.tile_key()];
                 let points = tile.points(tile.index(key)).map(V::plane);
                 let i = points
@@ -215,18 +302,33 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 let left = orient(vertex, points[(i + 1) % 3], target);
                 let right = orient(points[(i + 2) % 3], vertex, target);
                 if left >= 0. && right >= 0. {
-                    best = Some(best.map_or(key, |old: SurfaceKey| old.min(key)));
+                    if best.as_ref().is_none_or(|e| key < e.key) {
+                        best = Some(FanExit {
+                            key,
+                            clockwise,
+                            wall: None,
+                        });
+                    }
                     break;
                 }
                 let side = if clockwise { i } else { (i + 2) % 3 };
-                let portal = self
-                    .portal(key, side as u8, f)
-                    .filter(|p| p.contains(if clockwise == p.reverse { 1. } else { 0. }));
+                let portal = self.portal(key, side as u8, f).filter(|p| {
+                    p.interval(if clockwise == p.reverse { 1. } else { 0. })
+                        .is_some()
+                });
                 let Some(portal) = portal else {
                     let candidate = (key, side);
                     let leaving = if clockwise { left } else { right } < 0.;
-                    if leaving && wall.is_none_or(|prior| candidate < prior) {
-                        wall = Some(candidate);
+                    if leaving
+                        && wall
+                            .as_ref()
+                            .is_none_or(|prior| candidate < (prior.key, prior.wall.unwrap()))
+                    {
+                        wall = Some(FanExit {
+                            key,
+                            clockwise,
+                            wall: Some(side),
+                        });
                     }
                     break;
                 };
@@ -237,7 +339,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                 key = next;
             }
         }
-        best.ok_or_else(|| wall.expect("a closed fan covers every direction"))
+        best.or(wall)
     }
 
     // Read one canonical span list for the regional graph, search, rays and walls.
@@ -352,6 +454,34 @@ fn retreat<V: SurfacePoint>(
     .find_map(candidate)
 }
 
+// Both tracing and motion must decide vertex incidence and interval membership
+// against the original run, before rounding a contact onto the new face.
+pub(super) fn exit_side(
+    points: [DVec2; 3],
+    from: DVec2,
+    to: DVec2,
+) -> Option<(usize, Option<DVec2>)> {
+    (0..3).find_map(|side| {
+        let (a, b) = (points[side], points[(side + 1) % 3]);
+        if orient(a, b, to) >= 0. {
+            return None;
+        }
+        let left = orient(from, to, a);
+        let right = orient(from, to, b);
+        if left > 0. || right < 0. || left == right {
+            return None;
+        }
+        let vertex = if left == 0. {
+            Some(a)
+        } else if right == 0. {
+            Some(b)
+        } else {
+            None
+        };
+        Some((side, vertex))
+    })
+}
+
 // Horizontal trace in the owner frame. Lift only the final point and use
 // the incident face's winding for both containment and the wall normal.
 struct TraceEnd {
@@ -412,22 +542,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                 } else {
                     root.frame(id)
                 };
-                let (lo, hi) = if pose.yaw_rad == 0. {
-                    (
-                        pose.world_to_local(bounds_min),
-                        pose.world_to_local(bounds_max),
-                    )
-                } else {
-                    let a = pose.world_to_local(bounds_min).xyz();
-                    let b = pose.world_to_local(bounds_max).xyz();
-                    let center = a * 0.5 + b * 0.5;
-                    let extent = pose.local_extents(max * 0.5 - min * 0.5);
-                    (V::from_xyz(center - extent), V::from_xyz(center + extent))
-                };
-                let error = pose
-                    .roundtrip_extents(bounds_min)
-                    .max(pose.roundtrip_extents(bounds_max));
-                let (lo, hi) = (lo.xyz() - error, hi.xyz() + error);
+                let (lo, hi) = local_bounds(pose, bounds_min, bounds_max);
                 (lo, hi, (pose, V::from_xyz(lo), V::from_xyz(hi)))
             },
             |_, coord, tile, (pose, lo, hi)| {
@@ -447,31 +562,8 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
                         let a = points[edge as usize];
                         let b = points[(edge as usize + 1) % 3];
                         let portal = root.portal(key, edge, f);
-                        let reverse = portal.is_some_and(|p| p.reverse);
-                        let spans = portal.map_or(&[][..], |p| p.intervals);
-                        let [u, v] = if reverse {
-                            [b.xyz(), a.xyz()]
-                        } else {
-                            [a.xyz(), b.xyz()]
-                        };
-                        let at = |t| u * (1. - t) + v * t;
-                        for fragment in 0..=spans.len() {
-                            let i = if reverse {
-                                spans.len() - fragment
-                            } else {
-                                fragment
-                            };
-                            let start = if i == 0 { 0. } else { spans[i - 1][1] };
-                            let end = spans.get(i).map_or(1., |s| s[0]);
-                            if start >= end {
-                                continue;
-                            }
-                            let (p, q) = if reverse {
-                                (at(end), at(start))
-                            } else {
-                                (at(start), at(end))
-                            };
-                            let [p, q] = [p, q].map(|v| pose.local_to_world(V::from_xyz(v)).xyz());
+                        for (fragment, ends) in fragments(a.xyz(), b.xyz(), portal) {
+                            let [p, q] = ends.map(|v| pose.local_to_world(V::from_xyz(v)).xyz());
                             if !intersects(p, q, min, max) {
                                 continue;
                             }
@@ -701,52 +793,37 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         loop {
             let tile = &root.tiles[&key.tile_key()];
             let points = tile.points(tile.index(key)).map(V::plane);
-            let mut exit = None;
-            for side in 0..3 {
-                let a = points[side];
-                let b = points[(side + 1) % 3];
-                let finish = orient(a, b, to);
-                if finish >= 0. {
-                    continue;
-                }
-                let left = orient(from, to, a);
-                let right = orient(from, to, b);
-                if left > 0. || right < 0. || left == right {
-                    continue;
-                }
-                let [initial, finish] = determinant_pair([a, b, from], [a, b, to]);
-                let t = safe_ratio(initial, finish).clamp(entry, 1.);
-                let next = if left == 0. || right == 0. {
-                    let vertex = if left == 0. { a } else { b };
-                    match root.vertex_exit(key, vertex, to, f) {
-                        Ok(destination) => Some(destination),
-                        Err((last, index)) => {
-                            return TraceEnd {
-                                key: last,
-                                point: vertex,
-                                wall: Some(index),
-                                t,
-                            };
-                        }
-                    }
-                } else {
-                    root.portal(key, side as u8, f).and_then(|portal| {
-                        // Measure directly from A, even when B's local parameter rounds to 1.
-                        portal
-                            .admits_crossing(from, to, a, b)
-                            .then_some(portal.dest)
-                    })
-                };
-                exit = Some((t, side, next));
-                break;
-            }
-            let Some((t, side, next)) = exit else {
+            let Some((side, vertex)) = exit_side(points, from, to) else {
                 return TraceEnd {
                     key,
                     point: to,
                     wall: None,
                     t: 1.,
                 };
+            };
+            let (a, b) = (points[side], points[(side + 1) % 3]);
+            let [initial, finish] = determinant_pair([a, b, from], [a, b, to]);
+            let t = safe_ratio(initial, finish).clamp(entry, 1.);
+            let next = if let Some(vertex) = vertex {
+                let exit = root
+                    .vertex_exit(key, vertex, to, f, || Some(()))
+                    .expect("a closed fan covers every direction");
+                if exit.wall.is_some() {
+                    return TraceEnd {
+                        key: exit.key,
+                        point: vertex,
+                        wall: exit.wall,
+                        t,
+                    };
+                }
+                Some(exit.key)
+            } else {
+                root.portal(key, side as u8, f).and_then(|portal| {
+                    // Measure directly from A, even when B's local parameter rounds to 1.
+                    portal
+                        .crossing_interval(from, to, a, b)
+                        .map(|_| portal.dest)
+                })
             };
             if let Some(dest) = next
                 && remaining > 1
