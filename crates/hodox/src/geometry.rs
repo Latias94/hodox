@@ -71,7 +71,7 @@ pub struct SegmentArrangement {
     pub segments: Vec<Vec<u32>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ExactPoint {
     x: ExactRat,
     y: ExactRat,
@@ -170,6 +170,134 @@ fn segments_improperly_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64;
         || (o4 == 0.0 && on_box(c, d, b))
 }
 
+// ExactRat's structural order is sufficient for interning reduced rationals.
+// Only the final vertex numbering needs numerical order.
+struct Splits {
+    limits: IntersectionLimits,
+    points: BTreeMap<ExactPoint, usize>,
+    chains: Vec<BTreeSet<usize>>,
+    copies: Vec<usize>,
+    remaining: usize,
+}
+impl Splits {
+    fn intern(&mut self, point: &ExactPoint) -> Result<usize, IntersectionError> {
+        if let Some(&id) = self.points.get(point) {
+            return Ok(id);
+        }
+        let id = self.points.len();
+        if id >= self.limits.max_vertices || u32::try_from(id).is_err() {
+            return Err(IntersectionError::BudgetExceeded);
+        }
+        self.points.insert(point.clone(), id);
+        Ok(id)
+    }
+    fn split(&mut self, segment: usize, point: &ExactPoint) -> Result<(), IntersectionError> {
+        // On a nondegenerate segment the point uniquely identifies t.
+        if self
+            .points
+            .get(point)
+            .is_some_and(|id| self.chains[segment].contains(id))
+        {
+            return Ok(());
+        }
+        self.remaining = self
+            .remaining
+            .checked_sub(self.copies[segment])
+            .ok_or(IntersectionError::BudgetExceeded)?;
+        let id = self.intern(point)?;
+        self.chains[segment].insert(id);
+        Ok(())
+    }
+}
+
+// Include the opposite of each ray. Their positions in the cyclic order
+// distinguish turns smaller than a half-turn from larger ones, and expose
+// any straight continuation that bent during rounding.
+struct Ray {
+    x: ExactRat,
+    y: ExactRat,
+    exact_lower: bool,
+    rounded_lower: bool,
+    point: DVec2,
+    sign: i8,
+}
+impl Ray {
+    fn rounded_order(&self, other: &Self, origin: DVec2) -> Ordering {
+        self.rounded_lower.cmp(&other.rounded_lower).then_with(|| {
+            let turn = crate::math::orient_sign(origin, self.point, other.point);
+            0.cmp(&(turn * self.sign * other.sign))
+        })
+    }
+    fn exact_order(&self, other: &Self, limit: usize) -> Result<Ordering, IntersectionError> {
+        if self.exact_lower != other.exact_lower {
+            return Ok(self.exact_lower.cmp(&other.exact_lower));
+        }
+        let turn = cross(&self.x, &self.y, &other.x, &other.y, limit)?.sign();
+        Ok(0.cmp(&(turn * self.sign * other.sign)))
+    }
+}
+
+fn verify_fans(
+    points: &[ExactPoint],
+    vertices: &[[f64; 2]],
+    edges: &BTreeSet<[u32; 2]>,
+    limit: usize,
+) -> Result<(), IntersectionError> {
+    let mut fans = vec![Vec::new(); points.len()];
+    for &[a, b] in edges {
+        fans[a as usize].push(b as usize);
+        fans[b as usize].push(a as usize);
+    }
+    for (i, neighbors) in fans.iter().enumerate().filter(|(_, v)| v.len() >= 2) {
+        let o = &points[i];
+        let origin = DVec2::from_array(vertices[i]);
+        let mut rays = Vec::with_capacity(neighbors.len() * 2);
+        for &j in neighbors {
+            let x = points[j].x.sub(&o.x, limit)?;
+            let y = points[j].y.sub(&o.y, limit)?;
+            let exact_lower = y.sign() < 0 || (y.sign() == 0 && x.sign() < 0);
+            let point = DVec2::from_array(vertices[j]);
+            if point == origin {
+                return Err(IntersectionError::PrecisionLoss);
+            }
+            let rounded_lower = point.y < origin.y || (point.y == origin.y && point.x < origin.x);
+            rays.push(Ray {
+                x: x.clone(),
+                y: y.clone(),
+                exact_lower,
+                rounded_lower,
+                point,
+                sign: 1,
+            });
+            rays.push(Ray {
+                x,
+                y,
+                exact_lower: !exact_lower,
+                rounded_lower: !rounded_lower,
+                point,
+                sign: -1,
+            });
+        }
+        // The rounded cycle must be an exact CCW cycle with one wrap at
+        // the positive X axis. Checking neighbors avoids a quadratic number
+        // of rational determinants at a high-degree intersection.
+        rays.sort_unstable_by(|a, b| a.rounded_order(b, origin));
+        let mut wraps = 0;
+        for (a, b) in rays.iter().zip(rays.iter().cycle().skip(1)) {
+            let order = a.exact_order(b, limit)?;
+            let same = a.rounded_order(b, origin).is_eq();
+            if same != order.is_eq() || (same && a.sign == b.sign) {
+                return Err(IntersectionError::PrecisionLoss);
+            }
+            wraps += usize::from(order.is_gt());
+        }
+        if wraps != 1 {
+            return Err(IntersectionError::PrecisionLoss);
+        }
+    }
+    Ok(())
+}
+
 /// Split finite 2D segments at all exact intersections, touches and collinear overlaps.
 pub fn split_segments_2d(
     segments: &[[[f64; 2]; 2]],
@@ -186,9 +314,21 @@ pub fn split_segments_2d(
     }
     let limit = limits.max_limbs;
     let (zero, one) = zero_one(limit)?;
-    let mut clean = Vec::with_capacity(segments.len());
-    let mut boxes = Vec::with_capacity(segments.len());
-    let mut exact = Vec::with_capacity(segments.len());
+    let mut splits = Splits {
+        limits,
+        points: BTreeMap::new(),
+        chains: Vec::new(),
+        copies: Vec::new(),
+        remaining: limits
+            .max_subdivisions
+            .checked_sub(segments.len())
+            .ok_or(IntersectionError::BudgetExceeded)?,
+    };
+    let mut unique = BTreeMap::new();
+    let mut inputs = Vec::with_capacity(segments.len());
+    let mut clean = Vec::new();
+    let mut boxes = Vec::new();
+    let mut exact = Vec::new();
     for &seg in segments {
         let a = [canonicalize_f64(seg[0][0]), canonicalize_f64(seg[0][1])];
         let b = [canonicalize_f64(seg[1][0]), canonicalize_f64(seg[1][1])];
@@ -200,24 +340,32 @@ pub fn split_segments_2d(
         {
             return Err(IntersectionError::InvalidSegment);
         }
+        let reverse = b < a;
+        let [a, b] = if reverse { [b, a] } else { [a, b] };
+        let id = *unique
+            .entry([f64_key(a), f64_key(b)])
+            .or_insert(clean.len());
+        inputs.push((id, reverse));
+        if id < clean.len() {
+            splits.copies[id] += 1;
+            continue;
+        }
+        let ea = rat_point(a, limit)?;
+        let eb = rat_point(b, limit)?;
+        let ends = [splits.intern(&ea)?, splits.intern(&eb)?];
+        splits.chains.push(BTreeSet::from(ends));
+        splits.copies.push(1);
         clean.push([a, b]);
         boxes.push(Aabb {
             min: [a[0].min(b[0]), a[1].min(b[1])],
             max: [a[0].max(b[0]), a[1].max(b[1])],
         });
-        let ea = rat_point(a, limit)?;
-        let eb = rat_point(b, limit)?;
         let dx = eb.x.sub(&ea.x, limit)?;
         let dy = eb.y.sub(&ea.y, limit)?;
         exact.push((ea, eb, dx, dy));
     }
 
     let bvh = Bvh::try_build(&boxes).map_err(|_| IntersectionError::InvalidSegment)?;
-    let mut splits: Vec<Vec<(ExactRat, ExactPoint)>> = exact
-        .iter()
-        .map(|(a, b, _, _)| vec![(zero.clone(), a.clone()), (one.clone(), b.clone())])
-        .collect();
-
     let mut pairs = Vec::new();
     for (i, b) in boxes.iter().enumerate() {
         pairs.clear();
@@ -239,8 +387,8 @@ pub fn split_segments_2d(
                 let u = cross(&qx, &qy, d1x, d1y, limit)?.div(&denom, limit)?;
                 if in_unit(&t, &zero, &one, limit)? && in_unit(&u, &zero, &one, limit)? {
                     let pt = eval_point(a1, d1x, d1y, &t, limit)?;
-                    splits[i].push((t, pt.clone()));
-                    splits[j].push((u, pt));
+                    splits.split(i, &pt)?;
+                    splits.split(j, &pt)?;
                 }
             } else if cross(&qx, &qy, d1x, d1y, limit)?.sign() == 0 {
                 // Collinear: project endpoints of j onto i and vice versa.
@@ -252,7 +400,7 @@ pub fn split_segments_2d(
                         p.y.sub(&a1.y, limit)?.div(d1y, limit)?
                     };
                     if in_unit(&t, &zero, &one, limit)? {
-                        splits[i].push((t, p.clone()));
+                        splits.split(i, p)?;
                     }
                 }
                 let use_x_j = d2x.sign() != 0;
@@ -263,32 +411,29 @@ pub fn split_segments_2d(
                         p.y.sub(&a2.y, limit)?.div(d2y, limit)?
                     };
                     if in_unit(&u, &zero, &one, limit)? {
-                        splits[j].push((u, p.clone()));
+                        splits.split(j, p)?;
                     }
                 }
             }
         }
     }
 
-    // Collect and sort all unique exact points deterministically.
-    let mut all_points: Vec<ExactPoint> = splits
-        .iter()
-        .flat_map(|list| list.iter().map(|(_, p)| p.clone()))
-        .collect();
-    let mut cmp_err: Option<IntersectionError> = None;
-    all_points.sort_by(|a, b| match cmp_point(a, b, limit) {
-        Ok(ord) => ord,
-        Err(e) => {
-            cmp_err = Some(e);
+    let mut indexed: Vec<_> = splits.points.into_iter().collect();
+    let mut cmp_err = None;
+    indexed.sort_unstable_by(|(a, _), (b, _)| {
+        cmp_point(a, b, limit).unwrap_or_else(|err| {
+            cmp_err = Some(err);
             Ordering::Equal
-        }
+        })
     });
     if let Some(err) = cmp_err {
         return Err(err);
     }
-    all_points.dedup();
-    if all_points.len() > limits.max_vertices {
-        return Err(IntersectionError::BudgetExceeded);
+    let mut ids = vec![0; indexed.len()];
+    let mut all_points = Vec::with_capacity(indexed.len());
+    for (point, old) in indexed {
+        ids[old] = all_points.len() as u32;
+        all_points.push(point);
     }
 
     // Round each exact point once to binary64 and verify no two distinct exact points collapse.
@@ -307,49 +452,12 @@ pub fn split_segments_2d(
         vertices.push(coords);
     }
 
-    let lookup = |pt: &ExactPoint| -> Result<u32, IntersectionError> {
-        let mut lo = 0usize;
-        let mut hi = all_points.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match cmp_point(&all_points[mid], pt, limit)? {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Ok(mid as u32),
-            }
-        }
-        Err(IntersectionError::PrecisionLoss)
-    };
-
-    let mut out_segments = Vec::with_capacity(segments.len());
-    let mut total_subdivisions = 0usize;
-    let mut atomic_edges: BTreeSet<[u32; 2]> = BTreeSet::new();
-    for (seg_idx, list) in splits.into_iter().enumerate() {
-        let mut ordered = list;
-        ordered.sort_by(|a, b| match a.0.compare(&b.0, limit) {
-            Ok(ord) => ord,
-            Err(e) => {
-                cmp_err = Some(e.into());
-                Ordering::Equal
-            }
-        });
-        if let Some(err) = cmp_err {
-            return Err(err);
-        }
-        let mut chain = Vec::with_capacity(ordered.len());
-        for (_, pt) in ordered {
-            let id = lookup(&pt)?;
-            if chain.last().copied() != Some(id) {
-                chain.push(id);
-            }
-        }
-        if chain.len() < 2 {
-            return Err(IntersectionError::PrecisionLoss);
-        }
-        total_subdivisions = total_subdivisions.saturating_add(chain.len() - 1);
-        if total_subdivisions > limits.max_subdivisions {
-            return Err(IntersectionError::BudgetExceeded);
-        }
+    let mut chains = Vec::with_capacity(clean.len());
+    let mut atomic_edges = BTreeSet::new();
+    for (seg_idx, list) in splits.chains.into_iter().enumerate() {
+        // Canonical segments increase in exact lexicographic vertex order.
+        let mut chain: Vec<_> = list.into_iter().map(|id| ids[id]).collect();
+        chain.sort_unstable();
         // Verify monotonic ordering along parent segment's dominant axis in f64.
         let [sa, sb] = clean[seg_idx];
         let axis = usize::from((sb[1] - sa[1]).abs() > (sb[0] - sa[0]).abs());
@@ -361,15 +469,11 @@ pub fn split_segments_2d(
             if (dir > 0.0 && step <= 0.0) || (dir < 0.0 && step >= 0.0) {
                 return Err(IntersectionError::PrecisionLoss);
             }
-            let key = if edge[0] < edge[1] {
-                [edge[0], edge[1]]
-            } else {
-                [edge[1], edge[0]]
-            };
-            atomic_edges.insert(key);
+            atomic_edges.insert([edge[0], edge[1]]);
         }
-        out_segments.push(chain);
+        chains.push(chain);
     }
+    verify_fans(&all_points, &vertices, &atomic_edges, limit)?;
 
     // Verify no rounding-induced crossings between distinct atomic edges.
     let edge_list: Vec<[u32; 2]> = atomic_edges.into_iter().collect();
@@ -407,13 +511,66 @@ pub fn split_segments_2d(
 
     Ok(SegmentArrangement {
         vertices,
-        segments: out_segments,
+        segments: inputs
+            .into_iter()
+            .map(|(i, reverse)| {
+                let mut chain = chains[i].clone();
+                if reverse {
+                    chain.reverse();
+                }
+                chain
+            })
+            .collect(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_intersection_must_preserve_cyclic_order() {
+        let o = (1u64 << 52) as f64 + 32.;
+        let p = |x, y| [o + x, o + y];
+        let input = [[p(1., 0.), p(-2., 2.)], [p(3., -1.), p(-10., 6.)]];
+        assert_eq!(
+            split_segments_2d(&input, IntersectionLimits::default()),
+            Err(IntersectionError::PrecisionLoss)
+        );
+    }
+
+    #[test]
+    fn duplicate_segments_share_exact_work_and_keep_input_direction() {
+        let mut input = vec![[[0., 0.], [3., 0.]]; 2000];
+        input[1].reverse();
+        let mut limits = IntersectionLimits {
+            max_vertices: 2,
+            max_subdivisions: 2000,
+            ..Default::default()
+        };
+        let out = split_segments_2d(&input, limits).unwrap();
+        assert_eq!(out.segments.len(), 2000);
+        assert_eq!(out.segments[0], [0, 1]);
+        assert_eq!(out.segments[1], [1, 0]);
+        input.push([[1., 0.], [2., 0.]]);
+        limits.max_vertices = 4;
+        limits.max_subdivisions = 6000;
+        assert_eq!(
+            split_segments_2d(&input, limits),
+            Err(IntersectionError::BudgetExceeded)
+        );
+        limits.max_subdivisions = 6001;
+        limits.max_vertices = 3;
+        assert_eq!(
+            split_segments_2d(&input, limits),
+            Err(IntersectionError::BudgetExceeded)
+        );
+        limits.max_vertices = 4;
+        assert_eq!(
+            split_segments_2d(&input, limits).unwrap().segments[1],
+            [3, 2, 1, 0]
+        );
+    }
 
     #[test]
     fn splits_proper_crossing_t_junction_and_collinear_overlap() {

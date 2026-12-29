@@ -55,7 +55,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             let face = tile.index(key);
             let (weight, e) = area_weight(
                 tile.points(face).map(V::plane),
-                tile.triangle_areas()[face as usize],
+                tile.triangle_areas()[face as usize] * 2.,
             );
             if e > exponent {
                 if chosen.is_some() {

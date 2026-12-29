@@ -936,3 +936,6 @@ fn bounds_stream_custom_faces_in_order_across_multiple_batches() {
     assert!(flow.is_continue());
     assert!(ids.into_iter().eq(0..70));
 }
+
+#[cfg(feature = "3d")]
+mod spatial_regressions;

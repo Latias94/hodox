@@ -100,20 +100,43 @@ impl<V: SurfacePoint> NavWorld<V> {
         edits: BTreeMap<ObstacleId, Option<DynamicObstacle<V>>>,
     ) -> Result<NavPublication, TransactionError> {
         let gate = self.root.provisional.as_ref().unwrap();
-        let apply = |root: &Arc<NavSnapshot<V>>| {
+        let survives = |island| {
+            island == IslandId(0)
+                || gate.prior.islands.get(&island).is_some_and(|a| {
+                    gate.after
+                        .islands
+                        .get(&island)
+                        .is_some_and(|b| a.incarnation == b.incarnation)
+                })
+        };
+        let apply = |root: &Arc<NavSnapshot<V>>, candidate: bool| {
             let mut branch = self.branch(root.clone());
             let mut tx = branch.begin_transaction_at(tick);
             for (&id, edit) in &edits {
                 match edit {
-                    Some(o) => tx.upsert_obstacle(id, o.clone()),
-                    None => tx.remove_obstacle(id),
+                    Some(o) if !candidate || survives(o.island) => {
+                        tx.upsert_obstacle(id, o.clone())
+                    }
+                    // A move to a retired occupant still vacates a surviving source.
+                    _ if !candidate
+                        || gate.prior.obstacles.get(&id).is_some_and(|old| {
+                            survives(old.island)
+                                && root
+                                    .obstacles
+                                    .get(&id)
+                                    .is_some_and(|o| o.island == old.island)
+                        }) =>
+                    {
+                        tx.remove_obstacle(id)
+                    }
+                    _ => {}
                 }
             }
             let result = branch.commit(tx)?;
             Ok::<_, TransactionError>((branch.root, result))
         };
-        let (prior, result) = apply(&gate.prior)?;
-        let (after, _) = apply(&gate.after)?;
+        let (prior, result) = apply(&gate.prior, false)?;
+        let (after, _) = apply(&gate.after, true)?;
         if !Arc::ptr_eq(&gate.prior, &prior) || !Arc::ptr_eq(&gate.after, &after) {
             let topology = if gate.after.topology != gate.prior.topology
                 || after.topology != gate.after.topology && prior.topology == gate.prior.topology

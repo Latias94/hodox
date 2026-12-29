@@ -168,23 +168,63 @@ pub(super) enum Arrival {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct StateKey(pub SurfaceKey, pub Arrival);
+// Non-overlapping expansion. Compare the signed residual even when both
+// leading words round to the same binary64 value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd)]
+pub(super) struct CompensatedCost {
+    hi: f64,
+    lo: f64,
+}
+impl CompensatedCost {
+    fn two_sum(a: f64, b: f64) -> Self {
+        let hi = a + b;
+        let v = hi - a;
+        let lo = (a - (hi - v)) + (b - v);
+        Self { hi, lo }
+    }
+    pub fn add(self, edge: f64) -> Self {
+        let sum = Self::two_sum(self.hi, edge);
+        let tail = Self::two_sum(self.lo, sum.lo);
+        let normalized = Self::two_sum(sum.hi, tail.hi);
+        Self::two_sum(normalized.hi, normalized.lo + tail.lo)
+    }
+    pub fn value(self) -> f64 {
+        crate::math::canonicalize_f64(self.hi + self.lo)
+    }
+    pub fn needs_dijkstra(self) -> bool {
+        self.hi >= 1e30
+    }
+    fn estimate(self, h: f64) -> Self {
+        // Do not let the heuristic outrun increments lost even in the residual.
+        let residual = self.lo.abs();
+        if self.needs_dijkstra() || h <= residual.next_up() - residual {
+            return self;
+        }
+        let estimate = self.add(h);
+        if estimate.hi.is_finite() {
+            estimate
+        } else {
+            self
+        }
+    }
+}
 #[derive(Debug, Clone, Copy)]
 pub(super) struct State {
     pub key: StateKey,
     pub point: DVec3,
-    pub g: f64,
+    pub g: CompensatedCost,
     pub parent: Option<usize>,
-    f: f64,
+    f: CompensatedCost,
     slot: Option<usize>,
 }
 impl State {
-    fn priority(self) -> (u64, u64, Option<usize>, StateKey) {
+    fn priority(self) -> (CompensatedCost, CompensatedCost, Option<usize>, StateKey) {
         // Settle every equal-cost nonterminal first, including zero-length hops.
         let goal = match self.key.1 {
             Arrival::Goal(i) => Some(i),
             _ => None,
         };
-        (self.f.to_bits(), self.g.to_bits(), goal, self.key)
+        (self.f, self.g, goal, self.key)
     }
 }
 /// Indexed min-heap. Decrease-key needs no duplicate entries or spare slots.
@@ -212,12 +252,12 @@ impl Frontier {
         &mut self,
         key: StateKey,
         point: DVec3,
-        g: f64,
+        g: CompensatedCost,
         h: f64,
         parent: Option<usize>,
     ) -> Result<(), SearchOutcome> {
         // An unrepresentable path cost cannot prove disconnection.
-        if !g.is_finite() {
+        if !g.value().is_finite() {
             return Err(SearchOutcome::Unknown);
         }
         let (index, slot) = match self.index.probe(key, |i| self.states[i].key) {
@@ -246,13 +286,18 @@ impl Frontier {
             point,
             g,
             parent,
-            f: g + h,
+            f: g.estimate(h),
             slot: Some(i),
         };
         if index == self.states.len() {
             self.states.push(state);
         } else {
-            self.states[index] = state;
+            let old = core::mem::replace(&mut self.states[index], state);
+            // A cheaper arrival can re-enable the heuristic, raising f.
+            if slot.is_some() && state.f > old.f {
+                self.sift_down(i);
+                return Ok(());
+            }
         }
         while i != 0 {
             let p = (i - 1) / 2;
@@ -273,7 +318,10 @@ impl Frontier {
         if let Some(&root) = self.heap.first() {
             self.states[root].slot = Some(0);
         }
-        let mut i = 0;
+        self.sift_down(0);
+        Some(index)
+    }
+    fn sift_down(&mut self, mut i: usize) {
         while 2 * i + 1 < self.heap.len() {
             let mut child = 2 * i + 1;
             if child + 1 < self.heap.len() && self.less(child + 1, child) {
@@ -285,6 +333,22 @@ impl Frontier {
             self.swap(child, i);
             i = child;
         }
-        Some(index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn residual_breaks_rounded_ties_and_disables_unreliable_estimates() {
+        let _guard = crate::prelude::DeterministicFpGuard::enter();
+        let g = CompensatedCost::default().add((1_u64 << 53) as f64);
+        let next = g.add(1.);
+        assert_eq!(g.value(), next.value());
+        assert!(g < next && next < next.add(1.));
+        assert_eq!(next.estimate(f64::EPSILON), next);
+        let huge = g.add(1e31);
+        assert_eq!(huge.estimate(1e30), huge);
     }
 }

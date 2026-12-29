@@ -86,6 +86,14 @@ pub struct PathCorridor {
     pub(super) goal: DVec3,
 }
 impl PathCorridor {
+    /// Ensure capacity for the complete route and its distinct tile products.
+    /// Existing visits and larger reservations are retained.
+    pub fn reserve_for(&mut self, max_visits: usize, max_products: usize) {
+        self.visits
+            .reserve(max_visits.saturating_sub(self.visits.len()));
+        self.products
+            .reserve(max_products.saturating_sub(self.products.len()));
+    }
     /// Whether no visits remain.
     pub fn is_empty(&self) -> bool {
         self.visits.is_empty()
@@ -110,11 +118,18 @@ impl PathCorridor {
         &mut self,
         lookup: impl Fn(TileKey) -> (TileEpoch, [u8; 32]),
     ) -> Result<(), SearchOutcome> {
+        // A host may reserve only distinct products. In that case avoid
+        // writing a temporary product per run before deduplicating revisits.
+        let compact = self.products.capacity() < self.visits.len();
         for (last, v) in self.visits.iter().enumerate() {
             let coord = v.key.tile_key();
             if let Some(prev) = self.products.last_mut()
                 && prev.coord == coord
             {
+                prev.last = last;
+                continue;
+            }
+            if compact && let Some(prev) = self.products.iter_mut().find(|p| p.coord == coord) {
                 prev.last = last;
                 continue;
             }
@@ -378,6 +393,8 @@ pub enum CorridorMoveOutcome {
     Valid,
     /// A reverse walk back to the continuous prefix was inserted.
     Spliced,
+    /// Movement succeeded and the retained route was repriced. Replanning may improve it.
+    CostChanged,
     /// Admission failed or the walk would bypass a pending traversal.
     Blocked,
     /// The walk or a geometry dependency no longer matches.
@@ -488,13 +505,43 @@ impl PathCorridor {
         view: &NavView<V>,
         filter: impl core::borrow::Borrow<NavQueryFilter>,
     ) -> Result<Self, CorridorStatus> {
-        use CorridorStatus::*;
+        let mut route = Self::default();
+        route.reserve_for(state.visits.len(), state.visits.len());
+        match route.rebind_into(state, view, filter) {
+            CorridorStatus::Valid => Ok(route),
+            status => Err(status),
+        }
+    }
+    /// Replace this route from a logical save, reusing both reservations.
+    /// Failure leaves an empty corridor with its storage intact.
+    pub fn rebind_into<V: SurfacePoint>(
+        &mut self,
+        state: &CorridorState,
+        view: &NavView<V>,
+        filter: impl core::borrow::Borrow<NavQueryFilter>,
+    ) -> CorridorStatus {
+        self.visits.clear();
+        self.products.clear();
+        self.goal = state.goal;
         let f = filter.borrow();
-        let mut route = Self {
-            visits: Vec::with_capacity(state.visits.len()),
-            products: Vec::with_capacity(state.visits.len()),
-            goal: state.goal,
+        let status = match self.restore_visits(state, view, f) {
+            Ok(()) => self.revalidate(view, f),
+            Err(status) => status,
         };
+        if status != CorridorStatus::Valid {
+            self.visits.clear();
+            self.products.clear();
+            self.goal = DVec3::ZERO;
+        }
+        status
+    }
+    fn restore_visits<V: SurfacePoint>(
+        &mut self,
+        state: &CorridorState,
+        view: &NavView<V>,
+        f: &NavQueryFilter,
+    ) -> Result<(), CorridorStatus> {
+        use CorridorStatus::*;
         for record in &state.visits {
             let key = record.surface;
             let face = view.resolve_surface(key).ok_or(TopologyChanged)?;
@@ -504,7 +551,7 @@ impl PathCorridor {
             if face.masked || face.tile.profile() != f.profile || !f.areas.contains(face.area) {
                 return Err(Blocked);
             }
-            let visit = match (route.current_tail(), record.entry) {
+            let visit = match (self.current_tail(), record.entry) {
                 (None, CorridorEntry::Start(p)) => {
                     let v = view
                         .corridor_start(
@@ -558,9 +605,9 @@ impl PathCorridor {
             if (visit.area, visit.rate) != (record.area, record.rate) {
                 return Err(CostChanged);
             }
-            route.visits.push(visit);
+            self.visits.push(visit);
         }
-        let key = route.current_tail().ok_or(TopologyChanged)?;
+        let key = self.current_tail().ok_or(TopologyChanged)?;
         let goal = view
             .corridor_start(
                 SurfaceLocation {
@@ -574,16 +621,17 @@ impl PathCorridor {
         if goal.entry != state.goal {
             return Err(TopologyChanged);
         }
-        route.reindex(view);
-        match route.revalidate(view, f) {
-            Valid => Ok(route),
-            status => Err(status),
+        if self.try_reindex(view).is_err() {
+            // The caller reserved fewer slots than there are distinct products.
+            self.reserve_for(self.len(), self.len());
+            self.try_reindex(view).expect("one slot per visit");
         }
+        Ok(())
     }
     fn current_tail(&self) -> Option<SurfaceKey> {
         self.visits.last().map(|v| v.key)
     }
-    fn reindex<V: SurfacePoint>(&mut self, view: &NavView<V>) {
+    fn try_reindex<V: SurfacePoint>(&mut self, view: &NavView<V>) -> Result<(), SearchOutcome> {
         self.products.clear();
         self.index_products(|key| {
             (
@@ -591,7 +639,6 @@ impl PathCorridor {
                 *view.regional_graph().product(key).unwrap(),
             )
         })
-        .expect("capacity checked before splice");
     }
     /// Incorporate visits from [`NavQuery::move_along_surface`]. Only the
     /// continuous prefix before the first pending link can be consumed.
@@ -605,7 +652,8 @@ impl PathCorridor {
     ) -> CorridorMoveOutcome {
         use CorridorMoveOutcome::*;
         let f = filter.borrow();
-        match self.revalidate(view, f) {
+        let status = self.revalidate(view, f);
+        match status {
             CorridorStatus::Blocked => return Blocked,
             CorridorStatus::TopologyChanged => return Invalidated,
             _ => {}
@@ -676,8 +724,28 @@ impl PathCorridor {
         };
         let extra = backtrack().count();
         let len = self.len() - skip + extra;
-        if extra > 0 && (len > self.visits.capacity() || len > self.products.capacity()) {
+        if len > self.visits.capacity() {
             return ScratchTooSmall;
+        }
+        if extra > 0 && len > self.products.capacity() {
+            let retained = self.products.iter().filter(|p| p.last >= skip).count();
+            let mut count = retained;
+            for (i, j) in backtrack().enumerate() {
+                let key = visited[j].surface.tile_key();
+                if !self
+                    .products
+                    .iter()
+                    .any(|p| p.coord == key && p.last >= skip)
+                    && !backtrack()
+                        .take(i)
+                        .any(|k| visited[k].surface.tile_key() == key)
+                {
+                    count += 1;
+                }
+            }
+            if count > self.products.capacity() {
+                return ScratchTooSmall;
+            }
         }
         self.advance_to_visit(skip);
         if extra > 0 {
@@ -689,7 +757,23 @@ impl PathCorridor {
         }
         self.visits[0] = start;
         if extra > 0 {
-            self.reindex(view);
+            self.try_reindex(view)
+                .expect("capacity checked before splice");
+        }
+        if status == CorridorStatus::CostChanged {
+            for visit in &mut self.visits[extra + 1..] {
+                if let Some(Crossing::Link { crossing, .. }) = visit.crossing {
+                    *visit = view.link_visit(crossing, f).expect("validated link");
+                } else {
+                    let face = view.resolve_surface(visit.key).expect("validated suffix");
+                    visit.area = face.area;
+                    visit.rate = f.effective_cost(face.area, face.tile.cooked_costs());
+                    if let Some(edge) = visit.via {
+                        visit.via = view.regional_graph().portals().get(&edge.id).copied();
+                    }
+                }
+            }
+            return CostChanged;
         }
         if extra == 0 { Valid } else { Spliced }
     }

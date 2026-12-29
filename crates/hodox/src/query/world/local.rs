@@ -51,7 +51,19 @@ struct Ball<'a, V> {
 fn charge(budget: &mut QueryBudget) -> Result<(), LocalQueryOutcome> {
     budget.charge().map_err(|_| BudgetExhausted)
 }
+fn on_segment(p: DVec3, [a, b]: [DVec3; 2]) -> bool {
+    if p.min(a.min(b)) != a.min(b) || p.max(a.max(b)) != a.max(b) {
+        return false;
+    }
+    [(0, 1), (0, 2), (1, 2)].into_iter().all(|(i, j)| {
+        let [a, b, p] = [a, b, p].map(|v| verim::DVec2::new(v.to_array()[i], v.to_array()[j]));
+        crate::math::orient(a, b, p) == 0.
+    })
+}
 fn closest(p: DVec3, [a, b]: [DVec3; 2]) -> DVec3 {
+    if on_segment(p, [a, b]) {
+        return p;
+    }
     interpolate(a, b, project_segment(p, a, b).clamp(0., 1.))
 }
 impl<'a, V: SurfacePoint> Ball<'a, V> {
@@ -78,6 +90,9 @@ impl<'a, V: SurfacePoint> Ball<'a, V> {
         let p = self.start.point.xyz();
         if outgoing == incoming {
             return (closest(p, outgoing) - p).length() <= self.radius;
+        }
+        if on_segment(p, outgoing) && on_segment(p, incoming) {
+            return true;
         }
         let [a, b] = outgoing;
         let [c, d] = incoming;
@@ -171,7 +186,7 @@ impl<'a, V: SurfacePoint> Ball<'a, V> {
                 for i in 2..n {
                     let tri = [poly[0], poly[i - 1], poly[i]].map(|v| V::from_xyz(v).plane());
                     let [a, b, c] = tri;
-                    let area = crate::math::orient(a, b, c).abs() * 0.5;
+                    let area = crate::math::orient(a, b, c).abs();
                     if area == 0. {
                         continue;
                     }
@@ -228,6 +243,13 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             let tile = &ball.root.tiles[&key.tile_key()];
             let i = tile.index(key);
             let tri = tile.points(i).map(V::xyz);
+            if (0..3).any(|i| on_segment(p, [tri[i], tri[(i + 1) % 3]])) {
+                return if visitor(key, 0.).is_break() {
+                    Err(Stopped)
+                } else {
+                    Ok(())
+                };
+            }
             let q = projection::closest(
                 p,
                 tri,

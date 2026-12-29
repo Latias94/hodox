@@ -45,7 +45,8 @@ pub fn orient2d_i128(a: [i64; 2], b: [i64; 2], c: [i64; 2]) -> Option<i128> {
 mod orientation;
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub(crate) use orientation::{
-    area_weight, compare_intersection_parameter, determinant_pair, orient, plane_side, scaled,
+    area_weight, collinear_interval, compare_intersection_parameter, determinant_pair, orient,
+    plane_side, scaled,
 };
 pub use orientation::{normal_cofactors, orient_2d, orient_sign};
 #[cfg(any(feature = "2d", feature = "3d"))]

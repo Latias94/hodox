@@ -341,6 +341,8 @@ impl<V> LogicalTile<V> {
 pub struct DirtyWork<V> {
     /// Coupled publication and dependency revision.
     pub group: CoupledGroupId,
+    /// Failed attempts for this input revision. Lower counts are served first.
+    pub deferral_count: u64,
     /// Original scheduling age of this unserved item.
     pub first_enqueued_tick: u64,
     /// Private replacement awaiting other members.
