@@ -422,3 +422,83 @@ fn scratch_checks_full_slice_lengths_before_solving_and_can_grow_for_retry() {
         assert!(batch.can_fit(4, 2, 2));
     }
 }
+
+#[test]
+fn common_velocity_does_not_hide_passive_or_reciprocal_separation() {
+    let _guard = DeterministicFpGuard::enter();
+    let speed = 2.0_f32.powi(54);
+    let velocity = Vec2::X * speed;
+    let owner = AvoidAgentInput::new(AvoidAgentId(1), Vec2::ZERO, 0.5, speed, 1.0)
+        .velocity(velocity)
+        .preferred_velocity(velocity);
+    let mut scratch = AvoidScratch::with_capacity(1, 1, 0);
+    for sign in [1.0, -1.0] {
+        let position = Vec2::X * (sign * 0.5);
+        let obstacle = PassiveObstacle::new(position, 0.5).velocity(velocity);
+        let peer =
+            AvoidNeighbor::new(AvoidAgentId(2), position, 0.5, speed, 1.0).velocity(velocity);
+        for (neighbors, obstacles, required) in [
+            (&[][..], &[obstacle][..], 0.5),
+            (&[peer][..], &[][..], 0.25),
+            (&[peer.avoidance_mask(0)][..], &[][..], 0.5),
+        ] {
+            let result =
+                solve_orca_agent(&owner, neighbors, obstacles, &[], 1.0, &mut scratch).unwrap();
+            if sign > 0.0 {
+                let AvoidOutcome::Feasible(v) = result else {
+                    panic!("{result:?}")
+                };
+                assert!(f64::from(speed) - f64::from(v.x) >= required);
+            } else {
+                // Separating to the right would exceed the speed limit.
+                assert_eq!(
+                    result,
+                    AvoidOutcome::Infeasible {
+                        fallback: velocity,
+                        violation: required as f32
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn speed_disc_rejects_a_positive_square_below_half_a_binary64_ulp() {
+    let tiny = f32::from_bits((127 - 27) << 23);
+    let inward = 1.0_f32.next_down();
+    for (preferred, expected) in [
+        (Vec2::new(1.0, tiny), Vec2::new(inward, tiny)),
+        (Vec2::new(tiny, -1.0), Vec2::new(tiny, -inward)),
+    ] {
+        let owner = OWNER.preferred_velocity(preferred).speed_limit(1.0);
+        assert_eq!(DVec2::from(preferred).length_squared(), 1.0);
+        assert_eq!(
+            parity(&[owner], &[], &[])[0],
+            AvoidOutcome::Feasible(expected)
+        );
+    }
+}
+
+#[test]
+fn inward_rounding_cannot_bypass_contact_constraints_or_restore_an_overspeed_neighbor() {
+    let tiny = f32::from_bits((127 - 27) << 23);
+    let preferred = Vec2::new(1.0, tiny);
+    let owner = OWNER.preferred_velocity(preferred).speed_limit(1.0);
+    // At contact these require vx >= 1 and vy >= 2^-27. Moving inward
+    // breaks contact clearance, and restoring vx would break the speed cap.
+    let obstacles = [
+        PassiveObstacle::new(-Vec2::X, 0.5).velocity(Vec2::X),
+        PassiveObstacle::new(-Vec2::Y, 0.5).velocity(Vec2::Y * tiny),
+    ];
+    let result = parity(&[owner], &obstacles, &[])[0];
+    let AvoidOutcome::Infeasible {
+        fallback,
+        violation,
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    assert_eq!(fallback, Vec2::new(1.0_f32.next_down(), tiny));
+    assert!(violation > 0.0);
+}

@@ -178,3 +178,62 @@ fn a_cliff_cannot_be_flattened_by_world_translation() {
     terrain.heights.fill(2.);
     assert_eq!(bake_heightfield_3d(&terrain).unwrap().triangles.len(), 2);
 }
+
+#[test]
+fn gentle_upward_ramp_uses_the_same_slope_test_for_both_winding_policies() {
+    let mut s = settings();
+    s.profile = AgentProfile::new(0.25, 1.75, 0.5, 1e-4).unwrap();
+    let rise = (6.0 * 1e-5_f64.tan()) as f32;
+    let [a, b, c, d] = [[0., 0., 0.], [6., rise, 0.], [6., rise, 6.], [0., 0., 6.]];
+    let ramp = RawSurface3d {
+        triangles: vec![[a, c, b], [a, d, c]],
+        areas: None,
+    };
+    for bake in [bake_trimesh_3d_to_bundle, bake_tiled_3d_to_bundle] {
+        s.face_sidedness = FaceSidedness::DoubleSided;
+        let expected = bake(&ramp, &s, grid(6.)).unwrap();
+        s.face_sidedness = FaceSidedness::UpwardOnly;
+        assert_eq!(bake(&ramp, &s, grid(6.)).unwrap(), expected);
+    }
+}
+
+fn check_touching_ceiling(ceiling_first: bool) {
+    let mut s = settings();
+    s.profile = AgentProfile::new(0.25, 1.75, 0., 1.).unwrap();
+    s.face_sidedness = FaceSidedness::UpwardOnly;
+    let lower = floor(0., 0., 0., 6.).map(|[a, b, c]| [a, c, b]);
+    let mut soup = RawSurface3d {
+        triangles: lower.to_vec(),
+        areas: None,
+    };
+    let bake = |source: &RawSurface3d| {
+        TiledBaker3d::from_soup(source, s.clone(), grid(6.))
+            .unwrap()
+            .bake_all()
+            .unwrap()
+            .compile()
+            .unwrap()
+    };
+    assert!(bake(&soup).is_some());
+    // Move the first X coordinate as well as reversing input order so the
+    // canonical raster order exercises both insertions of [0,1] and [1,2].
+    if ceiling_first {
+        soup.triangles = floor(-1., s.cell_height, -1., 8.)
+            .into_iter()
+            .chain(lower)
+            .collect();
+    } else {
+        soup.triangles.extend(floor(0., s.cell_height, 0., 6.));
+    }
+    assert!(bake(&soup).is_none());
+}
+
+#[test]
+fn touching_downward_ceiling_stays_blocked_when_inserted_first() {
+    check_touching_ceiling(true);
+}
+
+#[test]
+fn touching_downward_ceiling_stays_blocked_when_inserted_last() {
+    check_touching_ceiling(false);
+}

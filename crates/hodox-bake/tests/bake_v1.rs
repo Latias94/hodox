@@ -30,25 +30,6 @@ fn filter(profile: AgentProfile) -> NavQueryFilter {
 }
 #[cfg(any(feature = "2d", feature = "3d-rerecast"))]
 const WORK: QueryBudget = QueryBudget(2_000_000);
-#[cfg(any(feature = "2d", feature = "3d-rerecast"))]
-macro_rules! mount {
-    ($world:ty,$bundle:expr) => {{
-        let bundle = &$bundle;
-        let mut world = <$world>::default();
-        let mut tx = world.begin_transaction();
-        for (key, t) in &bundle.tiles {
-            tx.mount_tile(
-                key.coord,
-                std::sync::Arc::new(t.to_nav_tile(&bundle.profiles).unwrap()),
-            );
-        }
-        for s in bundle.seams.values() {
-            tx.register_seam(s.to_binding());
-        }
-        world.commit(tx).unwrap();
-        world
-    }};
-}
 // Clip the whole segment against the open interior, allowing boundary contact.
 #[cfg(any(feature = "2d", feature = "3d-rerecast"))]
 #[track_caller]
@@ -77,7 +58,7 @@ mod planar {
     mod oracle;
     mod stress;
     use super::*;
-    use hodox_cook::{CookedBundle2d, DVec2 as P, orient_2d};
+    use hodox_cook::{CookedBundle2d, DVec2 as P, mount_bundle_2d, orient_2d};
     use oracle::{checked_bundle, checked_grid, checked_surface};
     fn flood(mask: u16, start: usize) -> u16 {
         let mut seen = 1 << start;
@@ -128,7 +109,7 @@ mod planar {
                 expected
             );
             let bundle = raw.compile(grid(0.75)).unwrap();
-            let world = mount!(NavWorld2d, bundle);
+            let world = mount_bundle_2d(&bundle).unwrap();
             let view = world.view();
             assert_eq!(
                 view.tiles()
@@ -207,7 +188,7 @@ mod planar {
         assert_eq!(bytes, checked_bundle(&r, grid(3.)).encode().unwrap());
         let b = CookedBundle2d::decode(&bytes).unwrap();
         assert!(!b.seams.is_empty());
-        let world = mount!(NavWorld2d, b);
+        let world = mount_bundle_2d(&b).unwrap();
         let view = world.view();
         let q = view.query();
         let f = filter(r.profile);
@@ -284,7 +265,7 @@ mod planar {
         let mut r = room();
         r.domains.push(WalkableDomain2d::new(rect(16., 0., 2., 2.)));
         let b = checked_bundle(&r, grid(3.));
-        let world = mount!(NavWorld2d, b);
+        let world = mount_bundle_2d(&b).unwrap();
         assert_eq!(
             world.view().query().find_path(
                 P::new(1., 1.),
@@ -305,17 +286,8 @@ mod spatial {
     mod stress;
     mod volumes;
     use super::*;
-    use hodox_cook::{CookedBundle3d, DVec3 as P};
+    use hodox_cook::{CookedBundle3d, DVec3 as P, mount_bundle_3d};
 
-    // Keep the v1 spatial fixtures on the same corridor dependency iterator.
-    trait SpatialCorridor {
-        fn tiles(&self) -> impl Iterator<Item = (TileKey, identity::TileEpoch)> + '_;
-    }
-    impl SpatialCorridor for PathCorridor {
-        fn tiles(&self) -> impl Iterator<Item = (TileKey, identity::TileEpoch)> + '_ {
-            self.tile_keys()
-        }
-    }
     fn settings() -> Bake3dSettings {
         let mut s = Bake3dSettings {
             profile: AgentProfile::new(0.25, 1.75, 0.5, core::f64::consts::FRAC_PI_4).unwrap(),
@@ -370,7 +342,7 @@ mod spatial {
         assert_eq!(bytes, bake(&input, &s, grid(6.)).unwrap().encode().unwrap());
         let b = CookedBundle3d::decode(&bytes).unwrap();
         assert!(b.tiles.len() > 4 && !b.seams.is_empty());
-        let world = mount!(NavWorld3d, b);
+        let world = mount_bundle_3d(&b).unwrap();
         let view = world.view();
         let q = view.query();
         let low = P::new(7., 0., 8.);
@@ -387,7 +359,7 @@ mod spatial {
                 .is_none()
         );
         let out = route(&world, s.profile, low, high);
-        assert!(out.corridor.tiles().count() > 3);
+        assert!(out.corridor.tile_keys().count() > 3);
         let points: Vec<_> = out
             .steps
             .iter()
@@ -424,6 +396,26 @@ mod spatial {
         );
     }
     #[test]
+    fn mounted_corridor_reports_the_published_tile_epochs() {
+        let s = settings();
+        let floor = RawSurface3d {
+            triangles: vec![
+                [[0., 0., 0.], [12., 0., 6.], [12., 0., 0.]],
+                [[0., 0., 0.], [0., 0., 6.], [12., 0., 6.]],
+            ],
+            areas: None,
+        };
+        let bundle = bake_tiled_3d_to_bundle(&floor, &s, grid(6.)).unwrap();
+        let world = mount_bundle_3d(&bundle).unwrap();
+        let path = route(&world, s.profile, P::new(1., 0., 3.), P::new(11., 0., 3.));
+        let view = world.view();
+        assert_eq!(path.corridor.tile_keys().count(), 2);
+        for ((island, coord), epoch) in path.corridor.tile_keys() {
+            assert_eq!(view.tile_on_island(island, coord).unwrap().epoch(), epoch);
+        }
+    }
+
+    #[test]
     fn standalone_overhanging_bridge() {
         qualify(bake_trimesh_3d_to_bundle)
     }
@@ -459,7 +451,7 @@ mod spatial {
         assert!(raw.triangles.len() < 240);
         assert!(raw.areas.iter().all(|a| *a == area(4)));
         let b = bake_heightfield_3d_to_bundle(&h, grid(4.)).unwrap();
-        let world = mount!(NavWorld3d, b);
+        let world = mount_bundle_3d(&b).unwrap();
         let out = route(&world, profile, P::new(2., 0., 1.), P::new(10., 3., 1.));
         assert!(
             out.steps
@@ -495,7 +487,7 @@ mod spatial {
             let s = Bake3dSettings::default();
             let b = bake_tiled_3d_to_bundle(&input, &s, g)
                 .unwrap_or_else(|e| panic!("{tile_size}: {e:?}"));
-            let world = mount!(NavWorld3d, b);
+            let world = mount_bundle_3d(&b).unwrap();
             let view = world.view();
             assert_eq!(
                 view.query().find_path(
@@ -525,7 +517,7 @@ mod spatial {
         s.detail_sample_dist = 0.;
         for bake in [bake_trimesh_3d_to_bundle, bake_tiled_3d_to_bundle] {
             let b = bake(&stairs, &s, grid(4.)).unwrap();
-            let world = mount!(NavWorld3d, b);
+            let world = mount_bundle_3d(&b).unwrap();
             let start = P::new(1., 0., 2.);
             let end = P::new(15., 1.75, 2.);
             let out = route(&world, s.profile, start, end);
@@ -535,7 +527,7 @@ mod spatial {
             let mut missing = stairs.clone();
             missing.triangles.drain(6..10);
             let b = bake(&missing, &s, grid(4.)).unwrap();
-            let world = mount!(NavWorld3d, b);
+            let world = mount_bundle_3d(&b).unwrap();
             assert_eq!(
                 world.view().query().find_path(
                     start,

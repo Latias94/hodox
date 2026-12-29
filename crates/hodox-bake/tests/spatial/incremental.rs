@@ -52,7 +52,7 @@ fn v16_ramp_with_different_vertical_frames_preserves_both_height_channels() {
             .iter()
             .any(|&(t, y)| y == 1.4375 && s.seam.incoming.height(t) == Some(1.5))
     }));
-    let world = mount!(NavWorld3d, b);
+    let world = mount_bundle_3d(&b).unwrap();
     let [a, b] = [P::new(2., 0.5, 3.), P::new(10., 2.5, 3.)];
     route(&world, s.profile, a, b);
     route(&world, s.profile, b, a);
@@ -78,7 +78,7 @@ fn v17_same_local_spans_on_distinct_world_floors_do_not_weld() {
             max: [12., y + 1., 12.],
         });
         let result = baker.bake_tile(TileCoord(x, 0), 1, &[&obstacle]).unwrap();
-        assert!(result.product.is_some());
+        assert!(result.product().is_some());
         build.replace(result).unwrap();
     }
     let b = build.compile().unwrap().unwrap();
@@ -100,13 +100,13 @@ fn v18_empty_results_advance_revision_and_cannot_displace_newer_jobs() {
     let empty = baker.bake_tile(coord, 2, &[&obstacle]).unwrap();
     assert_eq!(
         (
-            empty.coord,
-            empty.request_revision,
-            empty.source_fingerprint
+            empty.coord(),
+            empty.request_revision(),
+            empty.source_fingerprint()
         ),
         (coord, 2, baker.fingerprint())
     );
-    assert!(empty.product.is_none());
+    assert!(empty.is_empty());
     build.replace(empty.clone()).unwrap();
     assert_eq!(build.compile().unwrap(), None);
     assert_eq!(build.replace(old), Err(BakeError::StaleRevision));
@@ -140,7 +140,7 @@ fn v19_zero_climb_preserves_horizontal_floors_and_respects_ceiling_winding() {
         for mode in [FaceSidedness::UpwardOnly, FaceSidedness::DoubleSided] {
             s.face_sidedness = mode;
             let b = bake(&source, &s, grid(3.)).unwrap();
-            let world = mount!(NavWorld3d, b);
+            let world = mount_bundle_3d(&b).unwrap();
             let start = P::new(1., 0., 1.);
             route(&world, s.profile, start, P::new(5., 0., 1.));
             let ceiling = world.view().query().nearest_surface(
@@ -172,7 +172,7 @@ fn v19_thin_obstacle_uses_whole_clearance_columns_before_erosion() {
             .compile()
             .unwrap()
             .unwrap();
-        let world = mount!(NavWorld3d, b);
+        let world = mount_bundle_3d(&b).unwrap();
         check_crossing(&world, &s, open);
         if !open {
             assert!(
@@ -207,7 +207,7 @@ fn v19_distant_elevation_does_not_consume_local_height_range() {
         baker
             .bake_tile(TileCoord(2, 2), 0, &[])
             .unwrap()
-            .product
+            .product()
             .is_some()
     );
 }
@@ -256,7 +256,7 @@ fn dirty_replacements_match_full_wire_bytes_after_each_change() {
 #[test]
 fn indexed_and_soup_fingerprints_are_canonical_and_settings_sensitive() {
     let indexed = IndexedSurface3d {
-        vertices: square(0., 6., 0.).to_vec(),
+        vertices: square(0., 6., 0.).map(|v| v.map(f64::from)).to_vec(),
         triangles: vec![[0, 3, 2], [2, 1, 0]],
         areas: Some(vec![area(0); 2]),
     };
@@ -376,4 +376,113 @@ fn invalid_indices_compact_limits_and_vertical_overflow_fail_cleanly() {
         b.bake_tile(TileCoord(0, 0), 0, &[]).unwrap_err(),
         BakeError::InvalidSettings
     );
+}
+
+#[test]
+fn indexed_platform_preserves_one_meter_at_the_binary32_precision_limit() {
+    let x = 16_777_216.;
+    let s = Bake3dSettings {
+        wall_clearance: WallClearanceConvention::SolidBoundary,
+        cell_size: 0.0625,
+        ..settings()
+    };
+    let platform = |width: f64| {
+        let source = IndexedSurface3d {
+            vertices: vec![
+                [x, 0., 0.],
+                [x + width, 0., 0.],
+                [x + width, 0., 1.],
+                [x, 0., 1.],
+            ],
+            triangles: vec![[0, 2, 1], [0, 3, 2]],
+            areas: None,
+        };
+        TiledBaker3d::new(source, s.clone(), grid(1.)).unwrap()
+    };
+    let full = platform(1.);
+    let half = platform(0.5);
+    assert_ne!(full.fingerprint(), half.fingerprint());
+    for (baker, width) in [(full, 1.), (half, 0.5)] {
+        assert_eq!(baker.occupied_tiles().unwrap(), [TileCoord(16_777_216, 0)]);
+        let bundle = baker.bake_all().unwrap().compile().unwrap().unwrap();
+        let world = mount_bundle_3d(&bundle).unwrap();
+        let view = world.view();
+        let on_platform = |offset: f64| {
+            view.query()
+                .nearest_surface(P::new(x + offset, 0., 0.5), P::ZERO, filter(s.profile))
+                .is_some()
+        };
+        assert!(on_platform(0.25));
+        assert_eq!(on_platform(0.75), width == 1.);
+    }
+}
+
+#[test]
+fn affected_tiles_use_the_actual_rounded_padding_plane() {
+    let s = Bake3dSettings {
+        wall_clearance: WallClearanceConvention::SolidBoundary,
+        ..settings()
+    };
+    let grid = TileGridSpec::new([-2.0_f64.powi(-53), 0.], 1.);
+    let baker = TiledBaker3d::from_soup(&platform(0.), s, grid).unwrap();
+    assert_eq!(baker.required_border(), 0.375);
+    let affected = |x: f64| {
+        let point = [x, 0., 0.5];
+        baker
+            .affected_tiles(Aabb {
+                min: point,
+                max: point,
+            })
+            .unwrap()
+    };
+    assert_eq!(affected(1.375), [TileCoord(0, 0), TileCoord(1, 0)]);
+    assert_eq!(affected(1.375_f64.next_up()), [TileCoord(1, 0)]);
+}
+
+#[test]
+fn million_by_million_triangle_exceeds_the_default_discovery_budget() {
+    let source = IndexedSurface3d {
+        vertices: vec![[0.; 3], [0., 0., 1_000_000.], [1_000_000., 0., 0.]],
+        triangles: vec![[0, 1, 2]],
+        areas: None,
+    };
+    let baker = TiledBaker3d::new(source, settings(), grid(1.)).unwrap();
+    let bounds = Aabb {
+        min: [0.; 3],
+        max: [1_000_000., 0., 1_000_000.],
+    };
+    assert_eq!(baker.occupied_tiles(), Err(BakeError::BudgetExceeded));
+    assert_eq!(baker.affected_tiles(bounds), Err(BakeError::BudgetExceeded));
+    assert_eq!(baker.bake_all().unwrap_err(), BakeError::BudgetExceeded);
+    assert_eq!(
+        baker.bake_all_with_obstacles(&[]).unwrap_err(),
+        BakeError::BudgetExceeded
+    );
+}
+
+#[test]
+fn discovery_budgets_count_distinct_tiles_after_precise_intersection() {
+    let baker = TiledBaker3d::from_soup(&platform(0.), settings(), grid(3.)).unwrap();
+    let tiles = [
+        TileCoord(0, 0),
+        TileCoord(0, 1),
+        TileCoord(1, 0),
+        TileCoord(1, 1),
+    ];
+    let bounds = Aabb {
+        min: [3., 0., 3.],
+        max: [3., 0., 3.],
+    };
+    assert_eq!(baker.occupied_tiles_bounded(4).unwrap(), tiles);
+    assert_eq!(baker.affected_tiles_bounded(bounds, 4).unwrap(), tiles);
+    for budget in [0, 3] {
+        assert_eq!(
+            baker.occupied_tiles_bounded(budget),
+            Err(BakeError::BudgetExceeded)
+        );
+        assert_eq!(
+            baker.affected_tiles_bounded(bounds, budget),
+            Err(BakeError::BudgetExceeded)
+        );
+    }
 }

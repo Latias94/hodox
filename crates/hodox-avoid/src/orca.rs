@@ -74,10 +74,10 @@ fn disc(
     // Interpolate the signed normal correction, including when the current
     // relative velocity is safe and the correction grants room to approach.
     let share = context.responsibility;
-    let bound =
-        (1.0 - share) * normal.dot(velocity) + share * (normal.dot(other_v) + relative_bound);
+    let bound = (1.0 - share) * normal.dot(relative_velocity) + share * relative_bound;
     Line {
         normal,
+        reference: other_v,
         bound,
         time_scale,
     }
@@ -118,6 +118,7 @@ fn wall(a: &AvoidNeighbor, w: &WallSegment, horizon: f64, step: f64) -> Line {
     let time_scale = if d < r { step } else { horizon };
     Line {
         normal,
+        reference: DVec2::ZERO,
         bound: (r - d) / time_scale,
         time_scale,
     }

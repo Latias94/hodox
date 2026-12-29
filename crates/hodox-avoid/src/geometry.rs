@@ -1,6 +1,13 @@
 //! Filtered predicates for binary32 wall coordinates and swept displacements.
 use verim::DVec2;
 
+/// Knuth's TwoSum returns the rounded sum and its exact residual.
+pub(super) fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let rounded = sum - a;
+    (sum, (a - (sum - rounded)) + (b - rounded))
+}
+
 // Keep the displacement separate: even binary64 can lose it in p + v * t.
 // Each term is either a binary32 coordinate or an exact binary32 product.
 #[derive(Clone, Copy)]
@@ -131,9 +138,7 @@ impl<const N: usize> Expansion<N> {
         let mut n = 0;
         for i in 0..self.len {
             let part = self.parts[i];
-            let sum = value + part;
-            let rounded = sum - value;
-            let error = (value - (sum - rounded)) + (part - rounded);
+            let (sum, error) = two_sum(value, part);
             if error != 0.0 {
                 self.parts[n] = error;
                 n += 1;

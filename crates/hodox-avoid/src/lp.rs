@@ -3,10 +3,11 @@ use crate::{AvoidAgentInput, AvoidOutcome};
 use alloc::vec::Vec;
 use verim::{DVec2, Vec2, sqrt_f64};
 
-/// The permitted side is `normal.dot(v) >= bound`, with unit normal.
+/// The permitted side is `normal.dot(v - reference) >= bound`, with unit normal.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Line {
     pub normal: DVec2,
+    pub reference: DVec2,
     pub bound: f64,
     /// Converts a velocity shortfall to distance for the reported violation.
     pub time_scale: f64,
@@ -14,11 +15,11 @@ pub(super) struct Line {
 
 impl Line {
     fn tolerance(self, v: DVec2, speed: f64) -> f64 {
-        64.0 * f64::EPSILON * (1.0 + self.bound.abs() + v.length().min(speed))
+        64.0 * f64::EPSILON * (1.0 + self.bound.abs() + (v - self.reference).length().min(speed))
     }
 
     fn deficit(self, v: DVec2) -> f64 {
-        self.bound - self.normal.dot(v)
+        self.bound - self.normal.dot(v - self.reference)
     }
 }
 
@@ -43,12 +44,15 @@ fn linear_program1<const STRICT: bool>(
     goal: Objective,
 ) -> Option<DVec2> {
     let line = lines[i];
-    if line.bound.abs() > speed {
+    // Only the intersection with the origin-centered speed disc needs an
+    // absolute offset. Never use this rounded offset to certify a velocity.
+    let offset = line.deficit(DVec2::ZERO);
+    if offset.abs() > speed {
         return None;
     }
-    let origin = line.normal * line.bound;
+    let origin = line.normal * offset;
     let tangent = DVec2::new(-line.normal.y, line.normal.x);
-    let half = sqrt_f64(((speed - line.bound) * (speed + line.bound)).max(0.0));
+    let half = sqrt_f64(((speed - offset) * (speed + offset)).max(0.0));
     let (mut lo, mut hi) = (-half, half);
     for prior in &lines[..i] {
         let slope = prior.normal.dot(tangent);
@@ -123,7 +127,8 @@ fn linear_program3<const STRICT: bool>(
             if len > 16.0 * f64::EPSILON {
                 projected.push(Line {
                     normal: delta / len,
-                    bound: (prior.bound - active.bound) / len,
+                    reference: active.reference,
+                    bound: (prior.deficit(active.reference) - active.bound) / len,
                     time_scale: active.time_scale,
                 });
             }
@@ -138,11 +143,20 @@ fn linear_program3<const STRICT: bool>(
     v
 }
 
+// All three binary32 squares are exact in binary64. Only a tie in the
+// rounded sum needs the residual to decide which side of the circle wins.
+fn within_speed(v: Vec2, speed: f64) -> bool {
+    let v = DVec2::from(v);
+    let (sum, error) = crate::geometry::two_sum(v.x * v.x, v.y * v.y);
+    let limit = speed * speed;
+    sum < limit || (sum == limit && error <= 0.0)
+}
+
 // Nearest binary32 rounding can put the velocity just outside the speed disc.
 fn narrow(v: DVec2, speed: f64) -> Vec2 {
     let v = clip(v, speed);
     let mut result = Vec2::new(v.x as f32, v.y as f32);
-    if DVec2::from(result).length_squared() > speed * speed {
+    if !within_speed(result, speed) {
         let largest = if result.x.abs() >= result.y.abs() {
             &mut result.x
         } else {
@@ -166,7 +180,7 @@ fn verified_velocity(
 ) -> Option<Vec2> {
     let valid = |candidate: Vec2| {
         let v = DVec2::from(candidate);
-        v.length_squared() <= speed * speed
+        within_speed(candidate, speed)
             && lines.iter().all(|line| line.deficit(v) <= 0.0)
             && clears_walls(v)
     };

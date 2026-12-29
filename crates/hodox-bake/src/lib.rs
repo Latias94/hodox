@@ -98,7 +98,7 @@ pub enum BakeError {
     InvalidConstraint,
     /// The exact arrangement cannot be embedded faithfully in binary64.
     PrecisionLoss,
-    /// The arrangement exceeds the exact arithmetic or subdivision limits.
+    /// The arrangement or tile discovery exceeds its resource limits.
     BudgetExceeded,
     /// No walkable triangles remain.
     EmptySurface,
@@ -121,7 +121,7 @@ impl core::fmt::Display for BakeError {
                 f.write_str("intersecting or degenerate contour constraints")
             }
             Self::PrecisionLoss => f.write_str("planar arrangement loses precision in binary64"),
-            Self::BudgetExceeded => f.write_str("planar arrangement exceeds resource limits"),
+            Self::BudgetExceeded => f.write_str("bake exceeds resource limits"),
             Self::EmptySurface => f.write_str("no walkable triangles"),
             Self::InvalidSettings => f.write_str("invalid sampling settings or grid extent"),
             Self::SourceMismatch => f.write_str("tile source fingerprint mismatch"),

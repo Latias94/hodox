@@ -79,6 +79,12 @@ fn lerp(mut a: Point, b: Point, k: usize, x: f64) -> Point {
     a
 }
 impl BorderEvidence {
+    pub(super) fn has_width(&self, cells: u16) -> bool {
+        self.0
+            .iter()
+            .all(|(_, edge)| edge.samples.len() == usize::from(cells))
+    }
+
     pub(super) fn capture(
         tile: &LocalSurface,
         limits: Limits,
@@ -376,6 +382,54 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_rejects_transplanted_products_and_malformed_border_evidence() {
+        let source = RawSurface3d {
+            triangles: vec![
+                [[-4., 0., -4.], [12., 0., 12.], [12., 0., -4.]],
+                [[-4., 0., -4.], [-4., 0., 12.], [12., 0., 12.]],
+            ],
+            areas: None,
+        };
+        let baker = |cell_size: f32| {
+            let settings = Bake3dSettings {
+                cell_size,
+                min_region_area: 0,
+                wall_clearance: WallClearanceConvention::SolidBoundary,
+                ..Default::default()
+            };
+            TiledBaker3d::from_soup(&source, settings, TileGridSpec::origin_zero(8.)).unwrap()
+        };
+        let fine = baker(0.125);
+        let coord = TileCoord(0, 0);
+        let result = fine.bake_tile(coord, 1, &[]).unwrap();
+        let mut build = TiledBuild3d::new(&fine);
+        build.replace(result.clone()).unwrap();
+        let expected = build.compile().unwrap().unwrap();
+        let coarse = baker(1.).bake_tile(coord, 2, &[]).unwrap();
+        assert_eq!(coarse.product().unwrap().border_cells, 8);
+        assert_eq!(result.product().unwrap().border_cells, 64);
+
+        // Simulate internal corruption behind the public read-only API. Check
+        // each part independently, even when the job envelope is genuine.
+        let mut transplanted = result.clone();
+        transplanted.product = coarse.product().cloned();
+        assert_eq!(build.replace(transplanted), Err(BakeError::SourceMismatch));
+        let mut foreign = result.clone();
+        foreign.product.as_mut().unwrap().source_fingerprint = coarse.source_fingerprint();
+        assert_eq!(build.replace(foreign), Err(BakeError::SourceMismatch));
+        let mut wrong_width = result.clone();
+        wrong_width.product.as_mut().unwrap().border_cells = 8;
+        assert_eq!(build.replace(wrong_width), Err(BakeError::SourceMismatch));
+        let mut truncated = result.clone();
+        truncated.product.as_mut().unwrap().evidence = coarse.product().unwrap().evidence.clone();
+        assert_eq!(build.replace(truncated), Err(BakeError::SourceMismatch));
+        let mut misplaced = result;
+        misplaced.coord = TileCoord(1, 0);
+        assert_eq!(build.replace(misplaced), Err(BakeError::SourceMismatch));
+        assert_eq!(build.compile().unwrap(), Some(expected));
+    }
 
     #[test]
     fn coincident_detail_edges_cannot_weld_equal_local_heights_from_different_frames() {
