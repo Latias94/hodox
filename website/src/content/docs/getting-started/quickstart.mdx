@@ -1,9 +1,30 @@
 ---
 title: Quickstart
-description: Three complete programs for a tiled room, a 3D ramp and a baked tilemap.
+description: Four complete programs for a hex turn, a tiled room, a 3D ramp and a runtime tilemap.
 ---
 
-Use the `0.2` [installation manifest](../installation/). Each block replaces `src/main.rs`. Run it with `cargo run`. The examples treat one call to `main` as one deterministic update.
+Use the `0.3` [installation manifest](../installation/). Each block replaces `src/main.rs`. Run it with `cargo run`. The examples treat one call to `main` as one deterministic update.
+
+## Plan a hex turn
+
+A default step costs 10. The unit can reach axial cell `(3, 0)` in two moves. `ReachableRange` also remembers the path, so selecting a target needs no second search.
+
+```rust
+use hodox_grid::{verim::fp_guard::DeterministicFpGuard, *};
+
+fn main() -> Result<(), GridError> {
+    let _guard = DeterministicFpGuard::enter();
+    let grid = ChunkedGrid::from_dimensions(GridTopology::Hex, 8, 8, 4)?;
+    let mut scratch = GridScratch::with_capacity(64);
+    let mut range = ReachableRange::with_capacity(64);
+    compute_reachable_into(&grid, GridCell::axial(1, 2), 20,
+        &AreaMaskRule::default(), SearchOptions::default(), &mut scratch, &mut range)?;
+    assert_eq!(range.cost(GridCell::axial(3, 0)), Some(20));
+    Ok(())
+}
+```
+
+Try [tactics and flow](../../guides/grid-navigation/) for zones of control, sight and steering.
 
 ## Cross a tile seam in 2D
 
@@ -73,14 +94,14 @@ fn main() {
 }
 ```
 
-## Bake, cook and mount
+## Compile a tilemap at runtime
 
-For this program add `hodox-bake = { version = "0.2", features = ["2d"] }` under `[dependencies]`. The `HODXBN v1` bytes separate the offline tool from the game. The center cell stays blocked after loading.
+`hodox-cook` can build and mount a tilemap without `spade` or an offline bake. The center cell stays blocked after an `HODXBN v1` round trip.
 
 ```rust
 use hodox::d2::prelude::*;
-use hodox_bake::{Tilemap2d, bake_tilemap_2d};
-use hodox_cook::{CookedBundle2d, TileGridSpec, mount_bundle_2d};
+use hodox_cook::{CookedBundle2d, TileGridSpec, Tilemap2d, TilemapMeshMode,
+    compile_tilemap_2d, mount_bundle_2d};
 
 fn main() {
     let _fp = DeterministicFpGuard::enter();
@@ -88,8 +109,8 @@ fn main() {
     let mut open = [true; 9];
     open[4] = false;
     let map = Tilemap2d::from_bool_grid(3, 3, 1., &open, profile);
-    let mesh = bake_tilemap_2d(&map).unwrap();
-    let cooked = mesh.compile(TileGridSpec::origin_zero(3.)).unwrap();
+    let cooked = compile_tilemap_2d(&map, TileGridSpec::origin_zero(3.),
+        TilemapMeshMode::PerCell).unwrap();
     let bytes = cooked.encode().unwrap();
 
     let asset = CookedBundle2d::decode(&bytes).unwrap();

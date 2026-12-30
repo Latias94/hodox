@@ -351,9 +351,9 @@ h1 {
 .sl-markdown-content table.parity td:first-child {
   white-space: nowrap;
 }
-.sl-markdown-content table.parity code {
+.sl-markdown-content .parity-digest code {
   display: block;
-  min-width: 14ch;
+  overflow-wrap: anywhere;
   color: var(--teal);
   user-select: all;
 }

@@ -30,6 +30,7 @@ fn main() {
         ("scenario_2", report.scenario_2),
         ("scenario_3", report.scenario_3),
         ("scenario_4", report.scenario_4),
+        ("scenario_5", report.scenario_5),
         ("gate_a_digest", report.gate_a_digest),
     ] {
         print!("{key}=");

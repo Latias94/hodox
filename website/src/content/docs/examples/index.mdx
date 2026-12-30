@@ -1,6 +1,6 @@
 ---
 title: Example gallery
-description: Eight runnable Rust programs covering surface queries, dynamic edits, streaming, baking, avoidance and replay.
+description: Nine runnable Rust programs covering grid and surface queries, dynamic edits, streaming, baking, avoidance and replay.
 ---
 import ExampleGallery from '../../../components/ExampleGallery.astro';
 
@@ -89,3 +89,13 @@ cargo run -p hodox-oracle --example host_full_stack
 [View source](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/examples/host_full_stack.rs)
 
 [Read the host integration guide](../guides/host-integration/) or [try the browser scenarios](../sandbox/).
+
+## tactics_and_flow
+
+**09 · Grid tactics** · Route around a barricade, stop at a sentry line and steer a squad toward two exits. On the hex map, smoke hides a target while leaving it reachable.
+
+```sh
+cargo run --locked -p hodox-grid --no-default-features --example tactics_and_flow
+```
+
+[View source](https://github.com/Latias94/hodox/blob/main/crates/hodox-grid/examples/tactics_and_flow.rs) · [Grid guide](../guides/grid-navigation/)

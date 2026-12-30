@@ -6,12 +6,13 @@ use verim::{DVec2 as P, DVec3 as Q, fp_guard::DeterministicFpGuard, simd::SimdMo
 
 mod carve;
 mod crowd;
+mod grid;
 mod ship;
 mod siege;
 mod trace;
 use trace::Trace;
 
-/// Domain-separated BLAKE3 observations for the four Gate A fixtures.
+/// Domain-separated BLAKE3 observations for the five Gate A fixtures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GateAParityReport {
     /// Siege, admission and portable state.
@@ -22,7 +23,9 @@ pub struct GateAParityReport {
     pub scenario_3: [u8; 32],
     /// Opposing crowds in a narrow doorway.
     pub scenario_4: [u8; 32],
-    /// The four digests in scenario order.
+    /// Grid tactics, flow-driven avoidance and runtime tilemap compilation.
+    pub scenario_5: [u8; 32],
+    /// The five digests in scenario order.
     pub gate_a_digest: [u8; 32],
 }
 
@@ -53,7 +56,7 @@ pub fn run_gate_a_parity_with_probe(
     for &mode in MODES {
         assert_eq!(corpus(mode), reference, "verim {mode:?}");
     }
-    let mut combined = CanonicalHasher::new("hodox.gate-a.v2");
+    let mut combined = CanonicalHasher::new("hodox.gate-a.v3");
     let mut run = |id, scenario: fn(&mut Trace<'_>)| {
         let mut trace = Trace::new(id, &mut probe);
         scenario(&mut trace);
@@ -66,6 +69,7 @@ pub fn run_gate_a_parity_with_probe(
         scenario_2: run(2, carve::run),
         scenario_3: run(3, ship::run),
         scenario_4: run(4, crowd::run),
+        scenario_5: run(5, grid::run),
         gate_a_digest: combined.finish(),
     }
 }

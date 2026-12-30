@@ -1,9 +1,9 @@
 ---
 title: Feature flags
-description: Feature forwarding and dependency boundaries for the four application crates.
+description: Feature forwarding and dependency boundaries for the five application crates.
 ---
 
-All four `0.2` crates start with empty default features. Cargo unifies features additively. An application can import both `hodox::d2` and `hodox::d3` in one binary. Select dimensions on the crate whose API you call. Enabling a runtime dimension alone does not enable the cook bridge.
+All five `0.3` crates start with empty default features. Cargo unifies features additively. An application can import both `hodox::d2` and `hodox::d3` in one binary. Select dimensions on the crate whose API you call. Enabling a runtime dimension alone does not enable the cook bridge.
 
 | Crate | Feature | Effect |
 | --- | --- | --- |
@@ -13,17 +13,20 @@ All four `0.2` crates start with empty default features. Cargo unifies features 
 | | `std` | Forwards `verim/std`. |
 | `hodox-avoid` | `default = []` | `solve_orca_agent` and `solve_orca_batch`, including vertical spans. |
 | | `std` | Forwards `verim/std`. No navigation dependency. |
-| `hodox-cook` | `default = []` | Indexed compilation including `compile_single_tile` and `HODXBN v1`, `HODXCP v2`, `HODXDL v2` codecs. |
+| `hodox-grid` | `default = []` | Square and hex navigation, projections, visibility, flow fields, snapshots and walls. |
+| | `std` | Forwards `verim/std`. |
+| `hodox-cook` | `default = []` | Rectangular and hex tilemap compilation, indexed surfaces, `compile_single_tile` and `HODXBN v1`, `HODXCP v2`, `HODXDL v2` codecs. |
 | | `2d` | Enables `hodox/2d` and the 2D bridge. |
 | | `3d` | Enables `hodox/3d` and the 3D bridge. |
 | | `std` | Forwards `hodox/std` and `verim/std`. |
 | `hodox-bake` | `default = []` | Shared baking types, no producer selected. Requires `std`. |
-| | `2d` | Enables `WalkableDomain2d`, `spade` with `std` and `hodox-cook/2d`. |
+| | `2d` | Enables spline helpers, `WalkableDomain2d`, `spade` with `std` and `hodox-cook/2d`. |
 | | `3d-rerecast` | Enables `TiledBaker3d`, `blake3`, `rerecast` with `std` and `hodox-cook/3d`. |
 
 Keep the offline producer in a separate tool. Inspect the resolved graph in the workspace with
 
 ```sh
 cargo tree -e features -p hodox-cook --no-default-features --features 2d,3d
+cargo tree -e normal -p hodox-grid --no-default-features
 cargo tree -e normal -p hodox-avoid --no-default-features
 ```

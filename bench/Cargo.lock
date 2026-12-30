@@ -63,7 +63,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "hodox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "verim",
@@ -71,14 +71,14 @@ dependencies = [
 
 [[package]]
 name = "hodox-avoid"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "verim",
 ]
 
 [[package]]
 name = "hodox-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hodox",
  "hodox-avoid",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "hodox-cook"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "hodox",

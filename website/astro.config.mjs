@@ -36,7 +36,7 @@ export default defineConfig({
           'concepts/cow-and-carving', 'concepts/moving-islands', 'concepts/hodx-wire-formats',
         ] },
         { label: 'Guides', items: [
-          'guides', 'guides/host-integration', 'guides/baking-and-cooking',
+          'guides', 'guides/grid-navigation', 'guides/host-integration', 'guides/baking-and-cooking',
           'guides/local-avoidance', 'guides/ecosystem',
         ] },
         'examples',

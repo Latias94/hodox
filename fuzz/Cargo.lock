@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "hodox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "verim",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "hodox-cook"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "hodox",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "hodox-fuzz"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hodox",
  "hodox-cook",

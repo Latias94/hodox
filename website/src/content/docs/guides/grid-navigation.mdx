@@ -1,0 +1,40 @@
+---
+title: Grid navigation
+description: Plan a turn on square or hex terrain, check sight and steer a squad toward multiple exits.
+---
+
+Use `hodox-grid = "0.3"` when a unit spends movement points cell by cell. For a character that can stop anywhere on a floor, [compile a continuous surface](../baking-and-cooking/#runtime-tilemaps) from the same source map.
+
+Run the [tactics example](../../examples/#tactics_and_flow) from the workspace root.
+
+```sh
+cargo run --locked -p hodox-grid --no-default-features --example tactics_and_flow
+```
+
+## Keep three coordinate systems separate
+
+| Input | API | Purpose |
+| --- | --- | --- |
+| Map columns and rows | `StaggeredIsoAdapter`, `HexOffsetAdapter` | Convert storage indices to logical cells, including negative offsets. |
+| Logical `GridCell` | `Square4`, `Square8`, `Hex` | Search integer neighbors. Hex coordinates are axial `(q, r)`. |
+| World position | `GridProjection` | Map centers and corners with `Orthogonal`, `IsoDiamond`, `HexPointy` or `HexFlat`. |
+
+## Plan the turn
+
+The example routes around a barricade in five moves costing 58 points. Default straight and diagonal steps cost 10 and 14. Jump point search applies to uniform, single-cell `Square8` movement with `CornerCutting::Never` and the standard mask rule. Other configurations fall back to A\*.
+
+A sentry limits how far the unit can advance. Return `CellAccess::StopOnEnter` from `GridRule::access` along the sentry line. `compute_reachable_into` includes those cells but stops expanding there. Check `ReachableRange::can_stop` before accepting a destination and call `reconstruct_path` to preview it.
+
+Movement and sight use separate flags. Set `opaque` alone for smoke. `compute_fov_into` uses symmetric shadowcasting on squares and exact rational sight on hexes. Use the same `HexEdgePolicy` for a direct `has_line_of_sight_hex` check and the field of view.
+
+## Steer toward either exit
+
+1. Seed `compute_flow_field_into` with both exits. `best_neighbor` gives the discrete step. `sample_flow_direction` blends nearby directions for continuous steering.
+2. Multiply that direction by the desired speed. Extract directed walls with `extract_wall_segments_into` using the same area mask and projection. Walkable space lies on the left.
+3. Call `try_rebase_f32` with the agent frame’s origin. Keep endpoint order and clearance, add a height span and pass the walls and preferred velocity to [single-agent ORCA](../local-avoidance/). The host performs the conversion between the two independent crates.
+
+## Replay a turn
+
+Enter `DeterministicFpGuard` per worker and tick. Reuse `GridScratch` and preallocated outputs for `_into` queries. If a buffer is too small, discard partial results and retry with more space. Keep custom rules allocation-free.
+
+Pair `ChunkedGrid::capture_snapshot()` with the host’s units and orders. Edits copy shared storage on write. On rollback call `restore_snapshot`, compare `digest()` for terrain parity and recompute derived fields. The [hex quickstart](../../getting-started/quickstart/#plan-a-hex-turn) shows the minimum setup.

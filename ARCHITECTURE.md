@@ -1,14 +1,22 @@
 # hodox architecture
 
-In `v0.2.0` one writer publishes a navigation world. Workers plan and move against immutable views. The host commits motion and retains history. The [decision index](docs/adr/README.md) tracks ADR-0001 through ADR-0011, including the contracts that supersede earlier decisions.
+In `v0.3.0`, a host can plan on a discrete grid, a continuous navigation surface or both. One writer publishes each surface world. Workers plan and move against immutable views. The host commits motion and retains history. The [decision index](docs/adr/README.md) tracks ADR-0001 through ADR-0013, including the contracts that supersede earlier decisions.
 
 ## Geometry and dependencies
 
-[ADR-0001](docs/adr/ADR-0001-workspace-and-dependency-law.md) separates the three `#![no_std]` + `alloc` libraries from offline `std` baking. All four crates use Edition 2024, require Rust 1.88 and forbid unsafe code. Additive `2d` and `3d` facades share scalar types. XY represents planar motion. XZ with Y elevation represents walkable sheets, including overlapping floors.
+[ADR-0001](docs/adr/ADR-0001-workspace-and-dependency-law.md) separates the four `#![no_std]` + `alloc` libraries from offline `std` baking. All five publishable crates use Edition 2024, require Rust 1.88 and forbid unsafe code. Additive `2d` and `3d` facades share scalar types. XY represents planar motion. XZ with Y elevation represents walkable sheets, including overlapping floors.
 
-1. **Author offline.** In `hodox-bake`, the [2D planar arrangement](docs/adr/ADR-0010-offline-2d-planar-arrangement.md) (ADR-0010) unions `WalkableDomain2d` regions after subtracting each domain’s holes, then subtracts global obstacles and applies area regions. Rectangular tilemaps can supply indexed cells directly. The [incremental 3D pipeline](docs/adr/ADR-0011-offline-3d-incremental-tiled-baking.md) (ADR-0011) uses `TiledBaker3d` for padded voxel jobs. `TiledBuild3d` checks source identity and tile revisions, retains empty results and reconciles reciprocal border evidence. Keep `rerecast` offline.
+1. **Author offline.** In `hodox-bake`, the [2D planar arrangement](docs/adr/ADR-0010-offline-2d-planar-arrangement.md) (ADR-0010) unions `WalkableDomain2d` regions after subtracting each domain’s holes, then subtracts global obstacles and applies area regions. For sampled splines, `contour_from_closed_polyline` simplifies a ring and `domains_from_stroked_polyline` produces domains for the arrangement to union. The [incremental 3D pipeline](docs/adr/ADR-0011-offline-3d-incremental-tiled-baking.md) (ADR-0011) uses `TiledBaker3d` for padded voxel jobs. `TiledBuild3d` checks source identity and tile revisions, retains empty results and reconciles reciprocal border evidence. Keep `rerecast` offline.
 2. **Cook indexed geometry.** `hodox-cook` slices surfaces while retaining source connectivity. `RawMesh::compile_single_tile` preserves indices for an already canonical mesh inside one closed grid cell. `CookedBundle` uses the unchanged `HODXBN v1` layout.
 3. **Admit crossings.** Under [ADR-0002](docs/adr/ADR-0002-numerical-precision-and-seam-provenance.md), a seam needs source evidence and the active profile’s directed height intervals. Touching walls stay closed. Carry each wall’s `WallClearanceConvention` through to avoidance so the radius is charged once.
+
+## Two ways to navigate a tilemap
+
+**Discrete turns.** [ADR-0012](docs/adr/ADR-0012-deterministic-2d-grid-navigation.md) keeps `hodox-grid` independent of the surface and avoidance crates. Convert staggered or offset storage to square or axial `GridCell` coordinates. A\*, jump point search, Dijkstra and visibility use integer cells. `GridProjection` maps them to world positions for steering and wall extraction. The host passes the sampled flow direction and rebased walls to `hodox-avoid`.
+
+`ChunkedGrid` shares its directory and chunks with `GridSnapshot` through copy-on-write. Its digest covers topology, chunk size and resident cell contents. Store host inputs and pending work separately. Reuse a `GridScratch` and fixed outputs per worker.
+
+**Continuous movement.** Under [ADR-0013](docs/adr/ADR-0013-runtime-tilemap-compilation-and-spline-contours.md), `hodox-cook` compiles rectangular and axial hex maps at runtime without `spade`. For aligned rectangular chunks, `PerCell` keeps stable slot IDs and `GreedyRectMerged` merges same-area rectangles within one tile. Both preserve cell-sized border witnesses. Reconcile a rebuilt tile against retained neighbors and commit geometry and seams together. Hex compilation operates on the full map. Only the runtime bridge needs `2d`.
 
 ## Publication, policy and moving islands
 
@@ -48,4 +56,4 @@ Enter `DeterministicFpGuard` on every worker for each tick. Break ties by stable
 
 [ADR-0006](docs/adr/ADR-0006-wire-formats-and-qualification-gates.md) and [ADR-0009](docs/adr/ADR-0009-portable-bindings-and-wire-v2.md) separate portable state from process-local snapshots. `HODXCP v2` gives committed and provisional roots independent `ProductBinding::{Empty, Bundle}` values. Section 12 carries `area_overrides`. `HODXDL v2` section 13 changes individual committed faces with explicit removal tombstones. Validate both digests when applying a delta.
 
-`hodox-oracle` checks geometry and route costs against independent references. Gate A checks cross-target replay. Gate B checks a real host migration. The `v0.1.0` Gate B pass in `nara` is historical. The `v0.2.0` cutover remains pending.
+`hodox-oracle` checks geometry and route costs against independent references. Gate A checks cross-target replay. Gate B checks a real host migration. Gate B passed in `nara` for `v0.2.0`. The `v0.3.0` replay adds a fifth scenario for grid queries, flow-driven ORCA, incremental tile replacement and hex compilation. Host migration needs separate evidence for this release.

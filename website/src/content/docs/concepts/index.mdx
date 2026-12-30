@@ -4,6 +4,8 @@ description: Follow one navigation update from a tile package to a committed mov
 ---
 import Mermaid from '../../../components/Mermaid.astro';
 
+Use [grid navigation](../guides/grid-navigation/) for movement points, visibility and flow on square or axial hex cells. For continuous routes, `hodox-cook` can compile a [runtime tilemap](../guides/baking-and-cooking/#runtime-tilemaps) or slice an indexed surface. The same world and query APIs handle both sources.
+
 A courier on the road below a bridge needs a route to its deck. Both points have the same horizontal coordinates. A path requires a connected ramp or an admitted traversal between the sheets.
 
 <Mermaid id="architecture" source={`flowchart TD

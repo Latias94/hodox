@@ -3,19 +3,20 @@ title: Ecosystem
 description: Place navigation between physics, decision-making, animation and rollback in a Latias94 host.
 ---
 
-The `v0.2.0` integration target is a direct `nara` cutover. Gate B for that cutover remains pending. Keep conversions in the consumer so each project can release independently.
+The `v0.2.0` cutover passed Gate B in `nara`. The `v0.3.0` host run is pending. Keep conversions in the consumer so each project can release independently.
 
 | Owner | Hand-off |
 | --- | --- |
 | `verim` | Provides deterministic scalar and vector operations and per-thread floating-point controls. |
 | `baryx` | Supplies completed physics motion and obstacle state. The host can snap settled Tier 1 footprints to a dyadic grid (`1/256` m) and apply pose deadzones and gangplank hysteresis before committing island poses and links. |
 | `hodox` | Constrains motion with `move_along_surface` and publishes surface connectivity, `area_overrides`, link admission and directed portal changes (`NavChangeSet` + `PortalDelta`). |
+| `hodox-grid` | Plans cell routes and turn ranges, computes visibility and supplies local flow directions and walls. |
 | `hodox-avoid` | Proposes velocities in one common frame through `solve_orca_agent` or `solve_orca_batch`. |
 | `krisix` | Consumes `hodox`'s `NavChangeSet` and `PortalDelta` stream as the single source of truth for macro planning, tactical graphs and 2.5D FlowFields, then sends goals back to the host. |
 | `prepose` | Samples compressed character poses. The host chooses the simulation or presentation clock. |
 | `afterpose` | Applies pose corrections and motion warping for contact and traversal. |
 | `reelback` | Shares ownership of history, input queues and transport with the host. Store the matching `NavSnapshot` alongside other tick state. Exchange `HODXCP v2` and `HODXDL v2` for portable recovery. |
-| `nara` | Schedules systems and owns gameplay traversal, conversions and discrete grid navigation in `nara_nav`. |
+| `nara` | Schedules systems and owns gameplay traversal, conversions and `nara_nav` integration. |
 
 For a boarding animation, resolve the landing from the current deck pose. Save the passenger's link identity and progress with the host. After rollback, restore those values before resampling animation. A drained gate can still have a committed passenger.
 

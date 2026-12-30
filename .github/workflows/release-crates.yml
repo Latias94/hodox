@@ -74,7 +74,7 @@ jobs:
           tag = os.environ.get('TAG', '')
           if tag and tag != f'v{ws_version}':
               raise SystemExit(f'Tag {tag} does not match workspace version v{ws_version}')
-          publishable = ['hodox-avoid', 'hodox', 'hodox-cook', 'hodox-bake']
+          publishable = ['hodox-avoid', 'hodox-grid', 'hodox', 'hodox-cook', 'hodox-bake']
           ws_deps = root['workspace']['dependencies']
           for name in publishable:
               if ws_deps[name].get('version') != ws_version:
@@ -108,7 +108,7 @@ jobs:
       - run: cargo nextest run --locked --profile ci --workspace --all-features
       - run: cargo test --locked --doc --workspace --all-features
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
-      - run: cargo package --locked --registry crates-io -p hodox-avoid -p hodox -p hodox-cook -p hodox-bake
+      - run: cargo package --locked --registry crates-io -p hodox-avoid -p hodox-grid -p hodox -p hodox-cook -p hodox-bake
 
   publish-crates:
     needs: verify
@@ -152,7 +152,7 @@ jobs:
         run: |
           set -euo pipefail
           version=${TAG#v}
-          crates=(hodox-avoid hodox hodox-cook hodox-bake)
+          crates=(hodox-avoid hodox-grid hodox hodox-cook hodox-bake)
           : > "$RUNNER_TEMP/missing-crates"
           request=(curl -sSL --retry 4 --retry-all-errors --max-time 30
             -A "hodox-release (https://github.com/$GITHUB_REPOSITORY)")

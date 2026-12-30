@@ -63,7 +63,7 @@ jobs:
                 sandbox/*)
                   website=true; rust=true; wasm=true ;;
                 Cargo.toml|Cargo.lock|.github/actions/install-rust/*|.github/workflows/ci.yml|\
-                crates/hodox/*|crates/hodox-avoid/*|crates/hodox-cook/*)
+                crates/hodox/*|crates/hodox-avoid/*|crates/hodox-grid/*|crates/hodox-cook/*)
                   website=true; rust=true; wasm=true ;;
                 crates/hodox-oracle/*|ci/run_wasi_parity.mjs)
                   rust=true; wasm=true ;;
@@ -118,6 +118,7 @@ jobs:
           cargo clippy --locked -p hodox --no-default-features --features 2d -- -D warnings
           cargo clippy --locked -p hodox --no-default-features --features 3d -- -D warnings
           cargo clippy --locked -p hodox-avoid --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked -p hodox-grid --all-targets --no-default-features -- -D warnings
           cargo clippy --locked -p hodox-cook --no-default-features --features 2d -- -D warnings
           cargo clippy --locked -p hodox-cook --no-default-features --features 3d -- -D warnings
       - name: Lint standalone bench, fuzz and sandbox manifests
@@ -144,6 +145,7 @@ jobs:
           cargo run --locked -p hodox --no-default-features --features 2d --example dynamic_carve_and_rollback
           cargo run --locked -p hodox --no-default-features --features 2d --example provisional_streaming
           cargo run --locked -p hodox-avoid --no-default-features --example orca_doorway
+          cargo run --locked -p hodox-grid --no-default-features --example tactics_and_flow
           cargo run --locked -p hodox-bake --no-default-features --features 2d,3d-rerecast --example bake_cook_mount
           cargo run --locked -p hodox-oracle --all-features --example host_full_stack
       - name: Run sandbox host tests and deterministic fuzz smoke drivers
@@ -171,6 +173,7 @@ jobs:
           cargo check --locked -p hodox --lib --no-default-features --features 3d
           cargo check --locked -p hodox --lib --no-default-features --features 2d,3d
           cargo check --locked -p hodox-avoid --lib --no-default-features
+          cargo check --locked -p hodox-grid --lib --no-default-features
           cargo check --locked -p hodox-cook --lib --no-default-features --features 2d,3d
           cargo check --locked -p hodox-bake --lib --no-default-features --features 2d,3d-rerecast
 
@@ -195,13 +198,16 @@ jobs:
           cargo check --locked -p hodox --no-default-features --features 3d
           cargo check --locked -p hodox --no-default-features --features 2d,3d
           cargo check --locked -p hodox-avoid --no-default-features
+          cargo check --locked -p hodox-grid --no-default-features
           cargo check --locked -p hodox-cook --no-default-features --features 2d
           cargo check --locked -p hodox-cook --no-default-features --features 3d
           cargo check --locked -p hodox --target wasm32-unknown-unknown --no-default-features --features 2d
           cargo check --locked -p hodox --target wasm32-unknown-unknown --no-default-features --features 3d
           cargo check --locked -p hodox-avoid --target wasm32-unknown-unknown --no-default-features
+          cargo check --locked -p hodox-grid --target wasm32-unknown-unknown --no-default-features
           cargo check --locked -p hodox-cook --target wasm32-unknown-unknown --no-default-features --features 2d,3d
           RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p hodox --target wasm32-unknown-unknown --no-default-features --features 2d,3d
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p hodox-grid --target wasm32-unknown-unknown --no-default-features
           cargo check --locked --manifest-path sandbox/Cargo.toml --lib --target wasm32-unknown-unknown
       - name: Execute WASI Gate A parity (portable Scalar4 and SIMD128 Wasm128)
         run: |

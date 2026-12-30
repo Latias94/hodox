@@ -8,6 +8,7 @@ description: Choose an asset, portable checkpoint, sparse delta or process-local
 | `HODXBN v1` | `CookedBundle2d` or `CookedBundle3d` | Unchanged binary layout. Verify the asset and its seam evidence before mounting. |
 | `HODXCP v2` | `PortableCheckpoint` | Resolve each root’s `ProductBinding` and restore pending work in order. |
 | `HODXDL v2` | `SparseDelta` | Check the base digest, apply changed sections and verify the target digest. |
+| `GridSnapshot` | `grid.capture_snapshot()` | Share chunks locally and restore terrain, revisions and dirty tracking. |
 | `NavSnapshot` | `world.capture()` | Share in-process pages and restore fresh branch authority. |
 
 A snapshot retains memory references meaningful in this process. Checkpoint and delta decoders reject v1 frames with `WireError::UnsupportedVersion`. The runtime `PortalDelta` describes graph changes for planners. It cannot reconstruct a checkpoint.

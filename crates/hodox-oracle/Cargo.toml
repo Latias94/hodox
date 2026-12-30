@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 hodox = { workspace = true, features = ["2d", "3d"] }
 hodox-avoid.workspace = true
+hodox-grid.workspace = true
 hodox-cook = { workspace = true, features = ["2d", "3d"] }
 # Detect AVX2 at runtime in baseline x86-64 oracle builds.
 verim = { workspace = true, features = ["std"] }

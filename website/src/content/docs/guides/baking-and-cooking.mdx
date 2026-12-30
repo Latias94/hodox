@@ -1,6 +1,6 @@
 ---
 title: Baking and cooking
-description: Produce indexed surfaces offline, preserve their connectivity and ship HODXBN v1 bundles.
+description: Compile runtime tilemaps or produce indexed surfaces offline, preserve their connectivity and ship HODXBN v1 bundles.
 ---
 
 Enable `hodox-bake/2d` or `hodox-bake/3d-rerecast` in an offline tool. If the editor already exports indexed walkable triangles, start with `RawMesh2d::new` or `RawMesh3d::new` in `hodox-cook`.
@@ -22,9 +22,23 @@ fn main() {
 }
 ```
 
-`Tilemap2d::from_bool_grid` takes row-major cells, lower-left origin, with `true` for area zero. `bake_tilemap_2d` emits two CCW triangles per walkable cell. Orthogonal neighbors share an edge. Checkerboard corners get separate indices so agents cannot slip through a point contact. For rectangular cells, pass `[width, height]` as the cell size to `from_bool_grid_rect` or `from_area_grid_rect`.
+For a sampled spline, call `contour_from_closed_polyline` with a simplification tolerance to produce a ring. For an open path or a stroke that crosses itself, pass the output of `domains_from_stroked_polyline` to `RawSurface2d::from_domains`. The arrangement unions the overlapping segments.
 
-Planar producers preserve the declared footprint. For `ErodedAgentCenter`, supply boundaries already inset for the chosen profile. [Run the tilemap quickstart](../../getting-started/quickstart/#bake-cook-and-mount).
+## Runtime tilemaps
+
+For [discrete turns](../grid-navigation/), keep the cells. For continuous movement, `hodox-cook` compiles them into `HODXBN v1` without `spade`. Enable `2d` for `mount_bundle_2d` and transaction helpers.
+
+`Tilemap2d::from_bool_grid` takes row-major cells, lower-left origin, with `true` for area zero. `compile_tilemap_2d` with `TilemapMeshMode::PerCell` emits two CCW triangles per walkable cell. Orthogonal neighbors share an edge. Checkerboard corners get separate indices so agents cannot slip through a point contact. For rectangular cells, pass `[width, height]` as the cell size to `from_bool_grid_rect` or `from_area_grid_rect`.
+
+For an aligned, editable map, keep the same `TileGridSpec`, cell pitch and mesh mode across edits. `PerCell` preserves logical face IDs for surviving slots. `GreedyRectMerged` combines same-area rectangles within each tile. Its route costs can differ.
+
+1. Compile each aligned chunk with `compile_tilemap_2d_tile`. Each axis must span one tile. Use full `compile_tilemap_2d` for unaligned maps.
+2. Retain the result and its border witnesses. `tile: None` means a loaded, fully blocked chunk. Recompile only the changed chunk and call `reconcile_tilemap_seams_2d` with the new result and its neighbors.
+3. Stage `apply_tilemap_tile_2d` in a `NavTransaction` and commit the tile and its incident seams together. Keep the corresponding bundle for checkpoint export.
+
+For pointy or flat hexes, supply walkable axial coordinates and areas in `HexTilemap2d`. `compile_hex_tilemap_2d` builds the whole map, sharing indexed corners across cells.
+
+Planar producers preserve the declared footprint. For `ErodedAgentCenter`, supply boundaries already inset for the chosen profile. [Run the tilemap quickstart](../../getting-started/quickstart/#compile-a-tilemap-at-runtime).
 
 ## Spatial producers
 

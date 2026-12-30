@@ -1,6 +1,6 @@
 ---
 title: Deterministic navigation for Rust
-description: hodox v0.2.0 provides deterministic Rust navigation for 2D and 3D walkable surfaces, moving platforms, rollback and local avoidance.
+description: hodox v0.3.0 provides deterministic Rust navigation for square and hex grids, 2D and 3D surfaces, moving platforms and rollback.
 template: splash
 tableOfContents: false
 hero:
@@ -10,16 +10,19 @@ import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 import Mermaid from '../../components/Mermaid.astro';
 import GateA from '../../components/GateA.astro';
 
-## From a mesh to a move
+## From a map to a move
 
 <Mermaid id="pipeline" wide source={`flowchart LR
   A[hodox-bake] --> B[hodox-cook]
   B -->|HODXBN v1| C[hodox]
   C -->|Corridor| D[Host]
+  G[hodox-grid] -->|Flow and walls| D
   D -->|Walls and agents| E[hodox-avoid]
-  E -->|Velocities| D`} label="Bake geometry offline. Query one published view per tick, then let the host commit motion." />
+  E -->|Velocities| D`} label="Plan on cells or surfaces. The host combines the route with local avoidance and commits motion." />
 
 <CardGrid>
+  <LinkCard title="Plan a turn" description="Find reachable cells, cast shadows and share a flow field across a squad on square or hex terrain." href="./guides/grid-navigation/" />
+  <LinkCard title="Compile a tilemap" description="Build a continuous surface at runtime and reconnect a changed chunk to its neighbors." href="./guides/baking-and-cooking/#runtime-tilemaps" />
   <LinkCard title="Find a route" description="Mount a tiled XY room or climb a ramp on a 3D sheet. Stop or slide and refresh corners from the live position." href="./getting-started/quickstart/" />
   <LinkCard title="Keep walls closed" description="Trace each portal to its source and charge the agent radius exactly once." href="./concepts/seams-and-clearance/" />
   <LinkCard title="Carve across tiles" description="Mask a blocked seam immediately and publish both replacements together." href="./concepts/cow-and-carving/" />
@@ -28,14 +31,14 @@ import GateA from '../../components/GateA.astro';
   <LinkCard title="Replay a tick" description="Pair host history with snapshots and recover portable state with HODXCP v2 and HODXDL v2." href="./guides/host-integration/" />
 </CardGrid>
 
-## Measured on Apple Silicon
+## Measured on Apple Silicon · v0.2.0
 
 Need one velocity from a 33-agent scene? `solve_orca_agent` took **1.250 µs** at p50 against 32 peers. Solving the full batch took **46.292 µs**. The single decision was **37.0× faster** and matched its batch result bit for bit. [See all 30 workloads and sampling conditions](./benchmarks/benchmarks/).
 
-## Gate A · Five matching targets
+## Gate A · Five replay scenarios
 
-`v0.2.0` produced one bit-identical BLAKE3 digest across five targets. Gate B for the `nara` cutover is pending.
+`v0.3.0` matches bit for bit on macOS ARM64 and both WASI backends. Windows SSE2 and AVX2 runs are pending.
 
 <GateA />
 
-[Review qualification evidence](./benchmarks/qualification/) · [Browse eight examples](./examples/) · [Run the navigation lab](./sandbox/)
+[Review qualification evidence](./benchmarks/qualification/) · [Browse nine examples](./examples/) · [Run the navigation lab](./sandbox/)

@@ -5,7 +5,7 @@ description: Check workspace boundaries, evolve a decision and build the documen
 
 ## Change a contract
 
-For the `v0.2.0` release line, read the [architecture map](https://github.com/Latias94/hodox/blob/main/ARCHITECTURE.md) and [decision index](https://github.com/Latias94/hodox/blob/main/docs/adr/README.md). For a replacement, create the next `ADR-NNNN-slug.md`, name the predecessor in `Supersedes` and document trade-offs and verification. Update the earlier record's status with a link back. Refresh the index and architecture map as needed.
+For the `v0.3.0` release line, read the [architecture map](https://github.com/Latias94/hodox/blob/main/ARCHITECTURE.md) and [decision index](https://github.com/Latias94/hodox/blob/main/docs/adr/README.md). For a replacement, create the next `ADR-NNNN-slug.md`, name the predecessor in `Supersedes` and document trade-offs and verification. Update the earlier record's status with a link back. Refresh the index and architecture map as needed.
 
 Keep `hodox-avoid` independent, both runtime features additive and offline producers outside the shipping dependency graph. Retain minimized failures as tests against an independent oracle.
 
@@ -29,9 +29,14 @@ cargo check -p hodox --no-default-features --features 2d
 cargo check -p hodox --no-default-features --features 3d
 cargo check -p hodox --no-default-features --features 2d,3d
 cargo check -p hodox-avoid --no-default-features
+cargo check -p hodox-grid --no-default-features
+cargo run -p hodox-grid --no-default-features --example tactics_and_flow
 cargo check -p hodox --target wasm32-unknown-unknown --no-default-features --features 2d
 cargo check -p hodox --target wasm32-unknown-unknown --no-default-features --features 3d
 cargo check -p hodox-avoid --target wasm32-unknown-unknown --no-default-features
+cargo check -p hodox-grid --target wasm32-unknown-unknown --no-default-features
+RUSTFLAGS="-C target-feature=+simd128" cargo check -p hodox-grid --target wasm32-unknown-unknown --no-default-features
+cargo check -p hodox-cook --target wasm32-unknown-unknown --no-default-features --features 2d,3d
 ```
 
 For runtime changes, [run the qualification fixtures](../../benchmarks/qualification/) and record the relevant host evidence.

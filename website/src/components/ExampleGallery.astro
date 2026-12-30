@@ -8,6 +8,7 @@ const examples = [
   ['orca_doorway', 'Share a doorway', 'ORCA · 30 agents'],
   ['bake_cook_mount', 'Bake a level', '2D + 3D · HODXBN v1'],
   ['host_full_stack', 'Replay four ticks', 'Host · HODXCP/DL v2'],
+  ['tactics_and_flow', 'Scout two exits', 'Grid · Tactics and flow'],
 ];
 ---
 <nav class="gallery not-content" aria-label="Browse examples">
@@ -53,6 +54,13 @@ const examples = [
             <path d="M39 57H201" stroke="#38bdf8"/>
             {[39,93,147,201].map(x=><circle cx={x} cy="57" r="8" fill="#2dd4bf"/>)}
             <path d="M201 39Q147-5 93 39L106 38M93 39 95 26" stroke="#f59e0b" fill="none" stroke-width="3"/>
+          </>}
+          {index === 8 && <>
+            <path d="M40 15H200V79H40Z M72 15V79 M104 15V79 M136 15V79 M168 15V79 M40 47H200"/>
+            <path d="M104 15H136V47H104Z" fill="#784816" stroke="#f59e0b"/>
+            <path d="M56 31 88 63H152L184 31M152 63H184" fill="none" stroke="#77ffe4" stroke-width="3"/>
+            <circle cx="56" cy="31" r="5" fill="#77ffe4"/>
+            <circle cx="184" cy="31" r="5" fill="#f59e0b"/><circle cx="184" cy="63" r="5" fill="#f59e0b"/>
           </>}
         </g>
       </svg>

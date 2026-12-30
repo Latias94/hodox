@@ -1,28 +1,30 @@
 ---
 title: Installation
-description: Select the Rust crates for surface queries, offline assets and local steering.
+description: Select the Rust crates for grid and surface queries, offline assets and local steering.
 ---
 
-The `v0.2.0` crates use Edition 2024 and require **Rust 1.88 or newer**. For the quickstart, add these dependencies to `Cargo.toml`.
+The `v0.3.0` crates use Edition 2024 and require **Rust 1.88 or newer**. For the quickstart, add these dependencies to `Cargo.toml`.
 
 ```toml
 [dependencies]
-hodox = { version = "0.2", default-features = false, features = ["2d", "3d"] }
-hodox-cook = { version = "0.2", default-features = false, features = ["2d", "3d"] }
+hodox-grid = "0.3"
+hodox = { version = "0.3", default-features = false, features = ["2d", "3d"] }
+hodox-cook = { version = "0.3", default-features = false, features = ["2d", "3d"] }
 ```
 
-Add `hodox-avoid = "0.2"` for steering. Put `hodox-bake` in your offline tool with `version = "0.2"` and the relevant [producer features](../feature-flags/).
+For [cell-based navigation](../../guides/grid-navigation/), `hodox-grid` alone is enough. Add `hodox-avoid = "0.3"` for steering. Put `hodox-bake` in your offline tool with `version = "0.3"` and the relevant [producer features](../feature-flags/).
 
 Enable only `2d` for XY maps, only `3d` for walkable XZ surfaces with Y elevation, or both for a mixed simulation. Both facades use the same scalar types. All default feature sets are empty.
 
 | Add this crate | When you need it |
 | --- | --- |
 | `hodox` | Publish navigation worlds, query paths and retain snapshots. |
-| `hodox-cook` | Slice indexed surfaces, load HODX bundles or transfer logical state. |
+| `hodox-grid` | Plan square and hex routes, compute movement ranges, visibility and shared flow fields. |
+| `hodox-cook` | Compile tilemaps, slice indexed surfaces, load HODX bundles or transfer logical state. |
 | `hodox-avoid` | Choose local velocities independently of pathfinding. |
 | `hodox-bake` | Generate indexed surfaces from authoring data in an offline tool. |
 | `hodox-oracle` | Verify the workspace against exact geometry and reference search. This crate is unpublished. |
 
-The first three crates use `#![no_std]` with `alloc`. Supply an allocator in a bare-metal host. `hodox::verim` and `hodox_avoid::verim` expose the math types that match each crate. The dimension preludes also import `DeterministicFpGuard` and `DVec2` or `DVec3`.
+The first four crates use `#![no_std]` with `alloc`. Supply an allocator in a bare-metal host. `hodox::verim` and `hodox_avoid::verim` expose the math types that match each crate. The dimension preludes also import `DeterministicFpGuard` and `DVec2` or `DVec3`.
 
 Run `cargo check` in the application, then [mount your first surface](../quickstart/). For browser builds, install `rustup target add wasm32-unknown-unknown` and see the [sandbox build](../../reference/sandbox/).

@@ -4,9 +4,9 @@
 
 # hodox
 
-**Deterministic navigation for Rust · v0.2.0**
+**Deterministic navigation for Rust · v0.3.0**
 
-Plan routes on 2D and 3D walkable surfaces, steer around obstacles and rewind a simulation tick. Pure Rust, with bit-identical replay across five tested ARM, x86 and WebAssembly targets.
+Plan turns on square or hex grids, walk continuous 2D and 3D surfaces, steer around obstacles and rewind a simulation tick.
 
 [![CI](https://github.com/Latias94/hodox/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/hodox/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/hodox.svg)](https://crates.io/crates/hodox)
@@ -22,6 +22,8 @@ Plan routes on 2D and 3D walkable surfaces, steer around obstacles and rewind a 
 
 ## Highlights
 
+- **Plan a turn.** Use `hodox-grid` for integer A\*, jump point search, movement ranges with zones of control, symmetric visibility and shared multi-goal flow fields.
+- **Build a surface from cells.** Compile rectangular or axial hex maps at runtime with `hodox-cook` without `spade`. Rebuild an aligned rectangular chunk while keeping neighboring geometry intact.
 - **Plan and move.** Choose the cheapest reachable goal with `find_path_to_any`, stop or slide along walls and update the live corridor from the faces actually visited.
 - **Edit a running world.** Change a face’s area without rebuilding geometry. Carve boxes or convex footprints on moving islands and publish both sides of a blocked seam together.
 - **Board moving platforms.** Bind a gangplank to every connected incident face at its endpoints. Close admission while the host finishes committed crossings.
@@ -30,11 +32,55 @@ Plan routes on 2D and 3D walkable surfaces, steer around obstacles and rewind a 
 
 ## 30-second quickstart
 
-Use Rust **1.88+**. Enable either dimension or both.
+Use Rust **1.88+**. Choose the crate that matches how your units move.
+
+### Grid · Plan a turn on axial hexes
+
+Add `hodox-grid = "0.3"` to `[dependencies]`. A budget of 20 buys two default hex steps.
+
+```rust
+use hodox_grid::{verim::fp_guard::DeterministicFpGuard, *};
+
+fn main() -> Result<(), GridError> {
+    let _guard = DeterministicFpGuard::enter();
+    let grid = ChunkedGrid::from_dimensions(GridTopology::Hex, 8, 8, 4)?;
+    let mut scratch = GridScratch::with_capacity(64);
+    let mut range = ReachableRange::with_capacity(64);
+    compute_reachable_into(&grid, GridCell::axial(1, 2), 20,
+        &AreaMaskRule::default(), SearchOptions::default(), &mut scratch, &mut range)?;
+    assert_eq!(range.cost(GridCell::axial(3, 0)), Some(20));
+    Ok(())
+}
+```
+
+### Tilemap · Compile and mount two tiles at runtime
+
+Use `hodox-cook = { version = "0.3", features = ["2d"] }`. Compilation works with empty features. The `2d` bridge mounts the result.
+
+```rust
+use hodox_cook::{TileGridSpec, Tilemap2d, TilemapMeshMode, compile_tilemap_2d,
+    hodox::verim::fp_guard::DeterministicFpGuard, mount_bundle_2d};
+
+fn main() {
+    let _guard = DeterministicFpGuard::enter();
+    let open = [true, false, true, true, true, true, true, true];
+    let map = Tilemap2d::from_bool_grid(4, 2, 1., &open, None);
+    let bundle = compile_tilemap_2d(&map, TileGridSpec::origin_zero(2.),
+        TilemapMeshMode::PerCell).unwrap();
+    assert_eq!(bundle.seams.len(), 1);
+    let _world = mount_bundle_2d(&bundle).unwrap();
+}
+```
+
+For stable cell slots use `PerCell`. `GreedyRectMerged` combines same-area rectangles within each tile and can change route costs. See the [runtime tilemap guide](https://frankorz.com/hodox/guides/baking-and-cooking/#runtime-tilemaps) for incremental edits.
+
+### Surface queries
+
+Enable either `hodox` dimension or both.
 
 ```toml
 [dependencies]
-hodox = { version = "0.2", default-features = false, features = ["2d", "3d"] }
+hodox = { version = "0.3", default-features = false, features = ["2d", "3d"] }
 ```
 
 ### 2D · Mount a tile, find a path, and walk the surface
@@ -170,43 +216,44 @@ For **one decision** in a 33-agent scene, `solve_orca_agent` took **1.250 µs** 
 
 ## Qualification
 
-**Gate A passed for v0.2.0.** Four replay scenarios produced zero differing bits across `aarch64-macos+neon`, `x86_64-windows+sse2`, `x86_64-windows+avx2`, `wasm32-wasi+scalar` and `wasm32-wasi+simd128`. The combined BLAKE3 digest was `da876ef63000ccb4538e14d65e5f3711bea9b78a401c8ed57b5d561e6c3078cf`.
+**Gate A · v0.3.0** — Five scenarios matched on `aarch64-macos+neon`, `wasm32-wasi+scalar` and `wasm32-wasi+simd128`. Windows x86_64 SSE2 and AVX2 checks are pending. The combined BLAKE3 digest is `e12fafca1487e4a46032b97981c4e53944a9a70da98fa048ca4ca1eab1805b03`.
 
-- Workspace nextest passed **461/461** on both macOS aarch64 and Windows x86_64 MSVC.
-- Fuzz nextest passed **15/15** across 5 drivers and 5,120+ inputs. Sandbox nextest passed **7/7** and doctests passed **9/9**, including the compile-fail guard.
+Scenario 5 follows grid paths and visibility through rollback, feeds flow and walls into ORCA and checks runtime tilemap recovery. The allocation counter observed zero heap allocations in the provisioned hot queries across all five scenarios. Run `cargo run --release --locked -p hodox-oracle --bin parity_runner` to compare digests.
 
-**Gate B is pending for v0.2.0.** The historical **v0.1.0** run passed in `nara` (`tests/hodox_gate_b.rs`). The next [host cutover](https://frankorz.com/hodox/benchmarks/qualification/) targets `solve_orca_agent`, `area_overrides`, `move_along_surface`, `WalkableDomain2d`, `TiledBaker3d` and `HODXCP/DL v2`.
+**Gate B** passed in `nara` for `v0.2.0`. The `v0.3.0` [host migration](https://frankorz.com/hodox/benchmarks/qualification/) is pending.
 
 ## Workspace architecture
 
-All four crates use Edition 2024, Rust 1.88+ and `#![forbid(unsafe_code)]`. The three runtime crates use `#![no_std]` with `alloc`.
+All five publishable crates use Edition 2024, Rust 1.88+ and `#![forbid(unsafe_code)]`. The four runtime crates use `#![no_std]` with `alloc`.
 
 | Crate | Role | `no_std` | Dependencies |
 | --- | --- | :---: | --- |
 | [hodox](https://github.com/Latias94/hodox/tree/main/crates/hodox) | 2D/3D routes, live corridors, motion, moving islands, area policy, carving and rollback | Yes (`alloc`) | `verim`, `blake3` (`pure`) |
 | [hodox-avoid](https://github.com/Latias94/hodox/tree/main/crates/hodox-avoid) | Single-agent and batch ORCA, platform velocity frames | Yes (`alloc`) | `verim` only |
-| [hodox-cook](https://github.com/Latias94/hodox/tree/main/crates/hodox-cook) | Indexed cooking, `HODXBN v1`, `HODXCP v2`, `HODXDL v2` and portable recovery | Yes (`alloc`) | `hodox`, `verim`, `blake3` |
-| [hodox-bake](https://github.com/Latias94/hodox/tree/main/crates/hodox-bake) | Offline `WalkableDomain2d`, tilemaps, heightfields and incremental `TiledBaker3d` | `std` | `hodox-cook`, optional `spade`, `rerecast`, `blake3` |
+| [hodox-grid](https://github.com/Latias94/hodox/tree/main/crates/hodox-grid) | Square and hex routes, tactics, visibility, flow fields, walls and rollback | Yes (`alloc`) | `verim`, `blake3` (`pure`) |
+| [hodox-cook](https://github.com/Latias94/hodox/tree/main/crates/hodox-cook) | Runtime tilemap and indexed mesh compilation, `HODXBN v1`, `HODXCP v2`, `HODXDL v2` and portable recovery | Yes (`alloc`) | `hodox`, `verim`, `blake3` |
+| [hodox-bake](https://github.com/Latias94/hodox/tree/main/crates/hodox-bake) | Offline `WalkableDomain2d`, spline contours, heightfields and incremental `TiledBaker3d` | `std` | `hodox-cook`, optional `spade`, `rerecast`, `blake3` |
 
 Verification and tooling live in [`hodox-oracle`](https://github.com/Latias94/hodox/tree/main/crates/hodox-oracle), [`bench/`](https://github.com/Latias94/hodox/tree/main/bench), [`fuzz/`](https://github.com/Latias94/hodox/tree/main/fuzz), [`sandbox/`](https://github.com/Latias94/hodox/blob/main/sandbox/README.md), and [`website/`](https://github.com/Latias94/hodox/tree/main/website).
 
 ## Cargo features
 
-All four crates use `default = []`. A 3D runtime with ORCA and bundle loading needs these dependencies.
+All five publishable crates use `default = []`. A 3D runtime with ORCA and bundle loading needs these dependencies.
 
 ```toml
 [dependencies]
-hodox = { version = "0.2", default-features = false, features = ["3d"] }
-hodox-avoid = { version = "0.2", default-features = false }
-hodox-cook = { version = "0.2", default-features = false, features = ["3d"] }
+hodox = { version = "0.3", default-features = false, features = ["3d"] }
+hodox-avoid = { version = "0.3", default-features = false }
+hodox-cook = { version = "0.3", default-features = false, features = ["3d"] }
 ```
 
 | Crate | Features | Effect |
 | --- | --- | --- |
 | `hodox` | `2d`, `3d`, `std` | Additive XY / XYZ facades (`hodox::d2`, `hodox::d3`) and optional `verim/std` AVX2 detection |
 | `hodox-avoid` | `std` | Optional `verim/std` runtime SIMD detection |
+| `hodox-grid` | `std` | All grid algorithms work with empty features. `std` forwards `verim/std` |
 | `hodox-cook` | `2d`, `3d`, `std` | Enables dimension-specific mounting, `capture_portable_2d` / `capture_portable_3d` and restore bridges |
-| `hodox-bake` | `2d`, `3d-rerecast` | Offline `spade` 2D triangulation / tilemap baking and `rerecast = "=1.0.0"` 3D baking |
+| `hodox-bake` | `2d`, `3d-rerecast` | Offline polyline helpers, `spade` 2D triangulation and `rerecast = "=1.0.0"` 3D baking |
 
 ## Examples
 
@@ -219,6 +266,7 @@ Run examples from the workspace root with `cargo run -p <crate> --example <name>
 | [`moving_ship_boarding`](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/moving_ship_boarding.rs) | `hodox` (`3d`) | Moving `NavIsland` deck with `Open → DrainOnly → Closed` boarding |
 | [`dynamic_carve_and_rollback`](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/dynamic_carve_and_rollback.rs) | `hodox` (`2d`) | Cross-seam Tier 1 carving, budget deferral, and CoW rollback |
 | [`provisional_streaming`](https://github.com/Latias94/hodox/blob/main/crates/hodox/examples/provisional_streaming.rs) | `hodox` (`2d`) | Provisional tile replacement, cancel isolation, `TileOwner` retirement |
+| [`tactics_and_flow`](https://github.com/Latias94/hodox/blob/main/crates/hodox-grid/examples/tactics_and_flow.rs) | `hodox-grid` | Square JPS, zones of control, hex A\*, visibility, two exits and directed walls |
 | [`orca_doorway`](https://github.com/Latias94/hodox/blob/main/crates/hodox-avoid/examples/orca_doorway.rs) | `hodox-avoid` | Narrow-doorway crowd with single-radius wall clearance |
 | [`bake_cook_mount`](https://github.com/Latias94/hodox/blob/main/crates/hodox-bake/examples/bake_cook_mount.rs) | `hodox-bake` (`2d,3d-rerecast`) | Offline 2D/3D bake → `HODXBN v1` encode → runtime mount |
 | [`host_full_stack`](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/examples/host_full_stack.rs) | `hodox-oracle` (`--all-features`) | Fixed-tick `solve_orca_agent`, `move_along_surface`, corridor update and `HODXCP/DL v2` recovery |

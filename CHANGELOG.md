@@ -1,11 +1,24 @@
 # Changelog
 
-All notable changes to `hodox`, `hodox-avoid`, `hodox-cook`, and `hodox-bake` are documented in this file.
+All notable changes to `hodox`, `hodox-avoid`, `hodox-grid`, `hodox-cook`, and `hodox-bake` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.3.0] - 2026-12-30
+
+### Added
+
+- Plan on square and axial hex maps with the standalone `hodox-grid` crate. Use A\* or jump point search, movement ranges with zones of control, multi-goal flow fields, line of sight and symmetric visibility. Retain copy-on-write snapshots and extract directed walls for avoidance.
+- Compile rectangular and hex tilemaps at runtime with `hodox-cook` without `spade`. Rebuild aligned rectangular tiles independently with `PerCell` or `GreedyRectMerged` and reconnect them using border witnesses.
+- Turn sampled splines into closed contours or stroked walkable domains with `hodox-bake`.
+
+### Changed
+
+- `hodox-bake` reuses the rectangular tilemap compiler from `hodox-cook` and retains its offline entry points. The HODX wire formats are unchanged.
+- Gate A now covers five scenarios, including grid steering, ORCA and tilemap recovery. The combined digest uses the `hodox.gate-a.v3` domain.
 
 ## [0.2.0] - 2026-12-29
 
@@ -62,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hodox-bake`: Added offline `std` surface baking for 2D contours/holes and solid tilemaps (`bake_2d_contours`, `Tilemap2d` via `spade`, `2d` feature) and 3D triangle soups, tiled voxel worlds, and heightfields (`bake_3d_mesh`, `TiledVoxelBaker`, `Heightfield3d` via `rerecast = "=1.0.0"`, `3d-rerecast` feature) with translation-invariant and triangle-permutation-invariant canonical bundle output.
 - Tooling, Verification & Docs: Added `hodox-oracle` (`BigRational` exact geometry and exhaustive Dijkstra oracles, `ddmin` failure minimizer, counting-allocator zero-allocation gates, and 5-target cross-ISA `parity_runner` matching BLAKE3 digest `b5764cc2525fe970123b8a7d441b8acec3bb229bb4a5f84e46c5a6fb8b613809` across `aarch64-macos+neon`, `x86_64-windows+sse2`, `x86_64-windows+avx2`, `wasm32-wasi+scalar`, and `wasm32-wasi+simd128`), 8 runnable examples, host integration guide, 18-operation release percentile benchmark harness (`bench/`), 5 fuzz drivers (`fuzz/`), interactive WASM32 sandbox (`sandbox/`), Astro Starlight documentation site (`website/`), and verified ADR-0006 Gate B host migration in `nara`.
 
-[Unreleased]: https://github.com/Latias94/hodox/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Latias94/hodox/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Latias94/hodox/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Latias94/hodox/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Latias94/hodox/releases/tag/v0.1.0

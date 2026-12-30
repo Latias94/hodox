@@ -1,6 +1,6 @@
 # Integrating hodox into a fixed-tick host
 
-This guide targets `hodox v0.2.0`. A pedestrian walks toward a ship. A crate lands across a tile seam, the deck turns, and the server corrects the last four ticks. Who decides whether the pedestrian can finish boarding?
+This guide targets `hodox v0.3.0`. A pedestrian walks toward a ship. A crate lands across a tile seam, the deck turns, and the server corrects the last four ticks. Who decides whether the pedestrian can finish boarding?
 
 The host records the boarding commitment and the pedestrian’s motion. `hodox` publishes the walkable surface and decides whether a **new** crossing can start. `hodox-avoid` proposes a velocity in the frame the host supplies. Keep those responsibilities separate through rollback.
 
@@ -31,6 +31,16 @@ After a correction, restore the Sim World immediately. In the View World, save `
 - [Planar surfaces](../crates/hodox/examples/hello_2d.rs) use XY. Positive yaw is counterclockwise about +Z. Convert screen-down Y once at the boundary.
 - [Ramps and bridges](../crates/hodox/examples/hello_3d.rs) use XZ with +Y up. Positive right-handed yaw about +Y takes +X toward −Z. Keep the character’s foot elevation. At the same XZ, a probe at Y = 0.1 and another at Y = 3.1 can belong to different floors. Limit `nearest_surface` with world half-extents appropriate to the expected floor.
 - [Bake and mount](../crates/hodox-bake/examples/bake_cook_mount.rs) uses offline `hodox-bake`, then `hodox-cook` to encode, decode and mount HODXBN v1. Use the selected product’s `AgentProfile` in the filter. Two endpoints touching at a tile cut need source connectivity and an admitted interval for that profile. Preserve source indices and register both sides of a seam in one transaction.
+
+### Run a grid turn or rebuild a continuous surface
+
+For discrete movement, keep a `hodox_grid::ChunkedGrid` in the Sim World. Capture a copy-on-write `GridSnapshot` with `capture_snapshot()` alongside the host tick. On correction, call `restore_snapshot(&saved)` and restore occupancy, orders and queued jobs from that same tick. `digest()` checks logical terrain. Recompute derived fields after a rollback.
+
+Give each worker a `GridScratch` sized for discovered cells including the frontier, pending shadow rows and nearby boundary cells. Provision separate output buffers. On `GridError::ScratchTooSmall`, discard partial output and retry with larger buffers. The [tactics example](../crates/hodox-grid/examples/tactics_and_flow.rs) separates a unit’s `StopOnEnter` rule from the squad’s shared terrain field.
+
+For steering, scale `sample_flow_direction` by desired speed. Call `extract_wall_segments_into` with the same projection and area mask. Preserve endpoint order and clearance, use `try_rebase_f32` with the agent’s local origin, supply a height span and pass the resulting `hodox_avoid::WallSegment` values to `solve_orca_agent`.
+
+For continuous movement, use `hodox-cook` with `2d` to mount a rectangular or hex map. For incremental rectangular edits, align each chunk to one `TileGridSpec` tile. Cache `TileBakeResult2d` values, including loaded empty chunks. Rebuild dirty chunks with `compile_tilemap_2d_tile`, reconcile their border witnesses with retained neighbors using `reconcile_tilemap_seams_2d`, then stage `apply_tilemap_tile_2d` in one transaction. Update the bundle used for checkpoint export after a successful commit. [Scenario 5](../crates/hodox-oracle/src/parity/grid.rs) compares an incremental edit with a full rebuild in each mesh mode.
 
 ### Prepare assets offline
 
@@ -253,4 +263,4 @@ These cases describe integration hazards. Each link names a regression run again
 | Godot NavigationServer · An obstacle is expected to yield | Use `PassiveObstacle` and assign the full correction to the pedestrian. | [`godot_60354_64220_passive_disc_never_shares_responsibility`](../crates/hodox-oracle/tests/contracts/m8_competitor_stress/avoidance.rs) |
 | A\* Pathfinding Project · Deck walls collapse during float conversion | Call `rebased_ends_f32` and `rebased_height_span_f32` before handing walls to avoidance. | [`astar_moving_ship_subtracts_binary64_origin_before_wall_conversion`](../crates/hodox-oracle/tests/contracts/m8_competitor_stress/avoidance.rs) |
 
-See the [architecture map](../ARCHITECTURE.md) and [decision index](adr/README.md) for the v0.2.0 contracts.
+See the [architecture map](../ARCHITECTURE.md) and [decision index](adr/README.md) for the v0.3.0 contracts.

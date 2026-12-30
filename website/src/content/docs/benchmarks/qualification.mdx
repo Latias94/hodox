@@ -6,9 +6,11 @@ import GateA from '../../../components/GateA.astro';
 
 ## Gate A execution evidence
 
-**Gate A passed for v0.2.0 (2026-12-29).** `parity_runner` combines four scenarios under `DeterministicFpGuard`. All five executions produced the same BLAKE3 digest with zero differing bits.
+**v0.3.0 · 2026-12-30.** `parity_runner` combines five scenarios under `DeterministicFpGuard` in the `hodox.gate-a.v3` domain. The macOS and two WASI runs agree. Both Windows builds await verification.
 
 <GateA />
+
+The [allocation test](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/tests/contracts/m7_gate_a.rs) measured zero heap allocations for provisioned hot queries in all five scenarios. Scratch setup, terrain edits, compilation and checkpoint codecs run outside the probe.
 
 The two WASI rows represent executed builds. Browser compilation is a separate check. To compare the native digest, run the following command from the workspace root.
 
@@ -18,12 +20,12 @@ cargo run --release --locked -p hodox-oracle --bin parity_runner
 
 ## Fuzz smoke and independent checks
 
-| v0.2.0 suite | Verified result |
+| v0.3.0 suite · macOS ARM64 | Verified result |
 | --- | --- |
-| Workspace nextest | **461/461** on both macOS aarch64 and Windows x86_64 MSVC |
+| Workspace nextest | **496/496** |
 | Fuzz nextest | **15/15** with 5,120+ inputs across 5 drivers |
 | Sandbox nextest | **7/7** |
-| Doctests | **9/9** including the compile-fail guard |
+| Doctests | **15/15** including the compile-fail guard |
 
 ```sh
 cargo nextest run --workspace --all-features
@@ -64,6 +66,6 @@ Inspect the [runtime fixtures](https://github.com/Latias94/hodox/blob/main/crate
 
 ## Gate B host migration
 
-**Gate B is pending for v0.2.0.** The direct `nara` cutover targets `solve_orca_agent`, `area_overrides`, `move_along_surface`, `WalkableDomain2d`, `TiledBaker3d` and `HODXCP/DL v2`. It requires its own host run.
+**Gate B passed in `nara` for v0.2.0.** The v0.3.0 host migration is pending. Its evidence is separate from the library replay above.
 
 **Historical result for v0.1.0.** Gate B passed in `nara` through `tests/hodox_gate_b.rs`. The host suite covered 2D navigation, stacked floors and boarding, streaming and rollback.
