@@ -66,10 +66,12 @@ mod arrangement;
 #[cfg(feature = "2d")]
 mod bake2d;
 #[cfg(feature = "2d")]
+mod spline2d;
+#[cfg(feature = "2d")]
 mod tilemap2d;
 #[cfg(feature = "2d")]
 #[cfg_attr(docsrs, doc(cfg(feature = "2d")))]
-pub use {bake2d::*, tilemap2d::*};
+pub use {bake2d::*, spline2d::*, tilemap2d::*};
 
 #[cfg(feature = "3d-rerecast")]
 mod bake3d;
@@ -160,13 +162,13 @@ fn check_grid(width: usize, height: usize, step: f64) -> Result<usize, BakeError
         .filter(|&n| n <= u32::MAX as usize / 6)
         .ok_or(BakeError::InvalidSurface)
 }
-#[cfg(any(feature = "2d", feature = "3d-rerecast"))]
+#[cfg(feature = "3d-rerecast")]
 fn faithful_delta(actual: f64, expected: f64) -> bool {
     // Leave room for rounding a long decimal grid, while bounding the
     // relative error of each individual cell, independent of world offset.
     actual.is_finite() && (actual - expected).abs() <= expected.abs() * 1e-9
 }
-#[cfg(any(feature = "2d", feature = "3d-rerecast"))]
+#[cfg(feature = "3d-rerecast")]
 fn axis(origin: f64, step: f64, n: usize) -> Result<Vec<f64>, BakeError> {
     if !step.is_finite() || step <= 0. {
         return Err(BakeError::InvalidSurface);

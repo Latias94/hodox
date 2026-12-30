@@ -56,6 +56,7 @@ fn assert_avoids(p: [f64; 2], end: [f64; 2], bounds: [f64; 4]) {
 mod planar {
     mod arrangement;
     mod oracle;
+    mod spline;
     mod stress;
     use super::*;
     use hodox_cook::{CookedBundle2d, DVec2 as P, mount_bundle_2d, orient_2d};

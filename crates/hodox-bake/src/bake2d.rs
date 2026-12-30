@@ -103,15 +103,28 @@ impl RawSurface2d {
 }
 
 /// Split intersecting rings and emit CCW triangles with edge-connected vertex fans.
+/// For unions without area regions, discard constraints internal to the union
+/// before producing the final triangles.
 pub fn bake_surface_2d(input: &RawSurface2d) -> Result<RawMesh2d, BakeError> {
     check_costs(&input.area_costs)?;
-    arrangement::triangulate(input)
+    arrangement::triangulate(input, None)
 }
 
 /// Compile the constrained surface and slice it on the requested grid.
+/// For multi-domain unions without area regions, a failed geometric cut is
+/// retried with grid lines included in the exact boundary arrangement.
 pub fn bake_surface_2d_to_bundle(
     input: &RawSurface2d,
     grid: TileGridSpec,
 ) -> Result<CookedBundle2d, BakeError> {
-    Ok(bake_surface_2d(input)?.compile(grid)?)
+    match bake_surface_2d(input)?.compile(grid) {
+        // A thin triangle cut can exceed the slicer's area error bound.
+        // Split constraints on exact grid lines first, preserving that bound.
+        Err(hodox_cook::CookError::InvalidGeometry)
+            if input.domains.len() > 1 && input.regions.is_empty() =>
+        {
+            Ok(arrangement::triangulate(input, Some(grid))?.compile(grid)?)
+        }
+        result => Ok(result?),
+    }
 }

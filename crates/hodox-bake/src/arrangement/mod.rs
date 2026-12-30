@@ -1,5 +1,6 @@
 //! Exact ring splitting, constrained triangulation and dual face labeling.
 mod rings;
+pub(crate) use rings::canonical_ring;
 
 use crate::{BakeError, NavAreaId, RawSurface2d};
 use hodox_cook::{RawMesh2d, hodox::geometry::IntersectionLimits, orient_2d};
@@ -151,11 +152,7 @@ fn vertex_fans(cdt: &Cdt, areas: &[Option<NavAreaId>]) -> (Vec<Point>, Vec<u32>)
     (vertices, corners)
 }
 
-pub(super) fn triangulate(input: &RawSurface2d) -> Result<RawMesh2d, BakeError> {
-    let arrangement = rings::split(input, IntersectionLimits::default())?;
-    if input.domains.is_empty() {
-        return Err(BakeError::EmptySurface);
-    }
+fn constrain(arrangement: &Arrangement) -> Result<Cdt, BakeError> {
     let mut cdt = Cdt::new();
     let mut handles = Vec::with_capacity(arrangement.vertices.len());
     for &[x, y] in &arrangement.vertices {
@@ -177,7 +174,68 @@ pub(super) fn triangulate(input: &RawSurface2d) -> Result<RawMesh2d, BakeError> 
             return Err(BakeError::PrecisionLoss);
         }
     }
-    let labels = classify(&cdt, &arrangement, input);
+    Ok(cdt)
+}
+
+// Overlapping disks and strips introduce constraints completely inside the
+// union. Keeping them forces long, arbitrarily thin triangles along the stroke
+// that may not survive a rounded tile cut. For a single label the exact dual
+// classification reduces to parity across the retained boundary, holes included.
+fn union_boundary(cdt: &Cdt, labels: &[Option<NavAreaId>]) -> Arrangement {
+    let mut edges = BTreeSet::new();
+    let mut used = vec![false; cdt.num_vertices()];
+    for edge in cdt.undirected_edges() {
+        let e = edge.as_directed();
+        if labels[e.face().index()] != labels[e.rev().face().index()] {
+            let mut pair = e.vertices().map(|v| v.index());
+            pair.sort_unstable();
+            for i in pair {
+                used[i] = true;
+            }
+            edges.insert(pair);
+        }
+    }
+    let mut vertices = Vec::new();
+    let mut indices = vec![0; used.len()];
+    for v in cdt.vertices().filter(|v| used[v.index()]) {
+        indices[v.index()] = vertices.len() as u32;
+        vertices.push([v.position().x, v.position().y]);
+    }
+    Arrangement {
+        vertices,
+        roles: vec![Role::Outer(0)],
+        edges: edges
+            .into_iter()
+            .map(|pair| (pair.map(|i| indices[i]), vec![0]))
+            .collect(),
+    }
+}
+
+pub(super) fn triangulate(
+    input: &RawSurface2d,
+    grid: Option<crate::TileGridSpec>,
+) -> Result<RawMesh2d, BakeError> {
+    let arrangement = rings::split(input, IntersectionLimits::default())?;
+    if input.domains.is_empty() {
+        return Err(BakeError::EmptySurface);
+    }
+    let mut cdt = constrain(&arrangement)?;
+    let mut labels = classify(&cdt, &arrangement, input);
+    if input.domains.len() > 1 && input.regions.is_empty() {
+        let boundary = union_boundary(&cdt, &labels);
+        if boundary.edges.is_empty() {
+            return Err(BakeError::EmptySurface);
+        }
+        if grid.is_some() || boundary.edges.len() < arrangement.edges.len() {
+            let boundary = if let Some(grid) = grid {
+                rings::cut_union(&boundary, grid)?
+            } else {
+                boundary
+            };
+            cdt = constrain(&boundary)?;
+            labels = classify(&cdt, &boundary, input);
+        }
+    }
     let (vertices, corners) = vertex_fans(&cdt, &labels);
     let mut faces = Vec::new();
     for face in cdt.inner_faces() {

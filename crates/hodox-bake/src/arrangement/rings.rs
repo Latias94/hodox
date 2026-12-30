@@ -1,5 +1,5 @@
 use super::{Point, Role};
-use crate::{BakeError, RawSurface2d, zero};
+use crate::{BakeError, RawSurface2d, TileGridSpec, zero};
 use hodox_cook::{
     hodox::{
         geometry::{IntersectionError, IntersectionLimits, split_segments_2d},
@@ -55,7 +55,11 @@ fn validate(edges: &[[Point; 2]]) -> Result<(), BakeError> {
     Ok(())
 }
 
-fn append_ring(points: &[Point], segments: &mut Vec<[Point; 2]>) -> Result<(), BakeError> {
+pub(crate) fn canonical_ring(points: &[Point]) -> Result<Vec<Point>, BakeError> {
+    append_ring(points, &mut Vec::new())
+}
+
+fn append_ring(points: &[Point], segments: &mut Vec<[Point; 2]>) -> Result<Vec<Point>, BakeError> {
     let mut ring: Vec<_> = points.iter().map(|p| p.map(zero)).collect();
     if ring.first() == ring.last() {
         ring.pop();
@@ -85,7 +89,8 @@ fn append_ring(points: &[Point], segments: &mut Vec<[Point; 2]>) -> Result<(), B
             .zip(ring.iter().cycle().skip(1))
             .map(|(&a, &b)| [a, b]),
     );
-    validate(&segments[start..])
+    validate(&segments[start..])?;
+    Ok(ring)
 }
 
 pub(super) struct Arrangement {
@@ -94,6 +99,55 @@ pub(super) struct Arrangement {
     // Simple rings cross each atomic edge at most once. Parity is independent
     // of direction, including when neighboring domains traverse it oppositely.
     pub edges: BTreeMap<[u32; 2], Vec<usize>>,
+}
+
+// Insert grid cuts into the same exact arrangement as the source rings.
+// These constraints carry no membership and never toggle domain coverage.
+fn add_grid(
+    segments: &mut Vec<[Point; 2]>,
+    grid: TileGridSpec,
+    limits: IntersectionLimits,
+) -> Result<(), BakeError> {
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    for p in segments.iter().flatten() {
+        for i in 0..2 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+    }
+    let first = grid.coord_at(lo)?;
+    let last = grid.coord_at(hi)?;
+    let counts = [
+        first.0.abs_diff(last.0) as usize,
+        first.1.abs_diff(last.1) as usize,
+    ];
+    if counts[0].saturating_mul(counts[1]) > limits.max_vertices
+        || counts[0].saturating_add(counts[1])
+            > limits.max_subdivisions.saturating_sub(segments.len())
+    {
+        return Err(BakeError::BudgetExceeded);
+    }
+    for axis in 0..2 {
+        let mut coord = first;
+        for _ in 0..counts[axis] {
+            let line = grid.bounds(coord)?[axis][1];
+            if line >= hi[axis] {
+                break;
+            }
+            let mut pair = [lo, hi];
+            for p in &mut pair {
+                p[axis] = line;
+            }
+            segments.push(pair);
+            if axis == 0 {
+                coord.0 += 1;
+            } else {
+                coord.1 += 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn split(
@@ -124,12 +178,39 @@ pub(super) fn split(
     for (i, region) in input.regions.iter().enumerate() {
         add(Role::Region(i), &region.contour)?;
     }
-    let split = split_segments_2d(&segments, limits)?;
+    split_edges(&segments, roles, &owners, limits)
+}
+
+pub(super) fn cut_union(
+    boundary: &Arrangement,
+    grid: TileGridSpec,
+) -> Result<Arrangement, BakeError> {
+    let mut segments: Vec<_> = boundary
+        .edges
+        .keys()
+        .map(|pair| pair.map(|i| boundary.vertices[i as usize]))
+        .collect();
+    let owners = vec![0; segments.len()];
+    let limits = IntersectionLimits::default();
+    add_grid(&mut segments, grid, limits)?;
+    split_edges(&segments, vec![Role::Outer(0)], &owners, limits)
+}
+
+fn split_edges(
+    segments: &[[Point; 2]],
+    roles: Vec<Role>,
+    owners: &[usize],
+    limits: IntersectionLimits,
+) -> Result<Arrangement, BakeError> {
+    let split = split_segments_2d(segments, limits)?;
     let mut edges = BTreeMap::<_, Vec<_>>::new();
-    for (chain, owner) in split.segments.iter().zip(owners) {
+    for (i, chain) in split.segments.iter().enumerate() {
         for edge in chain.windows(2) {
             let (a, b) = (edge[0], edge[1]);
-            edges.entry([a.min(b), a.max(b)]).or_default().push(owner);
+            let rings = edges.entry([a.min(b), a.max(b)]).or_default();
+            if let Some(&owner) = owners.get(i) {
+                rings.push(owner);
+            }
         }
     }
     Ok(Arrangement {

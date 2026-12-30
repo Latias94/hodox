@@ -44,7 +44,7 @@ fn label(input: &RawSurface2d, sample: Triangle) -> Option<NavAreaId> {
 }
 
 #[track_caller]
-fn verify(mesh: &RawMesh2d, expected: impl Fn(Triangle) -> Option<NavAreaId>) {
+pub(super) fn verify(mesh: &RawMesh2d, expected: impl Fn(Triangle) -> Option<NavAreaId>) {
     assert_eq!(mesh.triangles.len(), mesh.areas.len());
     let mut incident = vec![Vec::new(); mesh.vertices.len()];
     for (&triangle, &area) in mesh.triangles.iter().zip(&mesh.areas) {
