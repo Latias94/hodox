@@ -75,7 +75,20 @@ impl TileGridSpec {
     fn plane(self, axis: usize, index: i64) -> f64 {
         zero(self.origin[axis] + index as f64 * self.tile_size)
     }
-    pub(crate) fn bounds(self, coord: TileCoord) -> Result<[[f64; 2]; 2]> {
+    /// Locate a planar point by the grid's rounded half-open tile bounds.
+    pub fn coord_at(mut self, point: [f64; 2]) -> Result<TileCoord> {
+        self.origin = self.origin.map(zero);
+        self.validate()?;
+        if !point.iter().all(|x| x.is_finite()) {
+            return Err(CookError::InvalidGeometry);
+        }
+        Ok(TileCoord(
+            self.locate(0, point[0])?,
+            self.locate(1, point[1])?,
+        ))
+    }
+    /// Exact shared planes as `[[min_x, max_x], [min_y, max_y]]` in projection.
+    pub fn bounds(self, coord: TileCoord) -> Result<[[f64; 2]; 2]> {
         let mut bounds = [[0.; 2]; 2];
         for (axis, i) in [coord.0, coord.1].into_iter().enumerate() {
             let a = self.plane(axis, i64::from(i));

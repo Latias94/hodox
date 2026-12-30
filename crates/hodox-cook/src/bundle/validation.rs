@@ -4,7 +4,7 @@ use alloc::collections::BTreeSet;
 
 pub(super) type HalfEdge = (TileKey, (u32, u8));
 impl<const D: usize> CookedTile<D> {
-    fn validate(
+    pub(crate) fn validate(
         &self,
         profile: AgentProfile,
         bounds: [[f64; 2]; 2],

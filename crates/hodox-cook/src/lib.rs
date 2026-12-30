@@ -91,10 +91,12 @@ mod codec;
 pub mod delta;
 pub mod diff;
 pub mod slicer;
+pub mod tilemap;
 pub use bundle::*;
 pub use checkpoint::*;
 pub use delta::*;
 pub use slicer::*;
+pub use tilemap::*;
 mod quantization;
 pub use quantization::*;
 
