@@ -52,7 +52,7 @@ Add `crates/hodox-grid` to the root workspace as a peer of `hodox-avoid`:
 ### 4. Pure-integer search, unified Dijkstra core and explicit scratch
 
 - **Zero `thread_local!`**: Every query accepts caller-owned `&mut GridScratch` and provides both convenience allocating wrappers and zero-allocation `_into` entry points returning `Err(GridError::ScratchTooSmall)` when fixed capacity is exceeded.
-- **Exact `10 / 14` integer step cost**: Entering a cell with cost `c` pays `u64::from(c)` on cardinal / hex moves and `(14 * u64::from(c) + 5) / 10` on square diagonals. Heuristics use consistent admissible integer bounds (`min_cost * (10 * max + 4 * min) / 10` octile or `min_cost * hex_dist`) with canonical tie-break `(f, h, y, x)`.
+- **Exact `10 / 14` integer step cost**: Entering a cell with cost `c` pays `u64::from(c)` on cardinal / hex moves and `(14 * u64::from(c) + 5) / 10` on square diagonals. Heuristics use consistent admissible integer bounds (`(max - min) * min_cost + min * ((14 * min_cost + 5) / 10)` octile or `min_cost * hex_dist`) with canonical tie-break `(f, h, y, x)`.
 - **A\* and `Never`-only JPS**:
   - `find_path_astar` / `find_path_astar_into`: supports all topologies, arbitrary weights, `area_mask`, square `footprint >= 1`, `GridRule` (`Passable` / `Stoppable` / `StopOnEnter` ZOC), and explicit `max_expansions` + `max_scans` work budgets.
   - `find_path_jps` / `find_path_jps_into`: runs Jump Point Search ONLY on uniform-cost `GridTopology::Square8 { corner_cutting: CornerCutting::Never }` with `footprint == 1` and standard mask filtering, enforcing `max_scans` work budgets and checked `i32` bounds across chunk seams. Any other configuration cleanly falls back to exact A\* (`Always`/`AtLeastOne` JPS are deferred until independent pruning proofs are added).
@@ -86,7 +86,7 @@ Add `crates/hodox-grid` to the root workspace as a peer of `hodox-avoid`:
 ## Verification
 
 - Exhaustive oracle differential tests in `hodox-grid` and `hodox-oracle`:
-  - All 9,216 3×3 obstacle layouts + random multi-chunk signed grids verifying `Never` JPS == A\* == independent Dijkstra;
+  - All 512 3x3 obstacle layouts (9,216 ordered start-goal queries) + random multi-chunk signed grids verifying `Never` JPS == A\* == independent Dijkstra;
   - 28,056+ single-blocker Hex LOS cases verifying exact symmetry and 6-fold rotational/reflection invariance;
   - Square Symmetric Shadowcasting symmetry, expansive-wall and zero-float invariants;
   - Dedicated allocation-counting tests verifying 0 heap allocations on `_into` A\*, JPS, Dijkstra/FlowField, FOV and wall-segment extraction after warmup;

@@ -204,3 +204,66 @@ fn saddle_and_rebase() {
         Some([verim::Vec2::ZERO, verim::Vec2::X])
     );
 }
+
+#[test]
+fn rounded_inverse_respects_projected_half_open_planes() {
+    for (base, point, owner) in [
+        (-2147483648., -2_f64.powi(-24), i32::MAX),
+        (-1., -2_f64.powi(-55), 0),
+    ] {
+        let p = GridProjection::Orthogonal {
+            origin: DVec2::new(base, 0.),
+            cell_size: DVec2::ONE,
+        };
+        assert_eq!(p.world_to_cell(DVec2::new(point, 0.5)), Some(c(owner, 0)));
+        assert_eq!(
+            p.world_to_cell(DVec2::new(0., 0.5)),
+            owner.checked_add(1).map(|x| c(x, 0))
+        );
+        let p = GridProjection::IsoDiamond {
+            origin: DVec2::new(base, base),
+            tile_size: DVec2::splat(2.),
+        };
+        assert_eq!(p.world_to_cell(DVec2::new(point, 0.)), Some(c(owner, 0)));
+        assert_eq!(p.world_to_cell(DVec2::new(0., point)), Some(c(owner, -1)));
+    }
+}
+
+#[test]
+fn collapsed_diamonds_and_partially_collapsed_walls_are_rejected() {
+    let origin = DVec2::new(2_f64.powi(54), 0.);
+    let mut out = Vec::with_capacity(4);
+    let clearance = GridWallClearance::SolidBoundary;
+    assert_eq!(
+        extract_wall_segments_into(
+            &square(STRICT, 1),
+            GridProjection::IsoDiamond {
+                origin,
+                tile_size: DVec2::splat(2.),
+            },
+            origin,
+            2.,
+            1,
+            clearance,
+            &mut GridScratch::with_capacity(8),
+            &mut out
+        ),
+        Err(GridError::InvalidProjection)
+    );
+    assert!(out.is_empty());
+    for start in [DVec2::X, DVec2::Y].map(|v| v * 2_f64.powi(25)) {
+        let wall = GridWallSegment {
+            start,
+            end: start + DVec2::ONE,
+            clearance,
+        };
+        assert_eq!(wall.try_rebase_f32(DVec2::ZERO), None);
+        assert!(wall.try_rebase_f32(start).is_some());
+    }
+    let tiny = GridWallSegment {
+        start: DVec2::ZERO,
+        end: DVec2::splat(1e-30),
+        clearance,
+    };
+    assert!(tiny.try_rebase_f32(DVec2::ZERO).is_none());
+}

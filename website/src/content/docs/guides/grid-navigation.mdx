@@ -3,7 +3,7 @@ title: Grid navigation
 description: Plan a turn on square or hex terrain, check sight and steer a squad toward multiple exits.
 ---
 
-Use `hodox-grid = "0.3"` when a unit spends movement points cell by cell. For a character that can stop anywhere on a floor, [compile a continuous surface](../baking-and-cooking/#runtime-tilemaps) from the same source map.
+Use `hodox-grid = "0.3"` when a unit spends movement points cell by cell. For a character that can stop anywhere on a floor, [compile a continuous surface](../baking-and-cooking/#runtime-tilemaps) from the same source map. When adjacent surface tiles change, reconcile their borders with retained neighbors and call `apply_tilemap_tiles_2d` once for the batch.
 
 Run the [tactics example](../../examples/#tactics_and_flow) from the workspace root.
 

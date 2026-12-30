@@ -279,6 +279,7 @@ use clip::{Cuts, Vertex, strips};
 struct Builder<const D: usize> {
     vertices: Vec<[f64; D]>,
     sources: Vec<u64>,
+    incidents: Vec<u32>,
     indices: BTreeMap<(u64, u32, [u64; 3]), u32>,
     triangles: Vec<[u32; 3]>,
     areas: Vec<NavAreaId>,
@@ -304,6 +305,30 @@ impl<const D: usize> Builder<D> {
             .ok_or(CookError::InvalidGeometry)?
             .0;
         poly.rotate_left(first);
+        let vertex_key = |v: &Vertex| {
+            (
+                v.source,
+                if v.source == u64::MAX { face } else { 0 },
+                v.p.map(f64::to_bits),
+            )
+        };
+        if poly.len() >= 4 {
+            // Minimize the sum of squared degrees after adding this fan. The
+            // root gains n-2 faces, its neighbors one each and all others two.
+            // Equal scores keep the first vertex in canonical perimeter order.
+            let n = poly.len();
+            let degree = |i| {
+                self.indices
+                    .get(&vertex_key(&poly[i]))
+                    .map_or(0, |&idx| i64::from(self.incidents[idx as usize]))
+            };
+            let root = (0..n)
+                .min_by_key(|&i| {
+                    (n as i64 - 4) * degree(i) - degree((i + n - 1) % n) - degree((i + 1) % n)
+                })
+                .unwrap();
+            poly.rotate_left(root);
+        }
         for pair in poly[1..].windows(2) {
             let tri = [poly[0], pair[0], pair[1]];
             let det = area(tri.map(|v| v.p));
@@ -315,11 +340,7 @@ impl<const D: usize> Builder<D> {
             balance.add(tri.map(|v| plane(v.p)));
             let mut indices = [0; 3];
             for (idx, v) in indices.iter_mut().zip(tri) {
-                let key = (
-                    v.source,
-                    if v.source == u64::MAX { face } else { 0 },
-                    v.p.map(f64::to_bits),
-                );
+                let key = vertex_key(&v);
                 let next =
                     u32::try_from(self.vertices.len()).map_err(|_| CookError::InvalidGeometry)?;
                 *idx = *self.indices.entry(key).or_insert_with(|| {
@@ -327,8 +348,10 @@ impl<const D: usize> Builder<D> {
                         if D == 2 && i == 1 { v.p[2] } else { v.p[i] }
                     }));
                     self.sources.push(v.source);
+                    self.incidents.push(0);
                     next
                 });
+                self.incidents[*idx as usize] += 1;
             }
             let child = self
                 .faces
@@ -459,13 +482,25 @@ impl<const D: usize> RawMesh<D> {
     /// A sweep may span at most 65,536 cells. The full build supports up to
     /// 2,097,152 strips across both sweeps and 524,288 distinct output tiles.
     /// Exceeding any limit returns [`CookError::InvalidGeometry`].
-    pub fn compile(mut self, mut grid: TileGridSpec) -> Result<CookedBundle<D>> {
+    pub fn compile(self, grid: TileGridSpec) -> Result<CookedBundle<D>> {
+        self.compile_with_parents(grid, None)
+    }
+
+    pub(crate) fn compile_with_parents(
+        mut self,
+        mut grid: TileGridSpec,
+        parents: Option<&[LogicalFaceId]>,
+    ) -> Result<CookedBundle<D>> {
         grid.origin = grid.origin.map(zero);
         grid.validate()?;
         let sheets = sanitize(&mut self)?;
         let mut builders = BTreeMap::<TileCoord, Builder<D>>::new();
         let mut cuts = Cuts::default();
         for (face, t) in self.triangles.iter().enumerate() {
+            let parent_id = match parents {
+                Some(ids) => u32::try_from(ids[face].0).map_err(|_| CookError::InvalidGeometry)?,
+                None => face as u32,
+            };
             cuts.corners.clear();
             let parent = t.map(|i| plane(xyz(self.vertices[i as usize])));
             let mut balance = orientation::Accumulator::new(parent);
@@ -484,7 +519,7 @@ impl<const D: usize> RawMesh<D> {
                     }
                     builders.entry(coord).or_default().fan(
                         polygon,
-                        face as u32,
+                        parent_id,
                         sheets[face],
                         self.areas[face],
                         &mut balance,

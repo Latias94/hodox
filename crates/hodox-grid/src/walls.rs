@@ -34,7 +34,13 @@ impl GridWallSegment {
             let v = p - origin;
             Vec2::new(v.x as f32, v.y as f32)
         });
-        (a.is_finite() && b.is_finite() && a != b).then_some([a, b])
+        let d = b - a;
+        let length_sq = d.dot(d);
+        (length_sq.is_finite()
+            && length_sq > 0.
+            && (self.start.x == self.end.x || d.x != 0.)
+            && (self.start.y == self.end.y || d.y != 0.))
+            .then_some([a, b])
     }
 }
 
@@ -93,6 +99,21 @@ pub fn extract_wall_segments_into(
     for c in grid.resident_cells(lo, hi) {
         let delta = (projection.cell_center(c) - center) / reach;
         if delta.dot(delta) <= 1. && walkable(c) && normals.iter().any(|&d| exposed(c, d)) {
+            let (points, n) = projection.cell_corners(c);
+            // Each turn must remain strictly convex after projection. Translate
+            // before summing areas to avoid cancellation at large origins.
+            let mut area = 0.;
+            for i in 0..n {
+                let (a, b, d) = (points[i], points[(i + 1) % n], points[(i + 2) % n]);
+                let turn = (b - a).perp_dot(d - a);
+                if !turn.is_finite() || turn <= 0. {
+                    return Err(GridError::InvalidProjection);
+                }
+                area += (a - points[0]).perp_dot(b - points[0]);
+            }
+            if !area.is_finite() || area <= 0. {
+                return Err(GridError::InvalidProjection);
+            }
             push(boundary, c)?
         }
     }

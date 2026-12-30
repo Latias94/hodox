@@ -10,11 +10,13 @@ pub fn warmed_queries(mut measure: impl FnMut(&mut dyn FnMut())) {
         corner_cutting: CornerCutting::Never,
     };
     let mut grid = ChunkedGrid::from_dimensions(topology, 16, 16, 4).unwrap();
-    let hex = ChunkedGrid::from_dimensions(GridTopology::Hex, 16, 16, 4).unwrap();
+    let mut hex = ChunkedGrid::from_dimensions(GridTopology::Hex, 16, 16, 4).unwrap();
     let (start, goal) = (GridCell::new(1, 1), GridCell::new(13, 14));
     grid.set_rect_blocked(GridCell::new(4, 2), GridCell::new(4, 9), true)
         .unwrap();
     grid.set_rect_opaque(GridCell::new(3, 0), GridCell::new(3, 3), true)
+        .unwrap();
+    hex.set_rect_opaque(GridCell::new(3, 1), GridCell::new(3, 1), true)
         .unwrap();
     let opts = SearchOptions::default();
     let rule = AreaMaskRule::default();
@@ -51,6 +53,25 @@ pub fn warmed_queries(mut measure: impl FnMut(&mut dyn FnMut())) {
         .unwrap();
         assert_eq!(range.cost(goal), Some(a.total_cost));
         assert_eq!(flow.integration_cost(start), Some(a.total_cost));
+        for (end, blocker) in [
+            (GridCell::new(6, 1), Some(GridCell::new(3, 1))),
+            (GridCell::new(2, 2), None),
+        ] {
+            for mode in [SquareLosMode::Bresenham, SquareLosMode::Supercover] {
+                assert_eq!(
+                    raycast_square_into(&grid, start, end, mode, &mut cells),
+                    Ok(blocker)
+                );
+                assert_eq!(cells.last(), Some(&blocker.unwrap_or(end)));
+            }
+            for policy in [HexEdgePolicy::BlockOnTouch, HexEdgePolicy::PassOnTouch] {
+                assert_eq!(
+                    raycast_hex_into(&hex, start, end, policy, &mut cells),
+                    Ok(blocker)
+                );
+                assert_eq!(cells.last(), Some(&blocker.unwrap_or(end)));
+            }
+        }
         for g in [&grid, &hex] {
             compute_fov_into(
                 g,

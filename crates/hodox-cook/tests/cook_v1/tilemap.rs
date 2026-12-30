@@ -79,7 +79,7 @@ fn global_planes_and_layer_scoped_contracts() {
     conflict[0].borders[0].border_id = conflict[1].borders[0].border_id;
     assert_eq!(
         reconcile_tilemap_seams_2d(&conflict),
-        Err(CookError::BorderIdentityConflict)
+        Err(CookError::InvalidSeam)
     );
     all[0].borders[0].vertices[0][1] += 0.01;
     assert_eq!(
@@ -261,5 +261,97 @@ fn partial_tiles_match_explicit_blocked_padding() {
         assert_eq!(result.tiles.len(), 4);
         assert_eq!(result.seams.len(), 10);
         assert_eq!(result, compile_tilemap_2d(&padded, grid, mode).unwrap());
+    }
+}
+
+#[test]
+fn exact_pitch_and_full_tile_slot_budget_are_required() {
+    let mut c = chunk(49, TileCoord(0, 0));
+    c.cell_size = [1. / 49.; 2];
+    assert_eq!(
+        compile_tilemap_2d_tile(&c, grid(), PerCell),
+        Err(CookError::GridMismatch)
+    );
+    let map = Tilemap2d::from_bool_grid(2, 1, 1., &[true; 2], None);
+    assert_eq!(
+        compile_tilemap_2d(&map, TileGridSpec::origin_zero(65536.), PerCell),
+        Err(CookError::InvalidGeometry)
+    );
+}
+
+#[test]
+fn forged_and_repeated_border_declarations_fail_even_without_neighbors() {
+    let result = compile_tilemap_2d_tile(
+        &chunk(2, TileCoord(-2, 3)),
+        TileGridSpec::origin_zero(2.),
+        PerCell,
+    )
+    .unwrap();
+    let invalid = |r| {
+        assert_eq!(
+            reconcile_tilemap_seams_2d(&[r]),
+            Err(CookError::InvalidSeam)
+        )
+    };
+    assert_eq!(
+        reconcile_tilemap_seams_2d(&[result.clone(), result.clone()]),
+        Err(CookError::InvalidSeam)
+    );
+    let mut forged = result.clone();
+    forged.borders[0].border_id ^= 1;
+    invalid(forged);
+    let mut duplicate = result.clone();
+    duplicate.borders.push(duplicate.borders[0]);
+    invalid(duplicate);
+    let [a, b] = [result.borders[0], result.borders[1]];
+    let mut repeated_edge = result.clone();
+    repeated_edge.borders[1] = TileBorderWitness2d {
+        border_id: b.border_id,
+        edge_index: b.edge_index,
+        ..a
+    };
+    let mut swapped = repeated_edge.clone();
+    swapped.borders[0] = TileBorderWitness2d {
+        border_id: a.border_id,
+        edge_index: a.edge_index,
+        ..b
+    };
+    invalid(swapped);
+    invalid(repeated_edge);
+    let mut repeated_slot = result;
+    repeated_slot.borders[1] = TileBorderWitness2d {
+        border_id: a.border_id,
+        edge_index: a.edge_index,
+        ..b
+    };
+    invalid(repeated_slot);
+}
+
+#[test]
+fn sliced_hex_degree_sweep() {
+    for orientation in [HexOrientation::Flat, HexOrientation::Pointy] {
+        let mut map = hex(orientation);
+        map.cells = (-1..=1)
+            .flat_map(|q| (-1..=1).map(move |r| ([q, r], area(0))))
+            .collect();
+        for x in -15..=0 {
+            for y in -15..=0 {
+                let grid = TileGridSpec::new([f64::from(x) / 4., f64::from(y) / 4.], 4.);
+                let bundle = compile_hex_tilemap_2d(&map, grid).unwrap();
+                for tile in bundle.tiles.values() {
+                    let mut counts = vec![0; tile.vertices.len()];
+                    for &i in tile.triangles.iter().flatten() {
+                        counts[i as usize] += 1;
+                    }
+                    for (i, &n) in counts.iter().enumerate() {
+                        assert!(
+                            n <= 8,
+                            "{grid:?} {orientation:?} {:?} {n}",
+                            tile.vertices[i]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

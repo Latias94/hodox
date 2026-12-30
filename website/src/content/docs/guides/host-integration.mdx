@@ -8,7 +8,7 @@ The [full-stack example](../../examples/#host_full_stack) covers planning, avoid
 
 A ship docks while a crate blocks the approach. One passenger has already stepped onto the gangplank. The host must preserve that commitment, stop new arrivals and replay the same decisions if a late input rewinds the tick.
 
-For a turn-based map, keep a `GridSnapshot` alongside each tick and reuse one `GridScratch` per worker. See [grid navigation](../grid-navigation/) for cell rules, flow steering and wall conversion.
+For a turn-based map, keep a `GridSnapshot` alongside each tick and reuse one `GridScratch` per worker. See [grid navigation](../grid-navigation/) for cell rules, flow steering and wall conversion. For adjacent edits on a continuous [runtime tilemap](../baking-and-cooking/#runtime-tilemaps), stage the entire batch with `apply_tilemap_tiles_2d` in one transaction.
 
 ## Separate Sim and View
 

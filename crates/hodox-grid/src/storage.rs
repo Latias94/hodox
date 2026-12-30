@@ -53,6 +53,13 @@ impl ChunkCoord {
     pub const fn new(x: i32, y: i32) -> Self {
         Self { x, y }
     }
+    fn addressable(self, size: u16) -> [core::ops::Range<usize>; 2] {
+        let (x, y) = self.base(size);
+        [x, y].map(|base| {
+            let local = |v: i64| (v - base).clamp(0, i64::from(size)) as usize;
+            local(i64::from(i32::MIN))..local(i64::from(i32::MAX) + 1)
+        })
+    }
     pub(crate) fn base(self, size: u16) -> (i64, i64) {
         (
             i64::from(self.x) * i64::from(size),
@@ -297,16 +304,29 @@ impl ChunkedGrid {
         key: ChunkCoord,
         page: impl Into<Arc<GridChunk>>,
     ) -> Result<(), GridError> {
-        let page = page.into();
+        let mut page = page.into();
         if page.size != self.size {
             return Err(GridError::InvalidChunkSize);
         }
-        let (x, y) = key.base(self.size);
-        if [x, y]
-            .into_iter()
-            .any(|v| v > i64::from(i32::MAX) || v + i64::from(self.size) <= i64::from(i32::MIN))
-        {
+        let [xs, ys] = key.addressable(self.size);
+        if xs.is_empty() || ys.is_empty() {
             return Err(GridError::OutOfBounds);
+        }
+        // Only addressable slots can be edited after mount. Canonical blocked
+        // padding contributes no weights and stops the clearance recurrence.
+        let n = usize::from(self.size);
+        if xs.len() != n || ys.len() != n {
+            let p = Arc::make_mut(&mut page);
+            for (i, cell) in p.cells.iter_mut().enumerate() {
+                if !xs.contains(&(i % n)) || !ys.contains(&(i / n)) {
+                    *cell = CellData {
+                        blocked: true,
+                        opaque: true,
+                        ..CellData::default()
+                    };
+                }
+            }
+            p.rebuild();
         }
         Arc::make_mut(&mut self.chunks).insert(key, page);
         self.touch(key);
@@ -462,7 +482,7 @@ impl ChunkedGrid {
     }
 
     /// BLAKE3 of topology, little-endian side length and sorted pages with
-    /// little-endian coordinates and row-major movement, sight, cost and area data.
+    /// little-endian coordinates and row-major data for addressable cells only.
     pub fn digest(&self) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         hash.update(&[match self.topology {
@@ -478,7 +498,14 @@ impl ChunkedGrid {
         for (k, p) in self.chunks.iter() {
             hash.update(&k.x.to_le_bytes());
             hash.update(&k.y.to_le_bytes());
-            for c in &p.cells {
+            let [xs, ys] = k.addressable(self.size);
+            for c in p
+                .cells
+                .chunks_exact(usize::from(self.size))
+                .take(ys.end)
+                .skip(ys.start)
+                .flat_map(|row| &row[xs.clone()])
+            {
                 hash.update(&[u8::from(c.blocked), u8::from(c.opaque)]);
                 hash.update(&c.cost.to_le_bytes());
                 hash.update(&c.area_mask.to_le_bytes());

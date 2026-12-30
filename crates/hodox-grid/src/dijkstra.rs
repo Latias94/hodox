@@ -1,6 +1,9 @@
 use crate::{
     ChunkedGrid, GridCell, GridError, GridProjection, GridRule, GridScratch, GridTopology,
-    SearchOptions, coords::HEX, scratch::push, search::Movement,
+    SearchOptions,
+    coords::{HEX, SQUARE},
+    scratch::push,
+    search::{Movement, sides_open},
 };
 use alloc::vec::Vec;
 use verim::{DVec2, Vec2};
@@ -281,9 +284,10 @@ pub fn sample_flow_direction(
     };
     let open = |c| grid.get_cell(c).is_some_and(|v| v.is_passable(area_mask));
     let center = |c| projection.cell_center(c);
+    let legal = |c, n| open(n) && sides_open(grid.topology(), c, n, open);
     let direction = |c| {
         flow.best_neighbor(c)
-            .filter(|&n| open(n))
+            .filter(|&n| legal(c, n))
             .map(|n| (center(n) - center(c)).normalize_or_zero())
     };
     let Some(fallback) = direction(cell).filter(|_| open(cell)) else {
@@ -333,10 +337,41 @@ pub fn sample_flow_direction(
         }
     }
     let unit = blend.normalize_or_zero();
-    let v = if unit == DVec2::ZERO || unit.dot(fallback) <= 0. {
-        fallback
-    } else {
-        unit
+    let blended = Vec2::new(unit.x as f32, unit.y as f32);
+    let exit_open = || {
+        // Test the direction the caller receives, including f32 rounding.
+        let ray = DVec2::new(f64::from(blended.x), f64::from(blended.y));
+        let (corners, n) = projection.cell_corners(cell);
+        let normals = if n == 6 { &HEX[..] } else { &SQUARE[..4] };
+        let mut first = f64::INFINITY;
+        let mut step = (0, 0);
+        for (i, &(dx, dy)) in normals.iter().enumerate() {
+            let edge = corners[(i + 1) % n] - corners[i];
+            let speed = ray.perp_dot(edge);
+            if speed <= 0. {
+                continue;
+            }
+            let t = edge.perp_dot(world_pos - corners[i]).max(0.) / speed;
+            if t < first {
+                first = t;
+                step = (dx, dy);
+            } else if t == first {
+                // A square vertex exits into the diagonal cell. At a hex
+                // vertex the ray follows a shared edge, so use the fallback.
+                if n == 6 {
+                    return false;
+                }
+                step = (step.0 + dx, step.1 + dy);
+            }
+        }
+        first.is_finite()
+            && cell
+                .checked_offset(step.0, step.1)
+                .is_some_and(|next| legal(cell, next))
     };
-    Vec2::new(v.x as f32, v.y as f32)
+    if unit.dot(fallback) > 0. && exit_open() {
+        blended
+    } else {
+        Vec2::new(fallback.x as f32, fallback.y as f32)
+    }
 }

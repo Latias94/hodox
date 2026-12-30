@@ -174,6 +174,7 @@ jobs:
           cargo check --locked -p hodox --lib --no-default-features --features 2d,3d
           cargo check --locked -p hodox-avoid --lib --no-default-features
           cargo check --locked -p hodox-grid --lib --no-default-features
+          cargo check --locked -p hodox-cook --lib --no-default-features
           cargo check --locked -p hodox-cook --lib --no-default-features --features 2d,3d
           cargo check --locked -p hodox-bake --lib --no-default-features --features 2d,3d-rerecast
 
@@ -205,6 +206,7 @@ jobs:
           cargo check --locked -p hodox --target wasm32-unknown-unknown --no-default-features --features 3d
           cargo check --locked -p hodox-avoid --target wasm32-unknown-unknown --no-default-features
           cargo check --locked -p hodox-grid --target wasm32-unknown-unknown --no-default-features
+          cargo check --locked -p hodox-cook --target wasm32-unknown-unknown --no-default-features
           cargo check --locked -p hodox-cook --target wasm32-unknown-unknown --no-default-features --features 2d,3d
           RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p hodox --target wasm32-unknown-unknown --no-default-features --features 2d,3d
           RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p hodox-grid --target wasm32-unknown-unknown --no-default-features
@@ -248,8 +250,18 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Run full workspace test suite including Gate A golden digest and 0-alloc checks
         run: cargo nextest run --locked --profile ci --workspace --all-features
+      - name: Test runtime cooking without dimension features
+        run: cargo nextest run --locked --profile ci -p hodox-cook --no-default-features
       - name: Print native Gate A parity summary
         run: cargo run --locked --release -p hodox-oracle --bin parity_runner
+      - name: Verify Windows AVX2 Gate A against the pinned digest
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          RUSTFLAGS: '-C target-feature=+avx2'
+        run: |
+          cargo run --locked --release -p hodox-oracle --bin parity_runner
+          cargo nextest run --locked --release --profile ci -p hodox-oracle --test contracts -E 'test(=m7_gate_a::gate_a_repeats_all_observations_with_backend_checks)'
 
   website:
     needs: preflight

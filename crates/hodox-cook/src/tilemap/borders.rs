@@ -39,24 +39,60 @@ pub struct TileBorderWitness2d {
     pub sheet: SurfaceSheetId,
 }
 
-fn border_id(layer: u64, axis: usize, line: i64, edge: i64) -> u64 {
+fn border_id(
+    result: &TileBakeResult2d,
+    side: BorderSide,
+    offset: usize,
+    vertices: [[f64; 2]; 2],
+) -> Result<u64> {
+    let size = result.resolution;
+    let (axis, high) = match side {
+        BorderSide::West => (0, false),
+        BorderSide::East => (0, true),
+        BorderSide::South => (1, false),
+        BorderSide::North => (1, true),
+    };
+    if offset >= size[1 - axis] {
+        return Err(CookError::InvalidSeam);
+    }
+    // Bind the claimed slot to the directed product edge as well. Swapping
+    // two (side, offset, ID) triples must not move a contract to a new edge.
+    let along = 1 - axis;
+    let indices = if matches!(side, BorderSide::West | BorderSide::North) {
+        [offset + 1, offset]
+    } else {
+        [offset, offset + 1]
+    };
+    for (v, i) in vertices.into_iter().zip(indices) {
+        let plane = if i == size[along] {
+            result.bounds[along][1]
+        } else {
+            zero(result.bounds[along][0] + result.pitch[along] * i as f64)
+        };
+        if v[axis] != result.bounds[axis][usize::from(high)] || v[along] != plane {
+            return Err(CookError::InvalidSeam);
+        }
+    }
+    let coords = [result.coord.0, result.coord.1];
+    let line = (i64::from(coords[axis]) + i64::from(high)) * size[axis] as i64;
+    let edge = i64::from(coords[1 - axis]) * size[1 - axis] as i64 + offset as i64;
     let mut bytes = [0; 25];
-    bytes[..8].copy_from_slice(&layer.to_le_bytes());
+    bytes[..8].copy_from_slice(&result.layer_id.to_le_bytes());
     bytes[8] = axis as u8;
     bytes[9..17].copy_from_slice(&line.to_le_bytes());
     bytes[17..].copy_from_slice(&edge.to_le_bytes());
     let digest = blake3::hash(&bytes);
-    u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap())
+    Ok(u64::from_le_bytes(
+        digest.as_bytes()[..8].try_into().unwrap(),
+    ))
 }
 
 pub(super) fn collect(
-    chunk: &TilemapChunk2d,
-    size: mesh::Point,
+    result: &TileBakeResult2d,
     tile: &CookedTile2d,
     points: &[mesh::Point],
 ) -> Result<Vec<TileBorderWitness2d>> {
-    let coords = [chunk.coord.0, chunk.coord.1];
-    let global = |axis: usize, i: usize| i64::from(coords[axis]) * size[axis] as i64 + i as i64;
+    let size = result.resolution;
     let mut borders = Vec::new();
     for (f, t) in tile.triangles.iter().enumerate() {
         for s in 0..3 {
@@ -77,19 +113,15 @@ pub(super) fn collect(
                 (_, true) => BorderSide::South,
                 (_, false) => BorderSide::North,
             };
+            let vertices = pair.map(|i| tile.vertices[i]);
             borders.push(TileBorderWitness2d {
-                border_id: border_id(
-                    chunk.layer_id,
-                    axis,
-                    global(axis, a[axis]),
-                    global(along, offset),
-                ),
+                border_id: border_id(result, side, offset, vertices)?,
                 side,
                 edge_index: offset as u32,
                 face: tile.logical_faces[f],
                 edge: s as u8,
-                vertices: pair.map(|i| tile.vertices[i]),
-                interval: [0., chunk.profile.height()],
+                vertices,
+                interval: [0., result.profile.height()],
                 area: tile.areas[f],
                 sheet: tile.sheets[f],
             });
@@ -153,7 +185,7 @@ pub fn reconcile_tilemap_seams_2d(
     for result in results {
         let key = result.key();
         if !seen.insert(key) {
-            return Err(CookError::InvalidReference);
+            return Err(CookError::InvalidSeam);
         }
         let Some(tile) = &result.tile else {
             if !result.borders.is_empty() {
@@ -167,8 +199,16 @@ pub fn reconcile_tilemap_seams_2d(
                 return Err(CookError::InvalidReference);
             }
         }
+        let mut edges = BTreeSet::new();
+        let mut slots = BTreeSet::new();
         for w in &result.borders {
-            let id = w.border_id;
+            let id = border_id(result, w.side, w.edge_index as usize, w.vertices)?;
+            if id != w.border_id
+                || !edges.insert((w.face, w.edge))
+                || !slots.insert((w.side, w.edge_index))
+            {
+                return Err(CookError::InvalidSeam);
+            }
             if seams.contains_key(&id) {
                 return Err(CookError::BorderIdentityConflict);
             }
@@ -208,7 +248,8 @@ pub fn reconcile_tilemap_seams_2d(
 
 /// Stage one replacement or removal and all its incident reciprocal seams.
 /// Commit the transaction once. A nonzero layer must have a mounted island.
-/// The runtime revokes all previous incident seams on replacement.
+/// The runtime revokes all previous incident seams on replacement. For adjacent
+/// edits, call [`apply_tilemap_tiles_2d`] once for the whole batch.
 ///
 /// ```
 /// use hodox_cook::{apply_tilemap_tile_2d, compile_tilemap_2d_tile,
@@ -236,25 +277,60 @@ pub fn apply_tilemap_tile_2d(
     seams: &BTreeMap<u64, CookedSeam>,
 ) -> Result<()> {
     let key = result.key();
-    if let Some(tile) = &result.tile {
-        let profile = ProfileProduct {
-            profile: result.profile,
-            wall_clearance: result.wall_clearance,
-        };
-        let nav = crate::bridge::cooked_nav_tile::<verim::DVec2, 2>(
-            tile,
-            &[profile],
-            crate::bridge::Winding::Strict,
-        )?;
-        tx.mount_tile_on_island(key.island, key.coord, nav);
-        for seam in seams
-            .values()
-            .filter(|s| s.tile_a == key || s.tile_b == key)
-        {
-            tx.register_seam_on_island(key.island, seam.to_binding());
+    let incident: Vec<_> = seams
+        .values()
+        .filter(|s| s.tile_a == key || s.tile_b == key)
+        .cloned()
+        .collect();
+    apply_tilemap_tiles_2d(tx, &[result], &incident)
+}
+
+/// Stage all dirty chunks, then register each incident reciprocal seam once.
+/// Supply the reconciled seams for the new products and retained neighbors.
+/// Commit once after success. Discard the transaction on error.
+#[cfg(feature = "2d")]
+pub fn apply_tilemap_tiles_2d(
+    tx: &mut hodox::NavTransaction<verim::DVec2>,
+    tiles: &[&TileBakeResult2d],
+    seams: &[CookedSeam],
+) -> Result<()> {
+    let mut edited = BTreeSet::new();
+    for result in tiles {
+        let key = result.key();
+        if !edited.insert(key) {
+            return Err(CookError::InvalidReference);
         }
-    } else {
-        tx.unmount_tile_on_island(key.island, key.coord);
+        if let Some(tile) = &result.tile {
+            let profile = ProfileProduct {
+                profile: result.profile,
+                wall_clearance: result.wall_clearance,
+            };
+            let nav = crate::bridge::cooked_nav_tile::<verim::DVec2, 2>(
+                tile,
+                &[profile],
+                crate::bridge::Winding::Strict,
+            )?;
+            tx.mount_tile_on_island(key.island, key.coord, nav);
+        } else {
+            tx.unmount_tile_on_island(key.island, key.coord);
+        }
+    }
+    let mut incident = BTreeMap::new();
+    for seam in seams {
+        if edited.contains(&seam.tile_a) || edited.contains(&seam.tile_b) {
+            if seam.tile_a.island != seam.tile_b.island {
+                return Err(CookError::InvalidSeam);
+            }
+            if incident
+                .insert(seam.seam.border, seam)
+                .is_some_and(|old| old != seam)
+            {
+                return Err(CookError::BorderIdentityConflict);
+            }
+        }
+    }
+    for seam in incident.into_values() {
+        tx.register_seam_on_island(seam.tile_a.island, seam.to_binding());
     }
     Ok(())
 }

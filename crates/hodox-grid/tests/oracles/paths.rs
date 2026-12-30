@@ -103,7 +103,7 @@ fn compare(g: &ChunkedGrid, a: GridCell, b: GridCell, s: &mut GridScratch) {
 }
 
 #[test]
-fn exhaustive_9216_strict_three_by_three() {
+fn exhaustive_512_three_by_three_layouts_and_9216_ordered_queries() {
     let mut s = GridScratch::with_capacity(9);
     let mut count = 0;
     for mask in 0..512 {
@@ -233,4 +233,38 @@ fn extremes_budgets_and_compression() {
     compare(&g, ZERO, end, &mut s);
     g.set_rect_cost(c(4, 4), c(4, 4), 20).unwrap();
     compare(&g, ZERO, end, &mut s);
+}
+
+#[test]
+fn invalid_footprint_clears_reused_paths() {
+    let g = square(STRICT, 3);
+    let mut scratch = GridScratch::with_capacity(16);
+    let mut out = Vec::with_capacity(16);
+    for search in [
+        ChunkedGrid::find_path_astar_into,
+        ChunkedGrid::find_path_jps_into,
+    ] {
+        for footprint in [1, 0] {
+            let rule = AreaMaskRule(GridFilter {
+                footprint,
+                ..GridFilter::default()
+            });
+            let result = search(
+                &g,
+                ZERO,
+                c(2, 2),
+                &rule,
+                SearchOptions::default(),
+                &mut scratch,
+                &mut out,
+            );
+            if footprint == 1 {
+                assert!(result.unwrap().is_some());
+                assert!(!out.is_empty());
+            } else {
+                assert_eq!(result, Err(GridError::InvalidFootprint));
+                assert!(out.is_empty());
+            }
+        }
+    }
 }

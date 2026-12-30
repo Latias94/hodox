@@ -77,6 +77,88 @@ fn projections(trace: &mut Trace<'_>) {
     }
 }
 
+fn budgeted_path(
+    trace: &mut Trace<'_>,
+    grid: &ChunkedGrid,
+    scratch: &mut GridScratch,
+    cells: &mut Vec<GridCell>,
+    jump: bool,
+) -> PathStats {
+    let search = if jump {
+        ChunkedGrid::find_path_jps_into
+    } else {
+        ChunkedGrid::find_path_astar_into
+    };
+    let rule = AreaMaskRule::default();
+    let mut run = |trace: &mut Trace<'_>, options| {
+        let result = trace.hot(|| search(grid, START, GOAL, &rule, options, scratch, cells));
+        match result {
+            Ok(Some(stats)) => {
+                trace.hash.field(&[1]);
+                trace.hash.field(&stats.total_cost.to_le_bytes());
+                trace.hash.field(&(stats.expansions as u64).to_le_bytes());
+                trace.hash.field(&(stats.scans as u64).to_le_bytes());
+            }
+            Err(GridError::InvalidBudget) => trace.hash.field(&[0]),
+            other => panic!("unexpected path result {other:?}"),
+        }
+        record_cells(trace, cells);
+        result
+    };
+    let stats = run(trace, SearchOptions::default()).unwrap().unwrap();
+    for (max_expansions, max_scans) in [
+        (stats.expansions, stats.scans),
+        (stats.expansions - 1, stats.scans),
+        (stats.expansions, stats.scans - 1),
+    ] {
+        trace.hash.field(&(max_expansions as u64).to_le_bytes());
+        trace.hash.field(&(max_scans as u64).to_le_bytes());
+        let got = run(
+            trace,
+            SearchOptions {
+                max_expansions,
+                max_scans,
+                smooth: false,
+            },
+        );
+        if max_expansions == stats.expansions && max_scans == stats.scans {
+            assert_eq!(got, Ok(Some(stats)));
+        } else {
+            assert_eq!(got, Err(GridError::InvalidBudget));
+        }
+    }
+    stats
+}
+
+fn rays(trace: &mut Trace<'_>, grid: &ChunkedGrid, cells: &mut Vec<GridCell>) {
+    for (target, blocker) in [
+        (GOAL, Some(GridCell::new(4, 1))),
+        (GridCell::new(3, 3), None),
+    ] {
+        let record = |trace: &mut Trace<'_>, hit: Option<GridCell>| {
+            assert_eq!(hit, blocker);
+            record_cells(trace, hit.as_slice());
+        };
+        if grid.topology() == GridTopology::Hex {
+            for policy in [HexEdgePolicy::BlockOnTouch, HexEdgePolicy::PassOnTouch] {
+                let hit = trace
+                    .hot(|| raycast_hex_into(grid, START, target, policy, cells))
+                    .unwrap();
+                record(trace, hit);
+                record_cells(trace, cells);
+            }
+        } else {
+            for mode in [SquareLosMode::Bresenham, SquareLosMode::Supercover] {
+                let hit = trace
+                    .hot(|| raycast_square_into(grid, START, target, mode, cells))
+                    .unwrap();
+                record(trace, hit);
+                record_cells(trace, cells);
+            }
+        }
+    }
+}
+
 fn tactics(trace: &mut Trace<'_>, topology: GridTopology) {
     let mut grid = ChunkedGrid::from_dimensions(topology, 8, 8, 4).unwrap();
     let lo = GridCell::new(4, 1);
@@ -93,25 +175,16 @@ fn tactics(trace: &mut Trace<'_>, topology: GridTopology) {
     assert_eq!(grid.digest(), before);
     trace.hash.field(&before);
 
-    let rule = AreaMaskRule::default();
     let opts = SearchOptions::default();
     let mut scratch = GridScratch::with_capacity(128);
     let mut cells = Vec::with_capacity(128);
-    let astar = trace
-        .hot(|| grid.find_path_astar_into(START, GOAL, &rule, opts, &mut scratch, &mut cells))
-        .unwrap()
-        .unwrap();
-    trace.hash.field(&astar.total_cost.to_le_bytes());
-    record_cells(trace, &cells);
+    let astar = budgeted_path(trace, &grid, &mut scratch, &mut cells, false);
     if topology == SQUARE {
-        let jps = trace
-            .hot(|| grid.find_path_jps_into(START, GOAL, &rule, opts, &mut scratch, &mut cells))
-            .unwrap()
-            .unwrap();
+        let jps = budgeted_path(trace, &grid, &mut scratch, &mut cells, true);
         assert_eq!(jps.total_cost, astar.total_cost);
         assert!(jps.scans > 0);
-        record_cells(trace, &cells);
     }
+    rays(trace, &grid, &mut cells);
     let mut range = ReachableRange::with_capacity(64);
     trace
         .hot(|| {
@@ -122,6 +195,7 @@ fn tactics(trace: &mut Trace<'_>, topology: GridTopology) {
     assert_eq!(range.cost(GridCell::new(3, 1)), None);
     for entry in range.cells() {
         record_cells(trace, &[entry.cell]);
+        record_cells(trace, entry.parent.as_slice());
         trace.hash.field(&entry.cost.to_le_bytes());
         trace.hash.field(&[u8::from(entry.stoppable)]);
     }

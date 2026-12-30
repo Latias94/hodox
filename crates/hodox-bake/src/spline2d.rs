@@ -15,15 +15,15 @@ fn samples(points: &[Point]) -> Result<Vec<Point>, BakeError> {
 }
 
 fn distance(p: Point, a: Point, b: Point) -> f64 {
-    let [p, a, b] = [p, a, b].map(DVec2::from_array);
-    let d = b - a;
-    let v = p - a;
-    let t = if a == b {
-        0.
+    let [point, start, end] = [p, a, b].map(DVec2::from_array);
+    let d = end - start;
+    if a == b || (point - start).dot(d) <= 0. {
+        (point - start).length()
+    } else if (point - end).dot(d) >= 0. {
+        (point - end).length()
     } else {
-        (v.dot(d) / d.dot(d)).clamp(0., 1.)
-    };
-    (v - d * t).length()
+        orient_2d([a, b, p]).abs() / d.length()
+    }
 }
 
 /// Validate and canonicalize a sampled closed curve, optionally simplifying
@@ -99,8 +99,92 @@ fn convex(mut ring: Contour2d) -> Result<WalkableDomain2d, BakeError> {
     Ok(WalkableDomain2d::new(ring))
 }
 
-/// Stroke an open, folded or closed path with one rectangle per nonzero
-/// segment and a regular disk at each distinct sample. `cap_segments` is the
+struct Span {
+    start: Point,
+    end: Point,
+    knots: Vec<Point>,
+}
+
+impl Span {
+    fn rectangle(mut self, half_width: f64) -> Result<WalkableDomain2d, BakeError> {
+        let [a, b] = [self.start, self.end].map(DVec2::from_array);
+        let d = b - a;
+        let offset = DVec2::new(-d.y, d.x) / d.length() * half_width;
+        let corners = [a - offset, b - offset, b + offset, a + offset].map(DVec2::to_array);
+        let mut domain = convex(corners.to_vec())?;
+        if self.knots.is_empty() {
+            return Ok(domain);
+        }
+        // Keep authored subdivisions to avoid long, thin cap triangles, but
+        // only if their rounded offsets lie exactly on the merged sides.
+        self.knots
+            .sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+        self.knots.dedup();
+        let side = |i: usize, shift: DVec2| {
+            let (lo, hi) = (corners[i], corners[i + 1]);
+            self.knots
+                .iter()
+                .map(move |&p| (DVec2::from_array(p) + shift).to_array().map(zero))
+                .filter(move |&p| {
+                    ((lo < p && p < hi) || (hi < p && p < lo)) && orient_2d([lo, hi, p]) == 0.
+                })
+        };
+        domain.outer.splice(3..3, side(2, offset).rev());
+        domain.outer.splice(1..1, side(0, -offset));
+        Ok(domain)
+    }
+}
+
+// Sort finite endpoints lexicographically. This orders points along every
+// supporting line, including verticals. Only overlapping intervals can merge.
+fn stroke_spans(path: &[Point]) -> Vec<Span> {
+    let mut spans: Vec<_> = path
+        .windows(2)
+        .map(|w| {
+            if w[0] < w[1] {
+                [w[0], w[1]]
+            } else {
+                [w[1], w[0]]
+            }
+        })
+        .collect();
+    spans.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+    spans.dedup();
+    let mut active: Vec<Span> = Vec::new();
+    let mut merged = Vec::new();
+    for [a, b] in spans {
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].end < a {
+                merged.push(active.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(span) = active
+            .iter_mut()
+            .find(|s| orient_2d([s.start, s.end, a]) == 0. && orient_2d([s.start, s.end, b]) == 0.)
+        {
+            span.knots.push(a);
+            span.knots.push(if b > span.end {
+                core::mem::replace(&mut span.end, b)
+            } else {
+                b
+            });
+        } else {
+            active.push(Span {
+                start: a,
+                end: b,
+                knots: Vec::new(),
+            });
+        }
+    }
+    merged.extend(active);
+    merged
+}
+
+/// Stroke an open, folded or closed path with one rectangle per merged
+/// collinear span and a regular disk at each distinct sample. `cap_segments` is the
 /// number of sides per disk (at least three). Repeat the first point to close
 /// a loop. The arrangement unions these domains and preserves enclosed holes.
 ///
@@ -133,16 +217,8 @@ pub fn domains_from_stroked_polyline(
         return Err(BakeError::BudgetExceeded);
     }
     let mut domains = Vec::new();
-    for pair in path.windows(2) {
-        let a = DVec2::from_array(pair[0]);
-        let b = DVec2::from_array(pair[1]);
-        let d = b - a;
-        let offset = DVec2::new(-d.y, d.x) / d.length() * half_width;
-        domains.push(convex(
-            [a - offset, b - offset, b + offset, a + offset]
-                .map(DVec2::to_array)
-                .to_vec(),
-        )?);
+    for span in stroke_spans(&path) {
+        domains.push(span.rectangle(half_width)?);
     }
     // Offset the polygon phase from the axes to avoid almost-tangent
     // intersections between sampled circle extrema and straight walls.

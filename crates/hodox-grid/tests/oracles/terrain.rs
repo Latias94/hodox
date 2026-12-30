@@ -214,3 +214,97 @@ fn canonical_signed_page_digest() {
     ];
     assert_eq!(g.digest(), EXPECTED);
 }
+
+#[test]
+fn stale_diagonal_requires_live_side_clearance() {
+    let mut g = square(STRICT, 3);
+    let field = compute_flow_field(
+        &g,
+        &[c(1, 1)],
+        None,
+        100,
+        &AreaMaskRule::default(),
+        SearchOptions::default(),
+        &mut GridScratch::with_capacity(16),
+    )
+    .unwrap();
+    assert_eq!(field.best_neighbor(ZERO), Some(c(1, 1)));
+    for side in [c(0, 1), c(1, 0)] {
+        g.set_rect_blocked(side, side, true).unwrap();
+        assert_eq!(
+            sample_flow_direction(&field, &g, orth(), DVec2::splat(0.5), 1),
+            verim::Vec2::ZERO
+        );
+        g.set_rect_blocked(side, side, false).unwrap();
+    }
+}
+
+#[test]
+fn steering_checks_first_exit_from_actual_position() {
+    let mut g = square(GridTopology::Square4, 3);
+    g.set_rect_blocked(c(0, 1), c(0, 1), true).unwrap();
+    let field = compute_flow_field(
+        &g,
+        &[c(1, 2)],
+        None,
+        100,
+        &AreaMaskRule::default(),
+        SearchOptions::default(),
+        &mut GridScratch::with_capacity(16),
+    )
+    .unwrap();
+    assert_eq!(field.best_neighbor(ZERO), Some(c(1, 0)));
+    assert_eq!(field.best_neighbor(c(1, 0)), Some(c(1, 1)));
+    assert_eq!(
+        sample_flow_direction(&field, &g, orth(), DVec2::new(0.75, 0.99), 1),
+        verim::Vec2::X
+    );
+    assert!(sample_flow_direction(&field, &g, orth(), DVec2::new(0.75, 0.5), 1).y > 0.);
+}
+
+#[test]
+fn partial_signed_chunks_exclude_unaddressable_columns() {
+    for (column, pad, x) in [(715827882, 2, i32::MAX), (-715827883, 0, i32::MIN)] {
+        let key = ChunkCoord::new(column, 0);
+        let mut grid = ChunkedGrid::new(STRICT, 3).unwrap();
+        let mut reference = grid.clone();
+        reference.ensure_chunk(key).unwrap();
+        let mut cells = vec![CellData::default(); 9];
+        for row in cells.as_chunks_mut::<3>().0 {
+            row[pad].cost = 1;
+            row[pad].area_mask = 2;
+        }
+        grid.mount_chunk(key, GridChunk::new(3, cells).unwrap())
+            .unwrap();
+        assert_eq!(grid.digest(), reference.digest());
+        assert_eq!(grid.cost_range_for_mask(2), Some((10, 10)));
+        let mut hash = blake3::Hasher::new();
+        hash.update(&[1, 3, 0]);
+        hash.update(&column.to_le_bytes());
+        hash.update(&0_i32.to_le_bytes());
+        for _ in 0..6 {
+            hash.update(&[0, 0, 10, 0, 255, 255, 255, 255]);
+        }
+        assert_eq!(grid.digest(), *hash.finalize().as_bytes());
+        for cost in [10, 7] {
+            grid.set_rect_cost(c(x, 0), c(x, 2), cost).unwrap();
+            let page = &grid.resident_chunks()[&key];
+            assert_eq!(page.non_default_costs(), if cost == 10 { 0 } else { 3 });
+            assert_eq!(grid.cost_range_for_mask(1), Some((cost, 10)));
+            for i in (pad..9).step_by(3) {
+                assert_eq!(
+                    page.cells()[i],
+                    CellData {
+                        blocked: true,
+                        opaque: true,
+                        ..CellData::default()
+                    }
+                );
+                assert_eq!(page.static_clearance()[i], 0);
+            }
+            if x == i32::MAX {
+                assert_eq!(page.static_clearance()[1], 1);
+            }
+        }
+    }
+}

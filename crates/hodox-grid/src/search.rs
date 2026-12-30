@@ -222,19 +222,7 @@ impl<'a> Movement<'a> {
     }
 
     pub fn sides(&self, a: GridCell, b: GridCell) -> bool {
-        let GridTopology::Square8 { corner_cutting } = self.grid.topology() else {
-            return true;
-        };
-        if a.x == b.x || a.y == b.y {
-            return true;
-        }
-        let x = GridCell::new(a.x, b.y);
-        let y = GridCell::new(b.x, a.y);
-        match corner_cutting {
-            CornerCutting::Never => self.open(x) && self.open(y),
-            CornerCutting::AtLeastOne => self.open(x) || self.open(y),
-            CornerCutting::Always => true,
-        }
+        sides_open(self.grid.topology(), a, b, |cell| self.open(cell))
     }
 
     pub fn weight(&self, a: GridCell, b: GridCell) -> Option<u64> {
@@ -300,6 +288,27 @@ impl<'a> Movement<'a> {
         }
         let side = dx * y + dy * x;
         side == 0 || x * dx + y * dy < 0 || !self.forced(cell, x, y, side)
+    }
+}
+
+pub(crate) fn sides_open(
+    topology: GridTopology,
+    a: GridCell,
+    b: GridCell,
+    open: impl Fn(GridCell) -> bool,
+) -> bool {
+    let GridTopology::Square8 { corner_cutting } = topology else {
+        return true;
+    };
+    if a.x == b.x || a.y == b.y {
+        return true;
+    }
+    let x = GridCell::new(a.x, b.y);
+    let y = GridCell::new(b.x, a.y);
+    match corner_cutting {
+        CornerCutting::Never => open(x) && open(y),
+        CornerCutting::AtLeastOne => open(x) || open(y),
+        CornerCutting::Always => true,
     }
 }
 
@@ -387,6 +396,7 @@ impl ChunkedGrid {
         scratch: &mut GridScratch,
         out: &mut Vec<GridCell>,
     ) -> Result<Option<PathStats>, GridError> {
+        out.clear();
         Movement::new(self, rule, options)?.search(start, goal, scratch, out, false, false)
     }
 
@@ -412,6 +422,7 @@ impl ChunkedGrid {
         scratch: &mut GridScratch,
         out: &mut Vec<GridCell>,
     ) -> Result<Option<PathStats>, GridError> {
+        out.clear();
         Movement::new(self, rule, options)?.search(start, goal, scratch, out, true, false)
     }
 
@@ -446,7 +457,6 @@ impl Movement<'_> {
         jps: bool,
         grow: bool,
     ) -> Result<Option<PathStats>, GridError> {
-        out.clear();
         scratch.reset();
         if !self.open(start) || !self.access(goal).stoppable() {
             return Ok(None);
@@ -512,6 +522,17 @@ impl Movement<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn octile_rounds_each_diagonal_before_scaling() {
+        let topology = GridTopology::Square8 {
+            corner_cutting: CornerCutting::Never,
+        };
+        for (cost, diagonal_step) in [(1, 1), (2, 3), (10, 14)] {
+            let h = heuristic(topology, GridCell::new(0, 0), GridCell::new(5, 3), cost);
+            assert_eq!(h, 2 * cost + 3 * diagonal_step);
+        }
+    }
 
     #[test]
     fn heuristic_is_consistent_for_every_rounding_residue() {

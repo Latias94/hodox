@@ -31,7 +31,7 @@ fn crossed_figure_eight_and_fold_union_preserves_both_holes() {
         [-1., 1.],
     ];
     let domains = domains_from_stroked_polyline(&points, 0.25, 16).unwrap();
-    assert_eq!(domains.len(), 12);
+    assert_eq!(domains.len(), 10); // Four spans and six distinct caps.
     let source = RawSurface2d::from_domains(domains);
     let mesh = bake_surface_2d(&source).unwrap();
     // The split embeds rounded intersections. Sample the interiors instead
@@ -126,4 +126,37 @@ fn strokes_support_round_joins_at_common_sampling_rates() {
             mount_bundle_2d(&bundle).unwrap();
         }
     }
+}
+
+#[test]
+fn folded_diagonal_bakes_as_one_straight_span() {
+    let path = [[0., 0.], [4., 4.], [8., 8.], [0., 0.]];
+    let domains = domains_from_stroked_polyline(&path, 0.3, 16).unwrap();
+    assert_eq!(domains.len(), 4);
+    let mesh = bake_surface_2d(&RawSurface2d::from_domains(domains)).unwrap();
+    assert!(!mesh.triangles.is_empty());
+    let repeated = [[0., 0.], [8., 8.], [0., 0.], [4., 4.], [8., 8.]];
+    let pieces = domains_from_stroked_polyline(&repeated, 0.3, 16).unwrap();
+    assert_eq!(
+        bake_surface_2d(&RawSurface2d::from_domains(pieces)).unwrap(),
+        mesh
+    );
+}
+
+#[test]
+fn simplification_preserves_true_sub_ulp_deviation() {
+    let points = [
+        [0., 0.],
+        [1., 0.30000000000000004],
+        [10., 3.],
+        [10., 10.],
+        [0., 10.],
+    ];
+    let ring = contour_from_closed_polyline(&points, 1e-18).unwrap();
+    assert!(ring.contains(&points[1]));
+    assert_eq!(ring.len(), points.len());
+    assert_eq!(
+        contour_from_closed_polyline(&points, 1e-15).unwrap().len(),
+        4
+    );
 }

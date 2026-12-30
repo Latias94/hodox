@@ -72,7 +72,7 @@ fn main() {
 }
 ```
 
-For stable cell slots use `PerCell`. `GreedyRectMerged` combines same-area rectangles within each tile and can change route costs. See the [runtime tilemap guide](https://frankorz.com/hodox/guides/baking-and-cooking/#runtime-tilemaps) for incremental edits.
+With a fixed grid, origin and pitch, `PerCell` reserves two logical face IDs per slot, including blocked cells. Aligned full and single-tile builds use the full tile stride. Twice the full tile slot count must fit in `u32` or cooking returns `InvalidGeometry`. Unaligned full builds use the map width as stride and store the slice fragment in the upper 32 bits. Keep that width fixed across edits. `GreedyRectMerged` combines same-area rectangles within each tile and can change route costs. See the [runtime tilemap guide](https://frankorz.com/hodox/guides/baking-and-cooking/#runtime-tilemaps) for incremental edits.
 
 ### Surface queries
 
@@ -216,7 +216,7 @@ For **one decision** in a 33-agent scene, `solve_orca_agent` took **1.250 µs** 
 
 ## Qualification
 
-**Gate A · v0.3.0** — Five scenarios matched on `aarch64-macos+neon`, `wasm32-wasi+scalar` and `wasm32-wasi+simd128`. Windows x86_64 SSE2 and AVX2 checks are pending. The combined BLAKE3 digest is `e12fafca1487e4a46032b97981c4e53944a9a70da98fa048ca4ca1eab1805b03`.
+**Gate A · v0.3.0** — Five scenarios matched on `aarch64-macos+neon`, `wasm32-wasi+scalar` and `wasm32-wasi+simd128`. Windows x86_64 SSE2 and AVX2 checks are pending. The combined BLAKE3 digest is `27f5189c47fc5695a1d538ecd25220ca69f969d0ca39eee9f4539b2fe4e3061d`.
 
 Scenario 5 follows grid paths and visibility through rollback, feeds flow and walls into ORCA and checks runtime tilemap recovery. The allocation counter observed zero heap allocations in the provisioned hot queries across all five scenarios. Run `cargo run --release --locked -p hodox-oracle --bin parity_runner` to compare digests.
 

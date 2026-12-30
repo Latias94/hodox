@@ -24,8 +24,9 @@ use hodox::{
 /// Choice of triangulation. Path costs can differ between modes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TilemapMeshMode {
-    /// Two faces per occupied slot. Logical IDs are `2 * (y * width + x) + half`
-    /// within the full tile, including slots reserved for blocked cells.
+    /// Reserve two source faces per slot, including blocked cells. The parent
+    /// ID is `2 * (y * width + x) + half` within the full aligned tile or the
+    /// unaligned source map. See [`compile_tilemap_2d`] for slice IDs.
     #[default]
     PerCell,
     /// Merge same-area rectangles within each tile and triangulate their perimeters.
@@ -142,6 +143,9 @@ pub struct TilemapChunk2d {
 /// A loaded chunk, including the evidence needed to reconnect it independently.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TileBakeResult2d {
+    resolution: [usize; 2],
+    bounds: [[f64; 2]; 2],
+    pitch: [f64; 2],
     /// Grid address.
     pub coord: TileCoord,
     /// Base geometry, absent for a loaded but entirely blocked chunk.
@@ -197,8 +201,13 @@ fn planes(start: f64, step: f64, n: usize, end: Option<f64>) -> Result<Vec<f64>>
 }
 
 /// Build an unsliced per-cell source mesh, preserving row order and saddle splits.
-/// A fully blocked map has no raw surface and returns [`CookError::InvalidGeometry`].
+/// Compiling this raw mesh uses dense source indices. Use [`compile_tilemap_2d`]
+/// to retain cell slots. A fully blocked map returns [`CookError::InvalidGeometry`].
 pub fn compile_tilemap_2d_to_raw(map: &Tilemap2d) -> Result<RawMesh2d> {
+    Ok(per_cell_source(map)?.0)
+}
+
+fn per_cell_source(map: &Tilemap2d) -> Result<(RawMesh2d, Vec<LogicalFaceId>)> {
     let size = [map.width, map.height];
     validate_cells(size, map.cell_size, map.cells.len(), &map.area_costs)?;
     let xs = planes(map.origin[0], map.cell_size[0], map.width, None)?;
@@ -207,22 +216,25 @@ pub fn compile_tilemap_2d_to_raw(map: &Tilemap2d) -> Result<RawMesh2d> {
     if mesh.triangles.is_empty() {
         return Err(CookError::InvalidGeometry);
     }
-    Ok(RawMesh2d {
-        vertices: mesh.vertices(&xs, &ys),
-        triangles: mesh.triangles,
-        areas: mesh.areas,
-        area_costs: map.area_costs,
-        profile: map.profile,
-        wall_clearance: map.wall_clearance,
-    })
+    Ok((
+        RawMesh2d {
+            vertices: mesh.vertices(&xs, &ys),
+            triangles: mesh.triangles,
+            areas: mesh.areas,
+            area_costs: map.area_costs,
+            profile: map.profile,
+            wall_clearance: map.wall_clearance,
+        },
+        mesh.faces,
+    ))
 }
 
 fn aligned(n: usize, step: f64, side: f64) -> bool {
-    n > 0 && (step * n as f64 == side || step == side / n as f64)
+    n > 0 && step * n as f64 == side
 }
 
 /// Compile a single tile without consulting any neighbor. Both authored pitches
-/// must match the grid exactly by multiplication or division. A mismatched
+/// must match the grid exactly by multiplication. A mismatched
 /// resolution returns [`CookError::GridMismatch`].
 pub fn compile_tilemap_2d_tile(
     chunk: &TilemapChunk2d,
@@ -258,6 +270,9 @@ fn compile_chunk(
     };
     let (xs, ys) = (axis(0)?, axis(1)?);
     let mut result = TileBakeResult2d {
+        resolution,
+        bounds,
+        pitch: chunk.cell_size,
         coord: chunk.coord,
         tile: None,
         profile: chunk.profile,
@@ -283,15 +298,17 @@ fn compile_chunk(
         area_costs: chunk.area_costs,
     };
     tile.validate(chunk.profile, bounds, result.key(), &mut Default::default())?;
-    result.borders = borders::collect(chunk, resolution, &tile, &mesh.points)?;
+    result.borders = borders::collect(&result, &tile, &mesh.points)?;
     result.tile = Some(tile);
     Ok(result)
 }
 
 /// Compile on island zero. Maps starting at a tile corner with aligned cell
 /// sizes use the streaming compiler, implicitly blocking cells beyond the map.
-/// Other inputs use the per-cell source slicer. Fully blocked maps cannot form
-/// a nonempty bundle and return [`CookError::InvalidGeometry`].
+/// Aligned `PerCell` requires twice the full tile slot count to fit in `u32`.
+/// Unaligned maps use row-major map slots as source parents, with the fragment
+/// index in the upper 32 bits. Keep the grid, map origin, pitch and stride fixed.
+/// Fully blocked maps return [`CookError::InvalidGeometry`].
 ///
 /// ```
 /// use hodox_cook::{Tilemap2d, TilemapMeshMode, TileGridSpec, compile_tilemap_2d};
@@ -315,14 +332,20 @@ pub fn compile_tilemap_2d(
         .cell_size
         .map(|pitch| (grid.tile_size / pitch + 0.5) as usize);
     let resolution = [width, height];
+    if resolution.into_iter().enumerate().any(|(i, n)| {
+        map.origin[i] != bounds[i][0] || !aligned(n, map.cell_size[i], grid.tile_size)
+    }) {
+        let (raw, parents) = per_cell_source(map)?;
+        return raw.compile_with_parents(grid, Some(&parents));
+    }
     if width
         .checked_mul(height)
         .is_none_or(|n| n > u32::MAX as usize / 2)
-        || resolution.into_iter().enumerate().any(|(i, n)| {
-            map.origin[i] != bounds[i][0] || !aligned(n, map.cell_size[i], grid.tile_size)
-        })
     {
-        return compile_tilemap_2d_to_raw(map)?.compile(grid);
+        return match mode {
+            TilemapMeshMode::PerCell => Err(CookError::InvalidGeometry),
+            TilemapMeshMode::GreedyRectMerged => compile_tilemap_2d_to_raw(map)?.compile(grid),
+        };
     }
     let mut results = Vec::new();
     for y in (0..map.height).step_by(height) {

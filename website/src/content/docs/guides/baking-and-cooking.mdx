@@ -33,8 +33,8 @@ For [discrete turns](../grid-navigation/), keep the cells. For continuous moveme
 For an aligned, editable map, keep the same `TileGridSpec`, cell pitch and mesh mode across edits. `PerCell` preserves logical face IDs for surviving slots. `GreedyRectMerged` combines same-area rectangles within each tile. Its route costs can differ.
 
 1. Compile each aligned chunk with `compile_tilemap_2d_tile`. Each axis must span one tile. Use full `compile_tilemap_2d` for unaligned maps.
-2. Retain the result and its border witnesses. `tile: None` means a loaded, fully blocked chunk. Recompile only the changed chunk and call `reconcile_tilemap_seams_2d` with the new result and its neighbors.
-3. Stage `apply_tilemap_tile_2d` in a `NavTransaction` and commit the tile and its incident seams together. Keep the corresponding bundle for checkpoint export.
+2. Retain the result and its border witnesses. `tile: None` means a loaded, fully blocked chunk. Recompile dirty chunks and call `reconcile_tilemap_seams_2d` with their replacements and retained neighbors.
+3. Collect `let seams: Vec<_> = reconciled.into_values().collect()` and stage adjacent chunks together with `apply_tilemap_tiles_2d(&mut tx, &[&a, &b], &seams)?`. Commit once so each shared border is registered once. Keep the corresponding bundle for checkpoint export.
 
 For pointy or flat hexes, supply walkable axial coordinates and areas in `HexTilemap2d`. `compile_hex_tilemap_2d` builds the whole map, sharing indexed corners across cells.
 

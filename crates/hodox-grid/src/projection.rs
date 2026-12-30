@@ -143,7 +143,7 @@ impl GridProjection {
             return None;
         }
         if !self.hex() {
-            return GridCell::wide(floor(p.x), floor(p.y));
+            return self.square_owner(point, floor(p.x), floor(p.y));
         }
         let s = -(p.x + p.y);
         let (mut x, mut y, z) = (floor(p.x + 0.5), floor(p.y + 0.5), floor(s + 0.5));
@@ -158,6 +158,42 @@ impl GridProjection {
             y = -x - z
         }
         GridCell::wide(x, y)
+    }
+
+    // The inverse can round up to a plane, even to MAX + 1. Keep the
+    // candidate wide until checking the actual projected half-open edges.
+    fn square_owner(self, point: DVec2, x: i64, y: i64) -> Option<GridCell> {
+        if let Self::Orthogonal { origin, cell_size } = self {
+            let locate = |value, base: f64, pitch: f64, candidate: i64| {
+                let plane = |i: i64| base + i as f64 * pitch;
+                [candidate, candidate - 1, candidate + 1]
+                    .into_iter()
+                    .find(|&i| plane(i) <= value && value < plane(i + 1))
+            };
+            return GridCell::wide(
+                locate(point.x, origin.x, cell_size.x, x)?,
+                locate(point.y, origin.y, cell_size.y, y)?,
+            );
+        }
+        // Use the same directed edge for both owners. Subtract the nearer
+        // endpoint so a tiny displacement at a vertex survives cancellation.
+        let side = |a: DVec2, b: DVec2| {
+            let u = point - a;
+            let v = point - b;
+            (b - a).perp_dot(if u.dot(u) <= v.dot(v) { u } else { v })
+        };
+        for i in [x, x - 1, x + 1] {
+            for j in [y, y - 1, y + 1] {
+                let Some(cell) = GridCell::wide(i, j) else {
+                    continue;
+                };
+                let ([a, b, c, d, _, _], _) = self.cell_corners(cell);
+                if side(a, b) >= 0. && side(d, c) < 0. && side(a, d) <= 0. && side(b, c) > 0. {
+                    return Some(cell);
+                }
+            }
+        }
+        None
     }
 
     /// Counterclockwise polygon vertices and the used prefix length (4 or 6).

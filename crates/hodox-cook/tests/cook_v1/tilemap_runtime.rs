@@ -228,3 +228,112 @@ fn axial_ring_routes_across_cuts_but_not_into_the_hole_or_island() {
         );
     }
 }
+
+#[test]
+fn full_compilation_reserves_deleted_slots_even_across_cuts() {
+    let grid = TileGridSpec::origin_zero(4.);
+    for origin in [0., 0.25, 2.25] {
+        let mut map = Tilemap2d::from_bool_grid(2, 1, 1., &[true; 2], profile());
+        map.origin[0] = origin;
+        let mount = |m: &Tilemap2d| {
+            mount_bundle_2d(&compile_tilemap_2d(m, grid, PerCell).unwrap()).unwrap()
+        };
+        let key = |world: &NavWorld2d, x| {
+            world
+                .view()
+                .query()
+                .nearest_surface(DVec2::new(origin + x, 0.25), DVec2::splat(0.01), filter())
+                .unwrap()
+                .key
+        };
+        let before = mount(&map);
+        let removed = key(&before, 0.5);
+        let survivor = key(&before, 1.5);
+        assert_eq!(survivor.face.0 as u32, 2);
+        map.cells[0] = None;
+        let after = mount(&map);
+        assert!(after.view().resolve_surface(removed).is_none());
+        assert_eq!(key(&after, 1.5), survivor);
+    }
+}
+
+#[test]
+fn adjacent_replacements_publish_once_and_survive_checkpoint() {
+    let grid = TileGridSpec::origin_zero(2.);
+    for (count, dirty) in [(2, 2), (3, 3), (4, 2)] {
+        let width = count * 2;
+        let mut map = Tilemap2d::from_bool_grid(width, 2, 1., &vec![true; width * 2], profile());
+        map.wall_clearance = WallClearanceConvention::ErodedAgentCenter;
+        let mut world = mount_bundle_2d(&compile_tilemap_2d(&map, grid, PerCell).unwrap()).unwrap();
+        let products: Vec<_> = (0..count)
+            .map(|i| {
+                let mut c = chunk(2, TileCoord(i as i32, 0));
+                if i < dirty {
+                    c.cells[0] = None;
+                    map.cells[2 * i] = None;
+                }
+                compile_tilemap_2d_tile(&c, grid, PerCell).unwrap()
+            })
+            .collect();
+        let seams = reconcile_tilemap_seams_2d(&products).unwrap();
+        assert_eq!(seams.len(), 2 * (count - 1) - (dirty - 1));
+        let duplicate: Vec<_> = seams.values().chain(seams.values()).cloned().collect();
+        let mut tx = world.begin_transaction();
+        apply_tilemap_tiles_2d(
+            &mut tx,
+            &products[..dirty].iter().rev().collect::<Vec<_>>(),
+            &duplicate,
+        )
+        .unwrap();
+        world.commit(tx).unwrap();
+        let bundle = compile_tilemap_2d(&map, grid, PerCell).unwrap();
+        assert_eq!(bundle.seams, seams);
+        let checkpoint = export_checkpoint_2d(&world, &bundle).unwrap();
+        let restored = restore_checkpoint_2d(&checkpoint, &bundle).unwrap();
+        assert_eq!(world.digest(), restored.digest());
+        for w in [&world, &restored] {
+            assert_eq!(
+                path(w, [0.25, 1.5], [width as f64 - 0.25, 1.5]),
+                SearchOutcome::Complete
+            );
+        }
+    }
+}
+
+#[test]
+fn clipped_flat_hex_corner_binds_all_incidents() {
+    let mut map = hex(HexOrientation::Flat);
+    map.cells = vec![([0, 0], area(0)), ([0, 1], area(0)), ([1, 0], area(0))];
+    let bundle = compile_hex_tilemap_2d(&map, TileGridSpec::new([-1.75, -2.5], 4.)).unwrap();
+    let p = DVec2::new(0.5, verim::sqrt_f64(3.) / 2.);
+    let mut degree = 0;
+    for tile in bundle.tiles.values() {
+        let mut counts = vec![0; tile.vertices.len()];
+        for &v in tile.triangles.iter().flatten() {
+            counts[v as usize] += 1;
+        }
+        assert!(
+            counts.iter().all(|&n| n <= MAX_ENDPOINT_INCIDENT_FACES),
+            "{counts:?}"
+        );
+        for (&vertex, n) in tile.vertices.iter().zip(counts) {
+            if vertex == p.to_array() {
+                degree += n;
+            }
+        }
+    }
+    let mut world = mount_bundle_2d(&bundle).unwrap();
+    let mut tx = world.begin_transaction();
+    let id = tx
+        .create_link(
+            OffMeshLinkDesc2d::new(p, DVec2::new(0.1, 0.2)),
+            OffMeshLinkPolicy::Open,
+        )
+        .unwrap();
+    world.commit(tx).unwrap();
+    assert!(degree > 0);
+    assert_eq!(
+        world.view().link(id).unwrap().incident_faces[0].len(),
+        degree
+    );
+}
