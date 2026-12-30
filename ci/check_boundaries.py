@@ -11,7 +11,7 @@ import sys
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNTIME = {'hodox', 'hodox-avoid', 'hodox-cook'}
+RUNTIME = {'hodox', 'hodox-avoid', 'hodox-grid', 'hodox-cook'}
 MEMBERS = RUNTIME | {'hodox-bake', 'hodox-oracle'}
 BANNED = {'rerecast', 'spade', 'rstar', 'glam', 'baryx', 'krisix', 'nara',
           'reelback', 'afterpose', 'prepose', 'rayon', 'hodox-bake', 'hodox-oracle'}
@@ -53,6 +53,8 @@ def check_workspace():
         names = {d['name'] for d in direct}
         if name == 'hodox-avoid' and names != {'verim'}:
             yield 'hodox-avoid must depend only on verim'
+        if name == 'hodox-grid' and names != {'verim', 'blake3'}:
+            yield 'hodox-grid must depend only on verim and blake3'
         required_deps = {'verim'} if name == 'hodox-avoid' else {'verim', 'blake3'}
         for dep in required_deps - names:
             yield f'{name}: missing {dep}'
@@ -77,7 +79,7 @@ def check_workspace():
             pending.extend(normal[current])
 
     # Separate invocations avoid workspace feature unification hiding a leaked feature.
-    for name, dimension in [('hodox', '2d'), ('hodox', '3d'), ('hodox-avoid', ''), ('hodox-cook', '')]:
+    for name, dimension in [('hodox', '2d'), ('hodox', '3d'), ('hodox-avoid', ''), ('hodox-grid', ''), ('hodox-cook', '')]:
         flags = ['--features', dimension] if dimension else []
         tree = cargo('tree', '-p', name, '--no-default-features', *flags, '--target', 'all',
                      '-e', 'normal', '--prefix', 'none', '--format', '{p}|{f}')

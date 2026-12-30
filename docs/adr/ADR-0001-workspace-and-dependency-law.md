@@ -1,6 +1,6 @@
 # ADR-0001: Workspace and dependency law
 
-- **Status**: Accepted
+- **Status**: Accepted (workspace membership and runtime tilemap ownership extended by [ADR-0012](ADR-0012-deterministic-2d-grid-navigation.md) and [ADR-0013](ADR-0013-runtime-tilemap-compilation-and-spline-contours.md))
 - **Date**: 2026-12-27
 
 ## Context & Decision Drivers

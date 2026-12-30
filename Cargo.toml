@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/hodox",
     "crates/hodox-avoid",
+    "crates/hodox-grid",
     "crates/hodox-cook",
     "crates/hodox-bake",
     "crates/hodox-oracle",
@@ -10,7 +11,7 @@ members = [
 exclude = ["bench", "fuzz", "sandbox"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -19,10 +20,11 @@ repository = "https://github.com/Latias94/hodox"
 homepage = "https://frankorz.com/hodox/"
 
 [workspace.dependencies]
-hodox = { version = "0.2.0", path = "crates/hodox", default-features = false }
-hodox-avoid = { version = "0.2.0", path = "crates/hodox-avoid", default-features = false }
-hodox-cook = { version = "0.2.0", path = "crates/hodox-cook", default-features = false }
-hodox-bake = { version = "0.2.0", path = "crates/hodox-bake", default-features = false }
+hodox = { version = "0.3.0", path = "crates/hodox", default-features = false }
+hodox-avoid = { version = "0.3.0", path = "crates/hodox-avoid", default-features = false }
+hodox-grid = { version = "0.3.0", path = "crates/hodox-grid", default-features = false }
+hodox-cook = { version = "0.3.0", path = "crates/hodox-cook", default-features = false }
+hodox-bake = { version = "0.3.0", path = "crates/hodox-bake", default-features = false }
 verim = { version = "0.4", default-features = false }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 rerecast = { version = "=1.0.0", default-features = false }
@@ -59,4 +61,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.wasm-release.package.hodox-avoid]
+opt-level = 3
+
+[profile.wasm-release.package.hodox-grid]
 opt-level = 3

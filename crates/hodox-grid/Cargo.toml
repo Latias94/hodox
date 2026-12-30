@@ -1,0 +1,29 @@
+[package]
+name = "hodox-grid"
+description = "Deterministic 2D discrete grid navigation (Square/Hex A*, JPS, Dijkstra/FlowField, symmetric LOS/FOV, and wall extraction)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/hodox-grid"
+readme = "../../README.md"
+keywords = ["pathfinding", "grid", "hex", "flowfield", "deterministic"]
+categories = ["game-development", "algorithms", "simulation", "wasm", "no-std"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+std = ["verim/std"]
+
+[dependencies]
+verim.workspace = true
+blake3.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

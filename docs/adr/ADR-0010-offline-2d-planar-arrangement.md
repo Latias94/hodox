@@ -1,6 +1,6 @@
 # ADR-0010: Offline 2D planar arrangement and rectangular tilemap baking
 
-- **Status**: Accepted
+- **Status**: Accepted (runtime zero-`spade` `Tilemap2d` compilation extended by [ADR-0013](ADR-0013-runtime-tilemap-compilation-and-spline-contours.md))
 - **Date**: 2026-12-29
 - **Extends**: [ADR-0001](ADR-0001-workspace-and-dependency-law.md) and [ADR-0002](ADR-0002-numerical-precision-and-seam-provenance.md)
 
