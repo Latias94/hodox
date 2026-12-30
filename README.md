@@ -216,7 +216,7 @@ For **one decision** in a 33-agent scene, `solve_orca_agent` took **1.250 µs** 
 
 ## Qualification
 
-**Gate A · v0.3.0** — Five scenarios matched on `aarch64-macos+neon`, `wasm32-wasi+scalar` and `wasm32-wasi+simd128`. Windows x86_64 SSE2 and AVX2 checks are pending. The combined BLAKE3 digest is `27f5189c47fc5695a1d538ecd25220ca69f969d0ca39eee9f4539b2fe4e3061d`.
+**Gate A · v0.3.0** — Five scenarios matched across `aarch64-macos+neon`, `x86_64-windows+sse2`, `x86_64-windows+avx2`, `wasm32-wasi+scalar` and `wasm32-wasi+simd128` with BLAKE3 digest `27f5189c47fc5695a1d538ecd25220ca69f969d0ca39eee9f4539b2fe4e3061d`.
 
 Scenario 5 follows grid paths and visibility through rollback, feeds flow and walls into ORCA and checks runtime tilemap recovery. The allocation counter observed zero heap allocations in the provisioned hot queries across all five scenarios. Run `cargo run --release --locked -p hodox-oracle --bin parity_runner` to compare digests.
 
