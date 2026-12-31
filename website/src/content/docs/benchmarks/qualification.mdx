@@ -72,9 +72,9 @@ Inspect the [runtime fixtures](https://github.com/Latias94/hodox/blob/main/crate
 
 ## Gate B host migration
 
-Host migration for `v0.4.0` needs separate evidence.
+**Gate B passed in `nara` for v0.4.0** (`26/26` host tests covering `hodox-grid` square, isometric and hex layouts, zero-allocation queries, runtime `hodox-cook` tilemaps, 2D/3D surfaces, moving islands and rollback, plus `perf_soak` `tilemap_edit_sync` with `nav-2d` and `neon_swarm_2d` rotating barge carving at 0.505 ms/pose vs 16.80 ms/pose on `v0.3.0`). Its evidence is separate from the library replay above.
 
-**Gate B passed in `nara` for v0.3.0** (`26/26` host tests covering `hodox-grid` square, isometric and hex layouts, zero-allocation queries, runtime `hodox-cook` tilemaps, 2D/3D surfaces, moving islands and rollback, plus `perf_soak` with `nav-2d`). Its evidence is separate from the library replay above.
+**Historical result for v0.3.0.** Gate B passed in `nara` (`26/26` host tests and `perf_soak` with `nav-2d`).
 
 **Historical result for v0.2.0.** Gate B passed in `nara` across 2D/3D surfaces, `solve_orca_agent`, `area_overrides` and `HODXCP v2` recovery.
 

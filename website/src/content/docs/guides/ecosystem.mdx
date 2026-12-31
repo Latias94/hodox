@@ -5,7 +5,7 @@ description: Place navigation between physics, decision-making, animation and ro
 
 For `v0.4.0`, batch terrain writes with `ChunkedGrid::edit_batch`, refresh `PreparedAvoidScene` before dispatching steering jobs and use `apply_delta_owned` when recovery can consume the baseline. Verify host migration separately from [Gate A](../../benchmarks/qualification/).
 
-The `v0.3.0` cutover passed Gate B in `nara` (`26/26` host tests covering `hodox-grid`, `TileGridProjection2d` bridges, runtime `hodox-cook` tilemaps and 2D/3D rollback). Keep conversions in the consumer so each project can release independently.
+The `v0.4.0` cutover passed Gate B in `nara` (`26/26` host tests covering `hodox-grid`, `TileGridProjection2d` bridges, runtime `hodox-cook` tilemaps, zero-clone corridor cut refresh and 2D/3D rollback, cutting `neon_swarm_2d` rotating barge carving from 16.80 ms/pose to 0.505 ms/pose). Keep conversions in the consumer so each project can release independently.
 
 | Owner | Hand-off |
 | --- | --- |

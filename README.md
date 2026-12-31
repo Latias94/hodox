@@ -229,7 +229,7 @@ In the two-wall doorway, one `solve_orca_agent` decision with 32 supplied peers 
 
 Scenario 5 follows grid paths and visibility through rollback, feeds flow and walls into ORCA and checks runtime tilemap recovery. The allocation counter observed zero heap allocations in the provisioned hot queries across all five scenarios. Run `cargo run --release --locked -p hodox-oracle --bin parity_runner` to compare digests.
 
-**Gate B** requires separate host verification for `v0.4.0`. It passed in `nara` for `v0.3.0` (26/26 host tests across `hodox-grid`, `TileGridProjection2d` adapters, runtime tilemaps, 2D/3D surfaces, moving islands and rollback). See [qualification evidence](https://frankorz.com/hodox/benchmarks/qualification/).
+**Gate B** passed in `nara` for `v0.4.0` (26/26 host tests across `hodox-grid`, `TileGridProjection2d` adapters, runtime tilemaps, 2D/3D surfaces, moving islands and rollback, plus `perf_soak` `tilemap_edit_sync` and `neon_swarm_2d` rotating barge carving at 0.505 ms/pose vs 16.80 ms/pose in `v0.3.0`). See [qualification evidence](https://frankorz.com/hodox/benchmarks/qualification/).
 
 ## Workspace architecture
 
