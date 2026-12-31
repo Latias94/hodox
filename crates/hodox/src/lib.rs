@@ -11,15 +11,37 @@
 //! ```text
 //! hodox-bake  ->  hodox-cook  ->  hodox                       ->  hodox-avoid
 //! offline         HODXBN v1       NavWorld2d / NavWorld3d         ORCA
-//! contours        tiles           + NavSnapshot (CoW)             velocities
-//! voxelization    seams           + Tier 1 carve + NavIsland
+//! contours        tilemaps        + NavSnapshot (CoW)             agent / scene
+//! voxelization    seams           + Tier 0/1 edits + NavIsland    / batch
 //!                                 view -> corridor -> walls
+//!
+//! hodox-grid (standalone discrete square/hex A*, JPS, ranges, FOV, FlowField)
 //! ```
 //!
-//! Submit edits through a transaction, then plan and trace against one immutable
-//! view. A path includes pulled corners and explicit link actions. Keep the corridor
-//! to validate the untraveled suffix on later ticks. Pass walls to the independent
-//! avoidance solver in a shared local frame, then raycast the proposed displacement.
+//! Submit edits through a `NavTransaction`, then plan and trace against one
+//! immutable `NavView`. A path includes pulled corners and explicit off-mesh
+//! link actions. Keep the `PathCorridor` to validate the remaining suffix on
+//! later ticks—inspect endpoints on hot ticks with `first_surface`,
+//! `last_surface`, `local_goal`, `layer` and `remaining_len` without cloning,
+//! and call `reserve_for` after cloning from a checkpoint. Rebase wall
+//! fragments via `NavWallSegment::try_rebase_f32` before local avoidance, then
+//! verify proposed motion with `move_along_surface`.
+//!
+//! # Feature flags and edit tiers
+//!
+//! All features are additive and disabled by default (`default = []`):
+//!
+//! | Feature | Enables |
+//! | --- | --- |
+//! | `2d` | Planar XY navigation (`hodox::d2::prelude::*`, `NavWorld2d`). |
+//! | `3d` | Walkable XZ + elevation Y navigation (`hodox::d3::prelude::*`, `NavWorld3d`). |
+//! | `std` | Forwards `verim/std` runtime SIMD detection. |
+//!
+//! Prefer the lightest mutation tier that models a change: Tier 0 prebaked
+//! variants (`set_tile_variant`) for doors/breaches, sparse CoW `area_overrides`
+//! (`set_face_area` / `set_surface_area`) for cost or permission changes, and
+//! clean-slate exact-rational Tier 1 carving (`upsert_obstacle` +
+//! `step_tier1_carving_at`) for dynamic geometry.
 //!
 //! # Coordinate conventions
 //!
@@ -58,7 +80,9 @@
 //!     QueryBudget(512), &mut scratch, &mut path,
 //! );
 //! assert_eq!(status, SearchOutcome::Complete);
-//! assert_eq!(path.corridor.len(), 2);
+//! assert_eq!(path.corridor.remaining_len(), 2);
+//! assert!(path.corridor.first_surface().is_some());
+//! assert_eq!(path.corridor.local_goal(), verim::DVec3::new(3., 0., 1.));
 //! path.clear(); // Cancel the route and reuse the same buffers next tick.
 //! assert!(path.corridor.is_empty() && path.steps.capacity() >= 8);
 //! # }

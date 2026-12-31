@@ -9,10 +9,10 @@
 //! `spade` here isolates their standard-library dependencies and build costs from
 //! the deterministic runtime.
 //!
-//! | Feature | Input | Output |
+//! | Feature | Input | Entry points & output |
 //! | --- | --- | --- |
-//! | `2d` | XY domains, obstacles, area regions or rectangular grids | Constrained triangulation or indexed cells |
-//! | `3d-rerecast` | Local XYZ triangles or a binary64 heightfield | Voxelized detail mesh or direct terrain triangles |
+//! | `2d` | Nested `WalkableDomain2d` regions, obstacles, area regions, sampled splines or rectangular tilemaps | `bake_surface_2d`, `contour_from_closed_polyline`, `domains_from_stroked_polyline`, `bake_tilemap_2d_to_bundle` (exact planar arrangement / `spade` triangulation). |
+//! | `3d-rerecast` | Local XYZ triangle soups, incremental dirty voxel tiles or binary64 heightfields | `bake_trimesh_3d_to_bundle`, `TiledBaker3d` + `TiledBuild3d`, `bake_heightfield_3d_to_bundle` (voxelized detail mesh or direct terrain). |
 //!
 //! Features are additive and disabled by default. Functions ending in `_to_bundle`
 //! also slice the mesh on a [`TileGridSpec`]. Other producers return an indexed

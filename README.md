@@ -27,8 +27,19 @@ Plan turns on square or hex grids, walk continuous 2D and 3D surfaces, steer aro
 - **Plan and move.** Choose the cheapest reachable goal with `find_path_to_any`, stop or slide along walls and update the live corridor from the faces actually visited.
 - **Edit a running world.** Change a face’s area without rebuilding geometry. Carve boxes or convex footprints on moving islands and publish both sides of a blocked seam together.
 - **Board moving platforms.** Bind a gangplank to every connected incident face at its endpoints. Close admission while the host finishes committed crossings.
-- **Steer one agent or a crowd.** `solve_orca_agent` and `solve_orca_batch` share the same solver, with directed masks, symmetric priorities and a separate wall horizon. Reuse `PreparedAvoidScene` across agents with the same walls and passive obstacles.
-- **Rewind or reconnect.** Retain copy-on-write snapshots locally. Keep existing `HODXBN v1` assets and exchange `HODXCP v2` checkpoints and `HODXDL v2` deltas. `apply_delta_owned` reuses a checkpoint you can consume.
+- **Steer one agent or a crowd.** `solve_orca_agent`, `PreparedAvoidScene` and `solve_orca_batch` share the same bit-exact ORCA kernel, with directed masks, symmetric priorities and a separate wall horizon.
+- **Rewind or reconnect.** Retain copy-on-write snapshots locally (~0.003 µs capture). Keep `HODXBN v1` assets and exchange `HODXCP v2` checkpoints and `HODXDL v2` deltas (`apply_delta` / `apply_delta_owned`).
+
+## Choose your crates
+
+Every crate ships with `default = []`. Pull in only what your simulation needs:
+
+| Game genre | Minimal crates | Start here |
+| --- | --- | --- |
+| Turn-based tactics, SLG, roguelike | `hodox-grid` | [Grid navigation guide](https://frankorz.com/hodox/guides/grid-navigation/) |
+| RTS, horde survival, multi-exit flow | `hodox-grid` + `hodox-avoid` | [Local avoidance guide](https://frankorz.com/hodox/guides/local-avoidance/) |
+| 2D action / roguelite on editable tilemaps | `hodox` (`2d`) + `hodox-cook` (`2d`) + `hodox-avoid` | [Runtime tilemaps](https://frankorz.com/hodox/guides/baking-and-cooking/#runtime-tilemaps) |
+| 3D multi-floor, moving ships, destructibles, rollback | `hodox` (`3d`) + `hodox-cook` (`3d`) + `hodox-avoid` (+ offline `hodox-bake`) | [Host integration guide](https://github.com/Latias94/hodox/blob/main/docs/host-integration.md) |
 
 ## 30-second quickstart
 
@@ -72,7 +83,7 @@ fn main() {
 }
 ```
 
-With a fixed grid, origin and pitch, `PerCell` reserves two logical face IDs per slot, including blocked cells. Aligned full and single-tile builds use the full tile stride. Twice the full tile slot count must fit in `u32` or cooking returns `InvalidGeometry`. Unaligned full builds use the map width as stride and store the slice fragment in the upper 32 bits. Keep that width fixed across edits. `GreedyRectMerged` combines same-area rectangles within each tile and can change route costs. See the [runtime tilemap guide](https://frankorz.com/hodox/guides/baking-and-cooking/#runtime-tilemaps) for incremental edits.
+`PerCell` preserves logical face IDs per cell across aligned incremental edits (`compile_tilemap_2d_tile` + `reconcile_tilemap_seams_2d` + `apply_tilemap_tiles_2d`), while `GreedyRectMerged` merges same-area rectangles per tile. See the [runtime tilemap guide](https://frankorz.com/hodox/guides/baking-and-cooking/#runtime-tilemaps) for stride rules and multi-tile edits.
 
 ### Surface queries
 
@@ -163,6 +174,8 @@ fn main() {
 ## Benchmarks
 
 Measured on Apple Silicon (`macos aarch64`, 14 logical CPUs) with `verim` NEON and Rust 1.101.0. The `v0.4.0` release harness uses one worker, one warm-up per workload and nearest-rank percentiles. Each sample times one operation except snapshot capture, which averages 128 captures. Reproduce with `cargo run --release --locked --manifest-path bench/Cargo.toml`.
+
+In `nara`'s real `neon_swarm_2d` harbor workload (254 triangles, 49 rotating OBB barge poses), upgrading from `v0.3.0` to `v0.4.0` cut carving from **16.80 ms/pose** to **0.505 ms/pose** (**33.2× faster**) and sped up the full 180-tick offscreen simulation by **7.86×**.
 
 | Workload | p50 (µs) | p95 (µs) | p99 (µs) |
 | --- | ---: | ---: | ---: |

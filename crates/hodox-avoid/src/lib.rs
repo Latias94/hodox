@@ -11,11 +11,20 @@
 //! no navigation world. The host traces the resulting displacement against its
 //! geometry and feeds back the velocity it actually applied.
 //!
-//! # One batch per tick
+//! # Choose a solver entry point
+//!
+//! | Entry point | Best fit | Steady-state behavior |
+//! | --- | --- | --- |
+//! | [`solve_orca_agent`] | Per-agent local origin rebase (e.g. large worlds at `2^24`) or custom host neighbor filtering. | Reuses one [`AvoidScratch`] per worker. |
+//! | [`PreparedAvoidScene`] | Multiple agents sharing **one** coordinate frame with common walls and passive discs. | [`PreparedAvoidScene::rebuild`] validates walls/discs once; [`PreparedAvoidScene::reserve_scratch`] sizes each worker for 0-byte solves. |
+//! | [`solve_orca_batch`] | Simultaneous solve over a whole crowd in one frame with built-in canonical spatial hashing. | Reuses one [`AvoidBatchScratch`] and matches [`solve_orca_agent`] bit for bit. |
+//!
+//! # One batch or single-agent solve per tick
 //!
 //! ```
 //! use hodox_avoid::{AvoidAgentId, AvoidAgentInput, AvoidOutcome, AvoidBatchScratch,
-//!     AvoidScratch, WallClearanceConvention, WallSegment, solve_orca_agent, solve_orca_batch,
+//!     AvoidScratch, PreparedAvoidScene, WallClearanceConvention, WallSegment,
+//!     solve_orca_agent, solve_orca_batch,
 //!     verim::{Vec2, fp_guard::DeterministicFpGuard}};
 //!
 //! let _guard = DeterministicFpGuard::enter();
@@ -36,6 +45,12 @@
 //! let owner = agents[0].speed_limit(0.5);
 //! let result = solve_orca_agent(&owner, &[], &[], &walls, 1. / 60., &mut single).unwrap();
 //! assert_eq!(result, AvoidOutcome::Feasible(Vec2::X * 0.5));
+//!
+//! // Or prepare shared walls once and solve multiple owners against the scene.
+//! let mut scene = PreparedAvoidScene::default();
+//! scene.rebuild(&[], &walls).unwrap();
+//! scene.reserve_scratch(&mut single, 0);
+//! assert_eq!(scene.solve_orca_agent(&owner, &[], 1. / 60., &mut single).unwrap(), result);
 //! ```
 //!
 //! Reuse the scratch buffers and the batch output slice. A correctly

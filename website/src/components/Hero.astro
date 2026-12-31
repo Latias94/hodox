@@ -38,10 +38,10 @@ const { id } = Astro.locals.starlightRoute.entry;
     </div>
     <div class="numbers">
       {[
-        '0.958 µs|Nearest surface (2,048 tiles)',
-        '4.750 µs|CoW single-tile write (2,048 tiles)',
-        '23.334 µs|ORCA crowd (30 agents)',
-        '1.292 µs|ORCA agent (32 peers)',
+        '0.917 µs|Nearest surface (2,048 tiles)',
+        '348.5 µs|Carve rotated box (254 faces)',
+        '9.291 µs|Grid batch edit (256 cells)',
+        '1.333 µs|ORCA agent (32 peers)',
       ].map((item) => {
         const [value, label] = item.split('|');
         return (

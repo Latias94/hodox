@@ -33,7 +33,12 @@ import GateA from '../../components/GateA.astro';
 
 ## Measured on Apple Silicon · v0.4.0
 
-In the two-wall doorway, one `solve_orca_agent` decision with 32 supplied peers took **1.333 µs** at p50. The full 33-agent batch took **38.625 µs** and returned the same bits for that agent. [See all 36 workloads and sampling conditions](./benchmarks/benchmarks/).
+- **348.5 µs** (`p50`) to carve a rotated box touching 2 of 254 faces in `hodox` (in `nara`'s `neon_swarm_2d` harbor, 49 rotating barge poses dropped from **16.80 ms/pose** to **0.505 ms/pose** — **33.2× faster**).
+- **0.917 µs** (`p50`) for bounded nearest-surface projection across 2,048 tiles (**1.084 µs** unbounded).
+- **9.291 µs** (`p50`) to atomically batch-edit 256 cells in one `hodox-grid` chunk.
+- **1.333 µs** (`p50`) for one `solve_orca_agent` decision with 32 peers (vs **38.625 µs** for the full 33-agent batch, matching bit for bit).
+
+[See all 36 workloads and sampling conditions](./benchmarks/benchmarks/) · [Choose your navigation stack](./guides/host-integration/#choose-your-navigation-stack)
 
 ## Gate A · Five replay scenarios
 

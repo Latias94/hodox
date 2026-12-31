@@ -48,6 +48,8 @@ fn close_gate(grid: &mut ChunkedGrid, gate: &[GridCell]) -> Result<(), GridError
 
 The last write to a cell wins. Each input advances the revision as it would with `set_cell`. If a chunk is absent, the batch stops reading the iterator and returns `GridError::OutOfBounds` with the grid unchanged.
 
+**Pick the right edit granularity:** use `set_cell` for an isolated single-cell toggle, `edit_batch` for sparse multi-cell updates (rebuilding each touched chunk once), and `mount_chunk` when replacing an entire dense rectangle or chunk page. Never loop `set_cell` hundreds of times over the same chunk.
+
 ## Steer toward either exit
 
 1. Seed `compute_flow_field_into` with both exits. `best_neighbor` gives the discrete step. `sample_flow_direction` blends nearby directions for continuous steering.

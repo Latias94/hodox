@@ -3,10 +3,13 @@
 //! [Website](https://frankorz.com/hodox/) · [Interactive sandbox](https://frankorz.com/hodox/sandbox/) ·
 //! [Source](https://github.com/Latias94/hodox) · [Host integration](https://github.com/Latias94/hodox/blob/main/docs/host-integration.md)
 //!
-//! [`RawMesh2d::compile`] and [`RawMesh3d::compile`] work with no default features.
-//! Enable `2d` or `3d` to mount bundles and export or restore runtime worlds. The
+//! [`RawMesh2d::compile`], [`RawMesh3d::compile`], [`compile_tilemap_2d`] and
+//! [`compile_hex_tilemap_2d`] all work with no default features and without
+//! `spade`. Enable `2d` or `3d` to mount bundles, apply incremental tilemap
+//! updates ([`compile_tilemap_2d_tile`], [`reconcile_tilemap_seams_2d`],
+//! `apply_tilemap_tiles_2d`) and export or restore runtime worlds. The
 //! compiler and codecs use `no_std` with `alloc`, so a host can cook procedural
-//! surfaces without shipping the offline voxelizer.
+//! levels and tilemaps at runtime without shipping an offline voxelizer.
 //!
 //! # Slice and round-trip a floor
 //!
@@ -35,7 +38,7 @@
 //! | --- | --- | --- |
 //! | HODXBN v1 | [`CookedBundle`] of profiles, tiles, seams and links | Verify the asset digest and mount the selected products. |
 //! | HODXCP v2 | [`PortableCheckpoint`] with pending work and optional streaming candidate | Resolve each root’s product binding. |
-//! | HODXDL v2 | [`SparseDelta`] between two checkpoints | Use [`apply_delta`] to check both base and target digests. |
+//! | HODXDL v2 | [`SparseDelta`] between two checkpoints | Use [`apply_delta`] to retain the base or [`apply_delta_owned`] to reuse a disposable base; both verify base and target digests. |
 //!
 //! Compare divergent roots with [`diff::diff_checkpoints`]. Treat the wire budget
 //! as a stream resource when processing a checkpoint followed by many deltas.

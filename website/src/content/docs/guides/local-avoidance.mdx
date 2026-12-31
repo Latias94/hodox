@@ -3,7 +3,15 @@ title: Local avoidance
 description: Compare one ORCA decision with a full batch and set horizons, priorities and masks.
 ---
 
-`hodox-avoid` depends only on `verim`. Add `hodox-avoid = "0.4"` to use either solver. For one decision, pass a complete neighborhood to `solve_orca_agent`. For simultaneous decisions, use `solve_orca_batch` and read every result before updating positions.
+`hodox-avoid` depends only on `verim`. Add `hodox-avoid = "0.4"` to use any of its three entry points.
+
+## Choose your solver
+
+| Entry point | Use when… | Steady-state behavior |
+| --- | --- | --- |
+| `solve_orca_agent` | Each agent rebases walls into its own local origin (e.g. worlds at `2^24`) or uses custom per-agent neighbor filtering. | Reuses one `AvoidScratch` per worker; zero allocations once sized. |
+| `PreparedAvoidScene` | Many agents share **one** coordinate frame with common walls and passive discs (10+ shared obstacles/walls). | Call `rebuild` once when obstacles change and `reserve_scratch` per worker for 0-byte solves. |
+| `solve_orca_batch` | A whole crowd shares one frame and wants built-in canonical spatial hashing. | Reuses one `AvoidBatchScratch` and matches `solve_orca_agent` bit for bit. |
 
 ## Compare both entry points
 

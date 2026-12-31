@@ -9,7 +9,7 @@ use hodox_avoid::{
 };
 use hodox_cook::{
     BinaryBudget, CaptureScope, CookedBundle2d, PortableCheckpoint, RawMesh2d, RootProductSource,
-    SparseDelta, TileGridSpec, apply_delta, capture_portable_2d, compute_delta,
+    SparseDelta, TileGridSpec, apply_delta, apply_delta_owned, capture_portable_2d, compute_delta,
     diff::diff_checkpoints, mount_bundle_2d, restore_portable_2d,
 };
 
@@ -139,8 +139,12 @@ impl Planner {
             .unwrap();
         self.walls.clear();
         for fragment in &self.fragments[..count] {
-            // The two crates are independent. Preserve each fragment's convention.
-            let clearance = match fragment.clearance {
+            // Rebase in f64 before narrowing so walls at 2^24 keep their width,
+            // and map each fragment's clearance explicitly across crate boundaries.
+            let rebased = fragment
+                .try_rebase_f32(batch_origin)
+                .expect("walls within 3 m of the walker rebase cleanly");
+            let clearance = match rebased.clearance {
                 WallClearanceConvention::SolidBoundary => {
                     avoid::WallClearanceConvention::SolidBoundary
                 }
@@ -148,10 +152,8 @@ impl Planner {
                     avoid::WallClearanceConvention::ErodedAgentCenter
                 }
             };
-            let ends = fragment.rebased_ends_f32(batch_origin);
-            self.walls.push(
-                WallSegment::new(ends, clearance).height_span(fragment.rebased_height_span_f32(0.)),
-            );
+            self.walls
+                .push(WallSegment::new(rebased.ends, clearance).height_span(rebased.height_span));
         }
         if view.has_overlay(TileCoord(0, 0)) {
             // Original perimeter and new carve edges can share the very same batch.
@@ -196,7 +198,7 @@ impl Planner {
         };
         // A velocity is a proposal. Commit only displacement on this connected surface.
         let start = walker.position;
-        let Some(key) = self.route.corridor.current_surface() else {
+        let Some(key) = self.route.corridor.first_surface() else {
             walker.velocity = Vec2::ZERO;
             return;
         };
@@ -298,6 +300,8 @@ fn main() {
         first.section, first.path
     );
     let updated = apply_delta(&remote, &delta).unwrap();
+    let owned = apply_delta_owned(remote, &delta).unwrap();
+    assert_eq!(owned.encode().unwrap(), updated.encode().unwrap());
     assert!(diff_checkpoints(&updated, &target).is_empty());
     assert_eq!(updated.encode().unwrap(), target.encode().unwrap());
     let restored = restore_portable_2d(&updated, &installed.bundles, &mut budget).unwrap();

@@ -3,16 +3,35 @@ title: Installation
 description: Select the Rust crates for grid and surface queries, offline assets and local steering.
 ---
 
-The `v0.4.0` crates use Edition 2024 and require **Rust 1.88 or newer**. For the quickstart, add these dependencies to `Cargo.toml`.
+The `v0.4.0` crates use Edition 2024 and require **Rust 1.88 or newer**. Every crate has `default = []`, so pick the minimal recipe that fits your game:
+
+### Turn-based tactics / roguelike (cells only)
+
+```toml
+[dependencies]
+hodox-grid = "0.4"
+```
+
+### 2D action / tilemap + local avoidance
+
+```toml
+[dependencies]
+hodox = { version = "0.4", default-features = false, features = ["2d"] }
+hodox-cook = { version = "0.4", default-features = false, features = ["2d"] }
+hodox-avoid = { version = "0.4", default-features = false }
+```
+
+### 3D layered worlds / moving ships + full quickstart
 
 ```toml
 [dependencies]
 hodox-grid = "0.4"
 hodox = { version = "0.4", default-features = false, features = ["2d", "3d"] }
 hodox-cook = { version = "0.4", default-features = false, features = ["2d", "3d"] }
+hodox-avoid = { version = "0.4", default-features = false }
 ```
 
-For [cell-based navigation](../../guides/grid-navigation/), `hodox-grid` alone is enough. Add `hodox-avoid = "0.4"` for steering. Put `hodox-bake` in your offline tool with `version = "0.4"` and the relevant [producer features](../feature-flags/).
+Put `hodox-bake = { version = "0.4", features = ["2d", "3d-rerecast"] }` in your offline tool—keep `spade` and `rerecast` out of the shipping runtime. See [feature flags](../feature-flags/) for exact forwarding rules.
 
 Enable only `2d` for XY maps, only `3d` for walkable XZ surfaces with Y elevation, or both for a mixed simulation. Both facades use the same scalar types. All default feature sets are empty.
 
