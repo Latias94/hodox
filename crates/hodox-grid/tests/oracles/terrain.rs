@@ -358,7 +358,11 @@ fn batch_matches_sequential_edits_and_restores_shared_pages() {
     assert_eq!(grid.cost_range_for_mask(1), Some((10, 10)));
     let missing = c(i32::MAX - 2, i32::MIN);
     assert_eq!(
-        grid.edit_batch([(edge, value(1)), (missing, value(2))]),
+        grid.edit_batch(
+            [(edge, value(1)), (missing, value(2))]
+                .into_iter()
+                .chain(core::iter::once_with(|| panic!("read past missing cell")))
+        ),
         Err(GridError::OutOfBounds)
     );
     grid.edit_batch([]).unwrap();

@@ -130,9 +130,32 @@ impl PreparedAvoidScene {
     /// spans, nonfinite geometry, nonpositive radii or degenerate walls.
     pub fn new(obstacles: &[PassiveObstacle], walls: &[WallSegment]) -> Result<Self, AvoidError> {
         let mut scene = Self::default();
-        scene.reserve_for(obstacles.len(), walls.len());
-        scene.prepare(obstacles, walls)?;
+        scene.rebuild(obstacles, walls)?;
         Ok(scene)
+    }
+
+    /// Replace the scene, reusing storage. Invalid input leaves the scene unchanged.
+    pub fn rebuild(
+        &mut self,
+        obstacles: &[PassiveObstacle],
+        walls: &[WallSegment],
+    ) -> Result<(), AvoidError> {
+        self.reserve_for(obstacles.len(), walls.len());
+        self.prepare(obstacles, walls)
+    }
+
+    /// Grow a worker's solve buffers for this scene and up to `max_neighbors` peers.
+    pub fn reserve_scratch(&self, scratch: &mut AvoidScratch, max_neighbors: usize) {
+        scratch
+            .work
+            .reserve_for(max_neighbors, self.obstacles.len(), self.walls.len());
+    }
+
+    /// Check worker capacity for the current scene without allocating.
+    pub fn can_fit_scratch(&self, scratch: &AvoidScratch, max_neighbors: usize) -> bool {
+        scratch
+            .work
+            .can_fit(max_neighbors, self.obstacles.len(), self.walls.len())
     }
 
     /// Allocate worker buffers for this scene and at most `neighbors` peers.
@@ -140,9 +163,7 @@ impl PreparedAvoidScene {
     /// slice API, call [`AvoidScratch::reserve_for`] with the full counts.
     pub fn scratch_with_capacity(&self, neighbors: usize) -> AvoidScratch {
         let mut scratch = AvoidScratch::default();
-        scratch
-            .work
-            .reserve_for(neighbors, self.obstacles.len(), self.walls.len());
+        self.reserve_scratch(&mut scratch, neighbors);
         scratch
     }
 
@@ -155,10 +176,7 @@ impl PreparedAvoidScene {
         time_step: f32,
         scratch: &mut AvoidScratch,
     ) -> Result<AvoidOutcome, AvoidError> {
-        if !scratch
-            .work
-            .can_fit(neighbors.len(), self.obstacles.len(), self.walls.len())
-        {
+        if !self.can_fit_scratch(scratch, neighbors.len()) {
             return Err(AvoidError::ScratchTooSmall);
         }
         scratch

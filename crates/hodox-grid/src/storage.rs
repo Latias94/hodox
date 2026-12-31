@@ -1,6 +1,6 @@
 use crate::{CornerCutting, GridCell, GridError, GridTopology};
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::Arc,
     vec,
     vec::Vec,
@@ -441,13 +441,18 @@ impl ChunkedGrid {
         let mut revision = self.revision;
         for (cell, data) in edits {
             let (key, x, y) = self.cell_to_chunk_local(cell);
-            let group = groups.entry(key).or_default();
+            let group = match groups.entry(key) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    if !self.is_chunk_resident(key) {
+                        return Err(GridError::OutOfBounds);
+                    }
+                    entry.insert(PageEdits::default())
+                }
+            };
             group.writes.push((usize::from(y * self.size + x), data));
             revision = revision.saturating_add(1);
             group.revision = revision;
-        }
-        if !groups.keys().all(|k| self.is_chunk_resident(*k)) {
-            return Err(GridError::OutOfBounds);
         }
         for (key, group) in groups {
             Arc::make_mut(&mut self.dirty).insert(key);

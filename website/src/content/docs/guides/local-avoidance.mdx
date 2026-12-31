@@ -3,7 +3,7 @@ title: Local avoidance
 description: Compare one ORCA decision with a full batch and set horizons, priorities and masks.
 ---
 
-`hodox-avoid` depends only on `verim`. Add `hodox-avoid = "0.3"` to use either solver. For one decision, pass a complete neighborhood to `solve_orca_agent`. For simultaneous decisions, use `solve_orca_batch` and read every result before updating positions.
+`hodox-avoid` depends only on `verim`. Add `hodox-avoid = "0.4"` to use either solver. For one decision, pass a complete neighborhood to `solve_orca_agent`. For simultaneous decisions, use `solve_orca_batch` and read every result before updating positions.
 
 ## Compare both entry points
 
@@ -36,6 +36,28 @@ fn main() {
 Size `AvoidScratch::with_capacity(neighbors, obstacles, walls)` without the owner. `AvoidBatchScratch::with_capacity(agents, obstacles, walls)` counts every agent. Preallocate one output per batch member. Keep IDs unique, exclude the owner from its own peer list and reuse scratch across ticks. Discard stale output on `AvoidError`.
 
 `AvoidAgentInput::new` takes ID, position, radius, `max_speed` and `horizon`. The shared `agent` fields describe the peer. Its `max_speed` describes motion capability. The owner’s `speed_limit` bounds this decision in `0..=max_speed`. Both `horizon` and `wall_horizon` must cover the positive, finite `time_step` in seconds. The latter sets the wall prediction and sweep interval.
+
+## Share a scene across workers
+
+When several agents see the same walls and passive discs, build one `PreparedAvoidScene` before dispatching work. Each worker needs its own `AvoidScratch`. The scene stores copies of both inputs, so rebuild it when a disc moves or a wall changes.
+
+```rust
+use hodox_avoid::*;
+
+fn refresh(scene: &mut PreparedAvoidScene, discs: &[PassiveObstacle],
+           walls: &[WallSegment], workers: &mut [AvoidScratch],
+           max_neighbors: usize) -> Result<(), AvoidError> {
+    scene.rebuild(discs, walls)?;
+    for worker in workers {
+        if !scene.can_fit_scratch(worker, max_neighbors) {
+            scene.reserve_scratch(worker, max_neighbors);
+        }
+    }
+    Ok(())
+}
+```
+
+Start with `PreparedAvoidScene::default()` and call `refresh` before the first solve. Once the buffers fit, rebuilding and calling `scene.solve_orca_agent(&owner, &peers, time_step, &mut scratch)` reuse storage. Invalid input leaves the previous scene intact. Handle the error before using that scene for another tick.
 
 ## Understand the decision
 

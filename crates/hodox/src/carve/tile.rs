@@ -7,7 +7,9 @@ use super::{
 };
 use crate::{
     DynamicObstacle, NavTile, ReplacementSeam, SurfacePoint, TileReplacement,
-    hash::CanonicalHasher, identity::LogicalFaceId, math::orient,
+    hash::CanonicalHasher,
+    identity::LogicalFaceId,
+    math::{canonicalize_f64, orient},
 };
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -215,7 +217,17 @@ impl<V: SurfacePoint> Output<V> {
                         )
                     });
                     let xyz = snap(work, point, on, fixed, limit)?;
-                    (self.insert(key, V::from_xyz(xyz))?, xyz)
+                    let vertex = V::from_xyz(xyz);
+                    let stored = vertex.xyz();
+                    let flat_parent = work.parent.xyz.iter().all(|p| p.y == work.parent.xyz[0].y);
+                    if plane(stored).to_array() != plane(xyz).to_array().map(canonicalize_f64)
+                        || ((V::HAS_ELEVATION || flat_parent)
+                            && canonicalize_f64(stored.y).to_bits()
+                                != canonicalize_f64(xyz.y).to_bits())
+                    {
+                        return Err(CarveError::PrecisionLoss);
+                    }
+                    (self.insert(key, vertex)?, xyz)
                 };
                 let flat = plane(xyz);
                 if !used.insert(flat.to_array().map(f64::to_bits)) {

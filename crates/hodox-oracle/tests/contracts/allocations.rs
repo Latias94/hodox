@@ -269,3 +269,46 @@ fn v20_masked_seam_digest_and_dirty_group_count_allocate_nothing() {
     });
     assert_no_allocations(|| assert_eq!(view.dirty_group_count(), 1));
 }
+
+#[test]
+fn prepared_scene_rebuilds_and_solves_without_allocations() {
+    let _guard = DeterministicFpGuard::enter();
+    let owner =
+        AvoidAgentInput::new(AvoidAgentId(0), Vec2::ZERO, 0.25, 1., 1.).preferred_velocity(Vec2::X);
+    let peers = [AvoidAgentInput::new(AvoidAgentId(1), -Vec2::X, 0.25, 1., 1.).agent];
+    let mut discs = [PassiveObstacle::new(Vec2::Y, 0.25); 8];
+    let walls = [WallSegment::new(
+        [Vec2::Y, Vec2::Y + Vec2::X],
+        WallClearanceConvention::SolidBoundary,
+    ); 8];
+    let mut scene = PreparedAvoidScene::new(&discs, &walls).unwrap();
+    let mut scratch = AvoidScratch::default();
+    assert!(!scene.can_fit_scratch(&scratch, peers.len()));
+    scene.reserve_scratch(&mut scratch, peers.len());
+    let mut raw = AvoidScratch::with_capacity(peers.len(), discs.len(), walls.len());
+    assert_no_allocations(|| {
+        for tick in 1..=8 {
+            let n = if tick % 2 == 0 { 8 } else { 3 };
+            discs[0].position = Vec2::X * (0.5 + tick as f32 * 0.125);
+            scene.rebuild(&discs[..n], &walls[..n]).unwrap();
+            assert!(scene.can_fit_scratch(&scratch, peers.len()));
+            scene.reserve_scratch(&mut scratch, peers.len());
+            let outcome = scene
+                .solve_orca_agent(&owner, &peers, 0.125, &mut scratch)
+                .unwrap();
+            let expected =
+                solve_orca_agent(&owner, &peers, &discs[..n], &walls[..n], 0.125, &mut raw)
+                    .unwrap();
+            assert_eq!(outcome, expected);
+        }
+    });
+    let previous = scene
+        .solve_orca_agent(&owner, &peers, 0.125, &mut scratch)
+        .unwrap();
+    discs[0].radius = 0.;
+    assert_eq!(scene.rebuild(&discs, &walls), Err(AvoidError::InvalidInput));
+    assert_eq!(
+        scene.solve_orca_agent(&owner, &peers, 0.125, &mut scratch),
+        Ok(previous)
+    );
+}

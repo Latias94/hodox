@@ -162,3 +162,65 @@ fn standing_space_uses_the_outward_lower_height_limit() {
         assert_eq!(!world.view().masked_faces(A).is_empty(), hit);
     }
 }
+
+#[test]
+fn disjoint_blocker_does_not_charge_for_tentative_fragments() {
+    let parent = [
+        P::ONE,
+        P::new(2_000_001., 1.),
+        P::new(2_000_001., 1_000_000.),
+    ];
+    let blocker = CarvePolygon2d::new([
+        P::new(100_000., 1_900_000.),
+        P::new(1_000_003., 1_000_000.),
+        P::new(1_000_004., 1_000_000.),
+        P::new(1_000_004., 1_900_000.),
+    ])
+    .unwrap();
+    let budget = CarveBudget {
+        max_limbs: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        carve_single_face_2d(parent, &[blocker], budget),
+        Ok(vec![parent])
+    );
+}
+
+#[test]
+fn lossy_facade_cannot_publish_a_cut_outside_its_parent() {
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct Narrow(f32, f32);
+    impl SurfacePoint for Narrow {
+        const HAS_ELEVATION: bool = false;
+        fn xyz(self) -> Q {
+            Q::new(self.0.into(), 0., self.1.into())
+        }
+        fn from_xyz(p: Q) -> Self {
+            Self(p.x as f32, p.z as f32)
+        }
+    }
+    let mut world = mount(product(
+        vec![Narrow(0., 0.), Narrow(8., 0.), Narrow(8., 6.)],
+        vec![[0, 1, 2]],
+    ));
+    // The left support intersects z = 3x/4 at a value that rounds outward in f32.
+    let x = 7.25_f32.next_up().next_up();
+    let cut = f64::from(x) - profile().radius();
+    let height = cut * 0.75;
+    assert!(f64::from(height as f32) > height);
+    edit(
+        &mut world,
+        1,
+        Some(DynamicObstacle::aabb(Narrow(x, 5.), Narrow(7.5, 7.))),
+    );
+    let report = world.step_tier1_carving(1, CarveBudget::default()).unwrap();
+    NavWorld::from_logical_state(world.logical_state()).unwrap();
+    assert!(report.publications.is_empty());
+    assert_eq!(report.deferred.len(), 1);
+    assert_eq!(
+        report.deferred[0].reason,
+        CarveFailure::Construction(CarveError::PrecisionLoss)
+    );
+    assert_eq!(world.view().masked_faces(A), [0]);
+}

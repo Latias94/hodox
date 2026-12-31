@@ -114,9 +114,18 @@ struct Rect {
     area: NavAreaId,
 }
 
-fn rectangles([w, h]: Point, cells: &[Option<NavAreaId>]) -> Vec<Rect> {
+fn dense<T: Clone>(count: usize, value: T) -> Result<Vec<T>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(count)
+        .map_err(|_| CookError::InvalidGeometry)?;
+    buffer.resize(count, value);
+    Ok(buffer)
+}
+
+fn rectangles([w, h]: Point, cells: &[Option<NavAreaId>]) -> Result<Vec<Rect>> {
     let mut result = Vec::new();
-    let mut used = vec![false; cells.len()];
+    let mut used = dense(cells.len(), false)?;
     for (slot, &area) in cells.iter().enumerate() {
         let Some(area) = area else { continue };
         if used[slot] {
@@ -131,18 +140,26 @@ fn rectangles([w, h]: Point, cells: &[Option<NavAreaId>]) -> Vec<Rect> {
         for j in y..v {
             used[j * w + x..j * w + u].fill(true);
         }
+        result
+            .try_reserve(1)
+            .map_err(|_| CookError::InvalidGeometry)?;
         result.push(Rect {
             min: [x, y],
             max: [u, v],
             area,
         });
     }
-    result
+    Ok(result)
 }
 
-fn breakpoints([w, h]: Point, [full_w, full_h]: Point, rects: &[Rect]) -> Vec<bool> {
+fn breakpoints(
+    [w, h]: Point,
+    [full_w, full_h]: Point,
+    rects: &[Rect],
+    count: usize,
+) -> Result<Vec<bool>> {
     let slot = |[x, y]: Point| y * (w + 1) + x;
-    let mut cuts = vec![false; (w + 1) * (h + 1)];
+    let mut cuts = dense(count, false)?;
     // A partial page has no border witnesses on its implicitly padded sides.
     for x in 0..=w {
         cuts[slot([x, 0])] = true;
@@ -169,7 +186,11 @@ fn breakpoints([w, h]: Point, [full_w, full_h]: Point, rects: &[Rect]) -> Vec<bo
     // Propagate T-junctions across opposite sides in both sweep directions.
     // A projected point strictly inside a side can only continue straight
     // or meet an existing corner. No fixed-point iteration is needed.
-    let mut order = rects.to_vec();
+    let mut order = Vec::new();
+    order
+        .try_reserve_exact(rects.len())
+        .map_err(|_| CookError::InvalidGeometry)?;
+    order.extend_from_slice(rects);
     for axis in [0, 1] {
         order.sort_unstable_by_key(|r| r.min[axis]);
         let along = 1 - axis;
@@ -192,7 +213,7 @@ fn breakpoints([w, h]: Point, [full_w, full_h]: Point, rects: &[Rect]) -> Vec<bo
             }
         }
     }
-    cuts
+    Ok(cuts)
 }
 
 pub(super) fn build(
@@ -205,14 +226,11 @@ pub(super) fn build(
     if cells.iter().filter(|c| c.is_some()).count() > u32::MAX as usize / 6 {
         return Err(CookError::InvalidGeometry);
     }
-    let count = (size[0] + 1)
-        .checked_mul(size[1] + 1)
+    let count = size[0]
+        .checked_add(1)
+        .and_then(|w| w.checked_mul(size[1].checked_add(1)?))
         .ok_or(CookError::InvalidGeometry)?;
-    let mut corners = Vec::new();
-    corners
-        .try_reserve_exact(count)
-        .map_err(|_| CookError::InvalidGeometry)?;
-    corners.resize(count, [u32::MAX; 2]);
+    let corners = dense(count, [u32::MAX; 2])?;
     let mut builder = Builder {
         size,
         cells,
@@ -228,12 +246,21 @@ pub(super) fn build(
             }
         }
         TilemapMeshMode::GreedyRectMerged => {
-            let rects = rectangles(size, cells);
-            let cuts = breakpoints(size, resolution, &rects);
+            let rects = rectangles(size, cells)?;
+            let cuts = breakpoints(size, resolution, &rects, count)?;
             for rect in rects {
                 builder.strip(rect, &cuts);
             }
         }
     }
     Ok(builder.mesh)
+}
+
+#[test]
+fn oversized_dense_buffers_fail_before_initialization() {
+    assert_eq!(dense(usize::MAX, false), Err(CookError::InvalidGeometry));
+    assert_eq!(
+        dense(usize::MAX, [u32::MAX; 2]),
+        Err(CookError::InvalidGeometry)
+    );
 }

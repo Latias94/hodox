@@ -34,21 +34,14 @@ fn order_along<'a>(
         }
         split.push(candidate);
     }
-    let mut error = None;
-    split.sort_unstable_by(|a, b| {
-        let order = a[axis].compare(&b[axis], limit).unwrap_or_else(|e| {
-            error = Some(e);
-            core::cmp::Ordering::Equal
-        });
-        if forward.is_lt() {
+    crate::geometry::try_sort_by(&mut split, |a, b| {
+        let order = a[axis].compare(&b[axis], limit)?;
+        Ok(if forward.is_lt() {
             order
         } else {
             order.reverse()
-        }
-    });
-    if let Some(e) = error {
-        return Err(e);
-    }
+        })
+    })?;
     Ok(split)
 }
 
@@ -270,4 +263,33 @@ impl Mesh {
 
 pub(super) fn triangle_edges<T: Copy>([a, b, c]: [T; 3]) -> [[T; 2]; 3] {
     [[a, b], [b, c], [c, a]]
+}
+
+#[test]
+fn many_collinear_cuts_propagate_comparison_budget() {
+    let limit = 1;
+    let point = |x| planar::point(DVec2::new(x, 0.), limit).unwrap();
+    let (from, to) = (point(0.), point(32.));
+    // Each cut fits against both endpoints, but comparing these adjacent
+    // cuts requires cross products wider than one 64-bit limb.
+    let mut cuts: Vec<_> = (0..25).map(|i| point(f64::from(i))).collect();
+    cuts.extend([
+        point(12.0_f64.next_up()),
+        point(12.0_f64.next_up().next_up()),
+    ]);
+    for cut in &cuts[25..] {
+        assert_eq!(
+            order_along(&from, &to, [cut].into_iter(), limit).unwrap(),
+            [cut]
+        );
+    }
+    assert_eq!(
+        cuts[25][0].compare(&cuts[26][0], limit),
+        Err(CarveError::BudgetExceeded)
+    );
+    assert_eq!(order_along(&from, &to, cuts.iter(), 2).unwrap().len(), 27);
+    assert_eq!(
+        order_along(&from, &to, cuts.iter(), limit),
+        Err(CarveError::BudgetExceeded)
+    );
 }

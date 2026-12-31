@@ -4,7 +4,7 @@ use hodox::{filter::*, identity::*, *};
 use hodox_avoid as avoid;
 use hodox_cook::{
     BinaryBudget, CaptureScope, CookedBundle2d, PortableCheckpoint, RawMesh2d, RootProductSource,
-    SparseDelta, TileGridSpec, apply_delta, capture_portable_2d, compute_delta,
+    SparseDelta, TileGridSpec, apply_delta, apply_delta_owned, capture_portable_2d, compute_delta,
     export_checkpoint_2d, mount_bundle_2d, restore_checkpoint_2d, restore_portable_2d,
 };
 use std::{hint::black_box, sync::Arc, time::Instant};
@@ -153,6 +153,32 @@ fn carve<V: SurfacePoint>(
             (w, report)
         },
     );
+}
+
+fn sparse_arena(n: usize) {
+    // A 16 x 8 floor of 8 m squares with the northeast corner removed.
+    let vertices = (0..152)
+        .map(|i| P::new(f64::from(i % 17), f64::from(i / 17)) * 8.)
+        .collect();
+    let triangles: Vec<_> = (0..127)
+        .flat_map(|i| {
+            let v = i + i / 16;
+            [[v, v + 1, v + 18], [v, v + 18, v + 17]]
+        })
+        .collect();
+    assert_eq!(triangles.len(), 254);
+    let mut world = NavWorld2d::new();
+    let mut tx = world.begin_transaction();
+    tx.mount_tile(A, tile(vertices, triangles));
+    world.commit(tx).unwrap();
+    let barge = DynamicObstacle2d::obb(P::new(68., 36.), P::new(2., 0.5), 0.35);
+    let base = world.capture();
+    let mut tx = world.begin_transaction();
+    tx.upsert_obstacle(ObstacleId(1), barge.clone());
+    world.commit(tx).unwrap();
+    assert_eq!(world.view().masked_faces(A), [144, 145]);
+    world.restore(&base);
+    carve("tier1_carve_2d_sparse_obb_254", n, world, barge, &[A]);
 }
 
 fn variants(count: i32) -> NavWorld2d {
@@ -399,6 +425,16 @@ fn large_world(n: usize, heavy: usize) {
         |p| q.nearest_surface(p, P::splat(0.5), filter).unwrap(),
     );
 
+    measure(
+        "nearest_surface_unbounded_2048",
+        n,
+        |i| P::new((i % 64) as f64 + 0.25, (i % 32) as f64 + 0.75),
+        |p| {
+            q.nearest_surface(p, P::splat(f64::from(f32::MAX)), filter)
+                .unwrap()
+        },
+    );
+
     let budget = QueryBudget(2_000_000);
     let mut scratch = QueryScratch::with_capacity(32768, 8192);
     let mut out = PathOutput2d::with_capacity(1024);
@@ -504,6 +540,13 @@ fn wire(n: usize) {
         |_| &decoded,
         |d| apply_delta(&base, d).unwrap(),
     );
+    assert_eq!(apply_delta_owned(base.clone(), &decoded).unwrap(), applied);
+    measure(
+        "hodxdl_v2_one_face_apply_owned",
+        n,
+        |_| base.clone(),
+        |owned| apply_delta_owned(owned, &decoded).unwrap(),
+    );
     measure("capture_portable_2d", n, |_| &edited, capture);
     measure("restore_portable_2d", n, |_| &applied, restore);
 
@@ -584,6 +627,32 @@ fn orca(n: usize, count: usize) {
         };
         assert_eq!(bits(solve(&agents[0])), bits(out[0]));
         measure("orca_agent_32_peers", n, |_| &agents[0], solve);
+
+        let mut barriers = Vec::new();
+        let mut discs = Vec::new();
+        for i in 0..64 {
+            let x = (i % 16) as f32 - 8.;
+            let y = [-4., -2., 2., 4.][i / 16];
+            let p = Vec2::new(x, y);
+            barriers.push(WallSegment::new(
+                [p, p + Vec2::X],
+                WallClearanceConvention::SolidBoundary,
+            ));
+            discs.push(PassiveObstacle::new(p + Vec2::Y * 0.25, 0.2));
+        }
+        let scene = PreparedAvoidScene::new(&discs, &barriers).unwrap();
+        let mut worker = scene.scratch_with_capacity(peers.len());
+        single.reserve_for(peers.len(), discs.len(), barriers.len());
+        let mut prepared = |owner: &AvoidAgentInput| {
+            scene
+                .solve_orca_agent(owner, &peers, DT, &mut worker)
+                .unwrap()
+        };
+        assert_eq!(
+            bits(prepared(&agents[0])),
+            bits(solve_orca_agent(&agents[0], &peers, &discs, &barriers, DT, &mut single).unwrap())
+        );
+        measure("orca_prepared_scene_agent", n, |_| &agents[0], prepared);
     }
     measure(
         &format!("orca_batch_{count}"),
@@ -592,6 +661,61 @@ fn orca(n: usize, count: usize) {
         |input| {
             solve_orca_batch(input, &[], &walls, DT, &mut scratch, &mut out).unwrap();
             black_box(&out);
+        },
+    );
+}
+
+fn grid(n: usize) {
+    use hodox_grid::{
+        AreaMaskRule, CellData, ChunkedGrid, CornerCutting, GridCell, GridScratch, GridTopology,
+        SearchOptions,
+    };
+    let topology = GridTopology::Square8 {
+        corner_cutting: CornerCutting::Never,
+    };
+    let mut grid = ChunkedGrid::from_dimensions(topology, 64, 64, 64).unwrap();
+    for (x, lo, hi) in [(16, 0, 42), (32, 21, 63), (48, 0, 42)] {
+        grid.set_rect_blocked(GridCell::new(x, lo), GridCell::new(x, hi), true)
+            .unwrap();
+    }
+    let mut scratch = GridScratch::with_capacity(4096);
+    let mut path = Vec::with_capacity(4096);
+    let rule = AreaMaskRule::default();
+    measure(
+        "grid_astar_square8_64x64",
+        n,
+        |_| (GridCell::new(0, 0), GridCell::new(63, 63)),
+        |(start, goal)| {
+            let result = grid
+                .find_path_astar_into(
+                    start,
+                    goal,
+                    &rule,
+                    SearchOptions::default(),
+                    &mut scratch,
+                    &mut path,
+                )
+                .unwrap()
+                .unwrap();
+            black_box(&path);
+            result
+        },
+    );
+    measure(
+        "grid_edit_batch_256",
+        n,
+        |i| {
+            let data = CellData {
+                blocked: i % 2 == 0,
+                ..Default::default()
+            };
+            core::array::from_fn::<_, 256, _>(|j| {
+                (GridCell::new((j % 16) as i32, (j / 16) as i32), data)
+            })
+        },
+        |edits| {
+            grid.edit_batch(edits).unwrap();
+            black_box(&grid);
         },
     );
 }
@@ -615,7 +739,7 @@ fn main() {
         }
     );
     println!(
-        "\nCOW 2,048 tiles · 2D queries 8 and 2,048 tiles · wire 32 tiles · ship at 2²⁴ · ORCA two walls"
+        "\nCOW 2,048 tiles · 2D queries 8 and 2,048 tiles · wire 32 tiles · ship at 2²⁴ · ORCA doorway with two walls, prepared scene with 64 walls and 64 discs"
     );
     println!(
         "ORCA comparison uses a supplied 32-peer neighborhood vs full batches of 32 and 33 agents (33 includes the same owner and peers)."
@@ -641,8 +765,10 @@ fn main() {
         DynamicObstacle::aabb(Q::new(2.75, 1.25, 4.75), Q::new(3.25, 2.5, 5.25)),
         &[A],
     );
+    sparse_arena(heavy);
     queries(n);
     large_world(n, heavy);
+    grid(n);
     wire(heavy);
     for count in [30, 32, 33, 200, 1000] {
         orca(if count == 1000 { heavy } else { n }, count);

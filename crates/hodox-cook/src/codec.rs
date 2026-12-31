@@ -112,14 +112,13 @@ impl Frame<'_> {
         bytes
             .try_reserve_exact(header.frame_len()?)
             .map_err(|_| WireError::Overflow)?;
-        bytes.resize(EnvelopeHeader::LEN, 0);
+        bytes.put(&header.encode());
         layout.directory(&mut bytes);
         sections(&mut Frame(Pass::Encode(&mut bytes)));
         debug_assert_eq!(
             bytes.len() - EnvelopeHeader::LEN,
             header.payload_len as usize
         );
-        bytes[..EnvelopeHeader::LEN].copy_from_slice(&header.encode());
         Ok(bytes)
     }
     pub fn digest(protocol: WireProtocol, sections: impl Fn(&mut Frame<'_>)) -> [u8; 32] {
@@ -511,5 +510,28 @@ impl Wire for OffMeshLinkPolicy {
             2 => Ok(Self::Closed),
             _ => Err(CookError::NonCanonical),
         }
+    }
+}
+
+#[test]
+fn measured_header_covers_directory_and_body() {
+    for protocol in [
+        WireProtocol::Bundle,
+        WireProtocol::Checkpoint,
+        WireProtocol::Delta,
+    ] {
+        let sections = |frame: &mut Frame<'_>| frame.section(1, &42u32);
+        let bytes = Frame::encode(protocol, sections).unwrap();
+        assert_eq!(
+            EnvelopeHeader::decode(&bytes).unwrap(),
+            EnvelopeHeader {
+                protocol,
+                payload_len: 14
+            }
+        );
+        assert_eq!(
+            Frame::digest(protocol, sections),
+            *blake3::hash(&bytes).as_bytes()
+        );
     }
 }

@@ -3,7 +3,7 @@ title: Grid navigation
 description: Plan a turn on square or hex terrain, check sight and steer a squad toward multiple exits.
 ---
 
-Use `hodox-grid = "0.3"` when a unit spends movement points cell by cell. For a character that can stop anywhere on a floor, [compile a continuous surface](../baking-and-cooking/#runtime-tilemaps) from the same source map. When adjacent surface tiles change, reconcile their borders with retained neighbors and call `apply_tilemap_tiles_2d` once for the batch.
+Use `hodox-grid = "0.4"` when a unit spends movement points cell by cell. For a character that can stop anywhere on a floor, [compile a continuous surface](../baking-and-cooking/#runtime-tilemaps) from the same source map. When adjacent surface tiles change, reconcile their borders with retained neighbors and call `apply_tilemap_tiles_2d` once for the batch.
 
 Run the [tactics example](../../examples/#tactics_and_flow) from the workspace root.
 
@@ -26,6 +26,27 @@ The example routes around a barricade in five moves costing 58 points. Default s
 A sentry limits how far the unit can advance. Return `CellAccess::StopOnEnter` from `GridRule::access` along the sentry line. `compute_reachable_into` includes those cells but stops expanding there. Check `ReachableRange::can_stop` before accepting a destination and call `reconstruct_path` to preview it.
 
 Movement and sight use separate flags. Set `opaque` alone for smoke. `compute_fov_into` uses symmetric shadowcasting on squares and exact rational sight on hexes. Use the same `HexEdgePolicy` for a direct `has_line_of_sight_hex` check and the field of view.
+
+## Edit several cells in one turn
+
+Submit `(GridCell, CellData)` pairs to `ChunkedGrid::edit_batch` to rebuild each affected chunk once. For example, close a gate to movement and sight while preserving its terrain cost and area mask.
+
+```rust
+use hodox_grid::{ChunkedGrid, GridCell, GridError};
+
+fn close_gate(grid: &mut ChunkedGrid, gate: &[GridCell]) -> Result<(), GridError> {
+    let mut edits = Vec::with_capacity(gate.len());
+    for &cell in gate {
+        let mut data = grid.get_cell(cell).ok_or(GridError::OutOfBounds)?;
+        data.blocked = true;
+        data.opaque = true;
+        edits.push((cell, data));
+    }
+    grid.edit_batch(edits)
+}
+```
+
+The last write to a cell wins. Each input advances the revision as it would with `set_cell`. If a chunk is absent, the batch stops reading the iterator and returns `GridError::OutOfBounds` with the grid unchanged.
 
 ## Steer toward either exit
 

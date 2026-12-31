@@ -3,16 +3,16 @@ title: Installation
 description: Select the Rust crates for grid and surface queries, offline assets and local steering.
 ---
 
-The `v0.3.0` crates use Edition 2024 and require **Rust 1.88 or newer**. For the quickstart, add these dependencies to `Cargo.toml`.
+The `v0.4.0` crates use Edition 2024 and require **Rust 1.88 or newer**. For the quickstart, add these dependencies to `Cargo.toml`.
 
 ```toml
 [dependencies]
-hodox-grid = "0.3"
-hodox = { version = "0.3", default-features = false, features = ["2d", "3d"] }
-hodox-cook = { version = "0.3", default-features = false, features = ["2d", "3d"] }
+hodox-grid = "0.4"
+hodox = { version = "0.4", default-features = false, features = ["2d", "3d"] }
+hodox-cook = { version = "0.4", default-features = false, features = ["2d", "3d"] }
 ```
 
-For [cell-based navigation](../../guides/grid-navigation/), `hodox-grid` alone is enough. Add `hodox-avoid = "0.3"` for steering. Put `hodox-bake` in your offline tool with `version = "0.3"` and the relevant [producer features](../feature-flags/).
+For [cell-based navigation](../../guides/grid-navigation/), `hodox-grid` alone is enough. Add `hodox-avoid = "0.4"` for steering. Put `hodox-bake` in your offline tool with `version = "0.4"` and the relevant [producer features](../feature-flags/).
 
 Enable only `2d` for XY maps, only `3d` for walkable XZ surfaces with Y elevation, or both for a mixed simulation. Both facades use the same scalar types. All default feature sets are empty.
 

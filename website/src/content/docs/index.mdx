@@ -1,6 +1,6 @@
 ---
 title: Deterministic navigation for Rust
-description: hodox v0.3.0 provides deterministic Rust navigation for square and hex grids, 2D and 3D surfaces, moving platforms and rollback.
+description: hodox v0.4.0 provides deterministic Rust navigation for square and hex grids, 2D and 3D surfaces, moving platforms and rollback.
 template: splash
 tableOfContents: false
 hero:
@@ -31,13 +31,13 @@ import GateA from '../../components/GateA.astro';
   <LinkCard title="Replay a tick" description="Pair host history with snapshots and recover portable state with HODXCP v2 and HODXDL v2." href="./guides/host-integration/" />
 </CardGrid>
 
-## Measured on Apple Silicon · v0.2.0
+## Measured on Apple Silicon · v0.4.0
 
-Need one velocity from a 33-agent scene? `solve_orca_agent` took **1.250 µs** at p50 against 32 peers. Solving the full batch took **46.292 µs**. The single decision was **37.0× faster** and matched its batch result bit for bit. [See all 30 workloads and sampling conditions](./benchmarks/benchmarks/).
+In the two-wall doorway, one `solve_orca_agent` decision with 32 supplied peers took **1.292 µs** at p50. The full 33-agent batch took **38.750 µs** and returned the same bits for that agent. [See all 36 workloads and sampling conditions](./benchmarks/benchmarks/).
 
 ## Gate A · Five replay scenarios
 
-`v0.3.0` matches bit for bit across macOS ARM64, Windows x86_64 SSE2 and AVX2, and both WASI backends.
+macOS ARM64 NEON, WASI Scalar4 and WASI Wasm128 matched bit for bit. Windows x86_64 SSE2 and AVX2 are pending coordinator verification.
 
 <GateA />
 

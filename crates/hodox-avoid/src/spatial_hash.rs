@@ -19,12 +19,12 @@ fn bucket([x, y]: [i64; 2], count: usize) -> usize {
     ((u128::from(hash) * count as u128) >> 64) as usize
 }
 
-// Saturate distant cells symmetrically, leaving room for the stencil. Collapsing
+// Saturate distant cells, leaving room for the stencil and sentinel. Collapsing
 // keys can only bring cells closer. The narrow phase still checks actual distance.
 fn cell(x: f64) -> i64 {
     let integer = x as i64;
     let floor = integer.saturating_sub(i64::from(x < integer as f64));
-    floor.clamp(i64::MIN + 1, i64::MAX - 1)
+    floor.clamp(i64::MIN + 2, i64::MAX - 1)
 }
 
 pub(super) fn effective_speed(a: &AvoidNeighbor) -> f64 {
@@ -150,6 +150,16 @@ mod tests {
     use super::*;
     use crate::AvoidAgentId;
     use verim::Vec2;
+
+    #[test]
+    fn saturated_stencil_excludes_outlier() {
+        let low = cell(-f64::MAX);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                assert_ne!([low + dx, low + dy], OUTLIER);
+            }
+        }
+    }
 
     #[test]
     fn sparse_outliers_are_visible_in_both_directions_without_inflating_the_grid() {

@@ -84,6 +84,8 @@ Use `SurfaceMotionRequest::stop` for first contact (`Stop`) or `slide` for tange
 3. For a [gangplank](../../concepts/moving-islands/), stage `tx.create_link(desc, policy)`. Verify the directed `LinkCrossingKey` and admission before departure. Keep progress in the host and call `complete_next_link(id)` after landing.
 4. Save `corridor.export_state()` as `CorridorState` beside the host snapshot. After restore, call `corridor.rebind_into(&state, &view, filter)`. Replan unless the result is `CorridorStatus::Valid`.
 
+Inspect the live `PathCorridor` after each accepted step. `first_surface()` and `layer()` identify the current face and sheet. `last_surface()` identifies the destination face. These return `None` on an empty route. `remaining_len()` counts the current visit and revisits. `local_goal()` gives the destination in its original local frame, so use the latest island pose for world-space steering.
+
 ## Coordinate streaming
 
 ### Filter physics jitter and snap obstacle bounds
@@ -118,6 +120,8 @@ On a hit, spend the same queue unit and validate against the current dependencie
 | Content release | Immutable `HODXBN v1` products and identifiers for the exact asset revision. |
 | Local rollback window | Shared `NavSnapshot` roots beside host state and input history. Bound the ring and release expired views. |
 | Portable recovery | `HODXCP v2` plus optional `HODXDL v2` updates and separate host records. Validate base and target digests under a cumulative decode budget. |
+
+If you can consume the baseline, `apply_delta_owned(base, &delta)` patches its storage and verifies both digests and the final references. An error drops the consumed checkpoint. Use `apply_delta(&base, &delta)` when the rollback ring must retain the baseline.
 
 Use `capture_portable_2d` or `capture_portable_3d` with a `RootProductSource` for each included root. `CaptureScope::Full` retains a pending candidate with its own `ProductBinding`. Pass the checkpoint, bundle map and shared budget to `restore_portable_2d` or `restore_portable_3d`. [Review the wire contract](../../concepts/hodx-wire-formats/).
 

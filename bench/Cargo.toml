@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "hodox-bench"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
@@ -12,6 +12,7 @@ publish = false
 hodox = { path = "../crates/hodox", default-features = false, features = ["2d", "3d"] }
 hodox-cook = { path = "../crates/hodox-cook", default-features = false, features = ["2d", "3d"] }
 verim = { version = "0.4", default-features = false }
+hodox-grid = { path = "../crates/hodox-grid", default-features = false }
 hodox-avoid = { path = "../crates/hodox-avoid", default-features = false }
 
 [profile.dev.package."*"]

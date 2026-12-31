@@ -186,12 +186,12 @@ fn split<'a>(
             if part.first() == part.last() {
                 part.pop();
             }
-            if has_area(&part, limit)? {
-                if parts.len() >= *max {
-                    overflow = true;
-                } else {
-                    parts.push(part);
-                }
+            // Strict signs on both sides of a convex ring guarantee area.
+            // A later separating line discards all tentative fragments.
+            if parts.len() >= *max {
+                overflow = true;
+            } else {
+                parts.push(part);
             }
         }
         ring = alloc::borrow::Cow::Owned(inside);

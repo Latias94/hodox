@@ -2,8 +2,8 @@
 const digest = '27f5189c47fc5695a1d538ecd25220ca69f969d0ca39eee9f4539b2fe4e3061d';
 const results = [
   ['aarch64-macos+neon', 'Native ARM64 NEON', 'Matched'],
-  ['x86_64-windows+sse2', 'MSVC SSE2', 'Matched'],
-  ['x86_64-windows+avx2', 'MSVC +avx2', 'Matched'],
+  ['x86_64-windows+sse2', 'MSVC SSE2', 'Pending'],
+  ['x86_64-windows+avx2', 'MSVC +avx2', 'Pending'],
   ['wasm32-wasi+scalar', 'WASI Scalar4', 'Matched'],
   ['wasm32-wasi+simd128', 'WASI Wasm128', 'Matched'],
 ];
@@ -17,7 +17,7 @@ const results = [
 </ol>
 <p class="parity-digest">Combined BLAKE3 digest <code>{digest}</code></p>
 <table class="parity">
-  <thead><tr><th>Target</th><th>Backend</th><th>v0.3.0 replay</th></tr></thead>
+  <thead><tr><th>Target</th><th>Backend</th><th>v0.4.0 replay</th></tr></thead>
   <tbody>
     {results.map(([target, backend, status]) => (
       <tr><td>{target}</td><td>{backend}</td><td>{status}</td></tr>

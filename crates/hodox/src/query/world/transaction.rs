@@ -345,9 +345,7 @@ impl<V: SurfacePoint> NavWorld<V> {
                     || old.mounted.get(coord).is_none_or(|m| {
                         m.package != *package || m.variant.0 != 0 || m.overlay.is_some()
                     })
-                    || old.seams.iter().any(|(id, b)| {
-                        id.0 == coord.0 && (b.tile_a == coord.1 || b.tile_b == coord.1)
-                    })
+                    || old.bindings(*coord).next().is_some()
             }
         });
         tx.variants.retain(|coord, id| {

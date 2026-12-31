@@ -6,7 +6,7 @@ import GateA from '../../../components/GateA.astro';
 
 ## Gate A execution evidence
 
-**v0.3.0 · 2026-12-30.** `parity_runner` combines five scenarios under `DeterministicFpGuard` in the `hodox.gate-a.v3` domain. All five native and WASI builds match bit for bit.
+**v0.4.0 · 2026-12-31.** `parity_runner` combines five scenarios under `DeterministicFpGuard` in the `hodox.gate-a.v3` domain. The macOS ARM64 NEON, WASI Scalar4 and WASI Wasm128 runs reproduce the v3 digest. Windows x86_64 SSE2 and AVX2 await coordinator verification.
 
 <GateA />
 
@@ -20,19 +20,25 @@ cargo run --release --locked -p hodox-oracle --bin parity_runner
 
 ## Fuzz smoke and independent checks
 
-| v0.3.0 suite · macOS ARM64 | Verified result |
+| v0.4.0 suite · macOS ARM64 | Verified result |
 | --- | --- |
-| Workspace nextest | **511/511** |
-| Fuzz nextest | **15/15** with 5,120+ inputs across 5 drivers |
-| Sandbox nextest | **7/7** |
+| Workspace nextest | **539/539** |
+| Grid and cook without default features | **32/32** grid and **58/58** cook |
+| Fuzz tests | **15/15** with 5,120+ inputs across 5 drivers |
+| Sandbox tests | **7/7** |
 | Doctests | **15/15** including the compile-fail guard |
 
 ```sh
-cargo nextest run --workspace --all-features
-cargo nextest run --locked --manifest-path fuzz/Cargo.toml
-cargo nextest run --locked --manifest-path sandbox/Cargo.toml
-cargo test --doc --workspace --all-features
+cargo nextest run --locked --workspace --all-features
+cargo nextest run --locked -p hodox-grid --no-default-features
+cargo nextest run --locked -p hodox-cook --no-default-features
+cargo test --locked --manifest-path fuzz/Cargo.toml
+cargo test --locked --manifest-path sandbox/Cargo.toml
+cargo test --locked --doc --workspace --all-features
+python3 crates/hodox-grid/tests/count_allocations.py
 ```
+
+The allocation counter also measured zero bytes across eight warmed grid batches and eight prepared scene rebuilds with agent solves.
 
 Independent `BigRational` geometry, exhaustive Dijkstra and velocity checks catch errors that a repeatable implementation could reproduce on every target. Use `ddmin` to shrink the failing sequence while retaining the same predicate. [Trace a checkpoint divergence](../../guides/host-integration/#isolate-a-divergence).
 
@@ -65,6 +71,8 @@ These labels identify regression scenarios in the hodox tests. They describe wha
 Inspect the [runtime fixtures](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/tests/contracts/m8_competitor_stress.rs), [avoidance cases](https://github.com/Latias94/hodox/blob/main/crates/hodox-oracle/tests/contracts/m8_competitor_stress/avoidance.rs), [planar baking](https://github.com/Latias94/hodox/blob/main/crates/hodox-bake/tests/planar/stress.rs) and [spatial baking](https://github.com/Latias94/hodox/blob/main/crates/hodox-bake/tests/spatial/stress.rs).
 
 ## Gate B host migration
+
+Host migration for `v0.4.0` needs separate evidence.
 
 **Gate B passed in `nara` for v0.3.0** (`26/26` host tests covering `hodox-grid` square, isometric and hex layouts, zero-allocation queries, runtime `hodox-cook` tilemaps, 2D/3D surfaces, moving islands and rollback, plus `perf_soak` with `nav-2d`). Its evidence is separate from the library replay above.
 

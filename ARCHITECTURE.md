@@ -1,6 +1,6 @@
 # hodox architecture
 
-In `v0.3.0`, a host can plan on a discrete grid, a continuous navigation surface or both. One writer publishes each surface world. Workers plan and move against immutable views. The host commits motion and retains history. The [decision index](docs/adr/README.md) tracks ADR-0001 through ADR-0013, including the contracts that supersede earlier decisions.
+In `v0.4.0`, a host can plan on a discrete grid, a continuous navigation surface or both. One writer publishes each surface world. Workers plan and move against immutable views. The host commits motion and retains history. The [decision index](docs/adr/README.md) tracks ADR-0001 through ADR-0013, including the contracts that supersede earlier decisions.
 
 ## Geometry and dependencies
 
@@ -56,4 +56,4 @@ Enter `DeterministicFpGuard` on every worker for each tick. Break ties by stable
 
 [ADR-0006](docs/adr/ADR-0006-wire-formats-and-qualification-gates.md) and [ADR-0009](docs/adr/ADR-0009-portable-bindings-and-wire-v2.md) separate portable state from process-local snapshots. `HODXCP v2` gives committed and provisional roots independent `ProductBinding::{Empty, Bundle}` values. Section 12 carries `area_overrides`. `HODXDL v2` section 13 changes individual committed faces with explicit removal tombstones. Validate both digests when applying a delta.
 
-`hodox-oracle` checks geometry and route costs against independent references. Gate A checks cross-target replay. Gate B checks a real host migration. Gate B passed in `nara` for `v0.2.0`. The `v0.3.0` replay adds a fifth scenario for grid queries, flow-driven ORCA, incremental tile replacement and hex compilation. Host migration needs separate evidence for this release.
+`hodox-oracle` checks geometry and route costs against independent references. Gate A checks cross-target replay. Gate B checks a real host migration. Gate B passed in `nara` for `v0.3.0`. The `v0.4.0` replay retains the fifth scenario for grid queries, flow-driven ORCA, incremental tile replacement and hex compilation. Host migration needs separate evidence for this release.

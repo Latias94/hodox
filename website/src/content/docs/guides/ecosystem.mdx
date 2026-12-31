@@ -3,6 +3,8 @@ title: Ecosystem
 description: Place navigation between physics, decision-making, animation and rollback in a Latias94 host.
 ---
 
+For `v0.4.0`, batch terrain writes with `ChunkedGrid::edit_batch`, refresh `PreparedAvoidScene` before dispatching steering jobs and use `apply_delta_owned` when recovery can consume the baseline. Verify host migration separately from [Gate A](../../benchmarks/qualification/).
+
 The `v0.3.0` cutover passed Gate B in `nara` (`26/26` host tests covering `hodox-grid`, `TileGridProjection2d` bridges, runtime `hodox-cook` tilemaps and 2D/3D rollback). Keep conversions in the consumer so each project can release independently.
 
 | Owner | Hand-off |

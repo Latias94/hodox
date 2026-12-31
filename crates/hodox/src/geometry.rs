@@ -77,6 +77,36 @@ struct ExactPoint {
     y: ExactRat,
 }
 
+// In-place max-heap. An exact comparison can exhaust its limb budget at
+// any step, so never substitute a tie and continue with an invalid order.
+pub(crate) fn try_sort_by<T, E>(
+    slice: &mut [T],
+    mut cmp: impl FnMut(&T, &T) -> Result<Ordering, E>,
+) -> Result<(), E> {
+    let mut sift = |heap: &mut [T], mut root: usize| {
+        while root < heap.len() / 2 {
+            let mut child = 2 * root + 1;
+            if child + 1 < heap.len() && cmp(&heap[child], &heap[child + 1])?.is_lt() {
+                child += 1;
+            }
+            if !cmp(&heap[root], &heap[child])?.is_lt() {
+                break;
+            }
+            heap.swap(root, child);
+            root = child;
+        }
+        Ok(())
+    };
+    for root in (0..slice.len() / 2).rev() {
+        sift(slice, root)?;
+    }
+    for end in (1..slice.len()).rev() {
+        slice.swap(0, end);
+        sift(&mut slice[..end], 0)?;
+    }
+    Ok(())
+}
+
 fn cmp_point(a: &ExactPoint, b: &ExactPoint, limit: usize) -> Result<Ordering, IntersectionError> {
     let ox = a.x.compare(&b.x, limit)?;
     if ox.is_eq() {
@@ -424,16 +454,7 @@ pub fn split_segments_2d(
     }
 
     let mut indexed: Vec<_> = splits.points.into_iter().collect();
-    let mut cmp_err = None;
-    indexed.sort_unstable_by(|(a, _), (b, _)| {
-        cmp_point(a, b, limit).unwrap_or_else(|err| {
-            cmp_err = Some(err);
-            Ordering::Equal
-        })
-    });
-    if let Some(err) = cmp_err {
-        return Err(err);
-    }
+    try_sort_by(&mut indexed, |(a, _), (b, _)| cmp_point(a, b, limit))?;
     let mut ids = vec![0; indexed.len()];
     let mut all_points = Vec::with_capacity(indexed.len());
     for (point, old) in indexed {
@@ -532,6 +553,20 @@ pub fn split_segments_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallible_sort_stops_on_the_first_failure() {
+        let mut calls = 0;
+        let mut values = [3, 0, 1, 1, 2];
+        let result = try_sort_by(&mut values, |a, b| {
+            calls += 1;
+            if calls == 2 { Err(()) } else { Ok(a.cmp(b)) }
+        });
+        assert_eq!(result, Err(()));
+        assert_eq!(calls, 2);
+        try_sort_by(&mut values, |a, b| Ok::<_, ()>(a.cmp(b))).unwrap();
+        assert_eq!(values, [0, 1, 1, 2, 3]);
+    }
 
     #[test]
     fn rounded_intersection_must_preserve_cyclic_order() {

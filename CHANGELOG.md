@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+### Added
+
+- Share validated walls and passive obstacles across single-agent ORCA queries with `PreparedAvoidScene`. Use `rebuild` to reuse scene storage and `reserve_scratch` and `can_fit_scratch` to size each worker.
+- Apply terrain changes atomically with `ChunkedGrid::edit_batch`. Each touched chunk rebuilds once, and repeated writes keep the last value.
+- Pass a disposable checkpoint to `apply_delta_owned` to reuse its storage while verifying both digests.
+- Inspect a live `PathCorridor` with `local_goal()`, `layer()`, `first_surface()`, `last_surface()` and `remaining_len()`.
+
+### Changed
+
+- Tier 1 carving passes untouched faces through directly. Nearest-surface queries prune distant bounds, and tile edits use indexed seam lookups.
+- ORCA batches reuse speed estimates and constraint prefixes. Grid searches cache terrain lookups, and HODX encoders write measured headers directly.
+- The release benchmark suite now covers 36 workloads, including sparse carving, wide projections, prepared avoidance, grid searches and edits, and owned delta application.
+- `HODXBN v1`, `HODXCP v2`, `HODXDL v2` and the Gate A v3 digest remain unchanged.
+
+### Fixed
+
+- Exact point sorting propagates budget errors immediately. A disjoint blocker no longer consumes the limb budget checking discarded fragments.
+- Tier 1 carving rejects lossy `SurfacePoint` conversions with `PrecisionLoss` and keeps the affected group masked.
+- Saturated avoidance cells keep the neighbor stencil clear of the outlier sentinel. Grid batches stop reading at the first absent chunk.
+- Oversized dense tilemap buffers return `CookError::InvalidGeometry` on reservation failure.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added
@@ -75,7 +98,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hodox-bake`: Added offline `std` surface baking for 2D contours/holes and solid tilemaps (`bake_2d_contours`, `Tilemap2d` via `spade`, `2d` feature) and 3D triangle soups, tiled voxel worlds, and heightfields (`bake_3d_mesh`, `TiledVoxelBaker`, `Heightfield3d` via `rerecast = "=1.0.0"`, `3d-rerecast` feature) with translation-invariant and triangle-permutation-invariant canonical bundle output.
 - Tooling, Verification & Docs: Added `hodox-oracle` (`BigRational` exact geometry and exhaustive Dijkstra oracles, `ddmin` failure minimizer, counting-allocator zero-allocation gates, and 5-target cross-ISA `parity_runner` matching BLAKE3 digest `b5764cc2525fe970123b8a7d441b8acec3bb229bb4a5f84e46c5a6fb8b613809` across `aarch64-macos+neon`, `x86_64-windows+sse2`, `x86_64-windows+avx2`, `wasm32-wasi+scalar`, and `wasm32-wasi+simd128`), 8 runnable examples, host integration guide, 18-operation release percentile benchmark harness (`bench/`), 5 fuzz drivers (`fuzz/`), interactive WASM32 sandbox (`sandbox/`), Astro Starlight documentation site (`website/`), and verified ADR-0006 Gate B host migration in `nara`.
 
-[Unreleased]: https://github.com/Latias94/hodox/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Latias94/hodox/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Latias94/hodox/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Latias94/hodox/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Latias94/hodox/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Latias94/hodox/releases/tag/v0.1.0

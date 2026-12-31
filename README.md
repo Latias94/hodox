@@ -4,7 +4,7 @@
 
 # hodox
 
-**Deterministic navigation for Rust · v0.3.0**
+**Deterministic navigation for Rust · v0.4.0**
 
 Plan turns on square or hex grids, walk continuous 2D and 3D surfaces, steer around obstacles and rewind a simulation tick.
 
@@ -22,13 +22,13 @@ Plan turns on square or hex grids, walk continuous 2D and 3D surfaces, steer aro
 
 ## Highlights
 
-- **Plan a turn.** Use `hodox-grid` for integer A\*, jump point search, movement ranges with zones of control, symmetric visibility and shared multi-goal flow fields.
+- **Plan a turn.** Use `hodox-grid` for integer A\*, jump point search, movement ranges with zones of control, symmetric visibility and shared multi-goal flow fields. `ChunkedGrid::edit_batch` rebuilds each touched chunk once.
 - **Build a surface from cells.** Compile rectangular or axial hex maps at runtime with `hodox-cook` without `spade`. Rebuild an aligned rectangular chunk while keeping neighboring geometry intact.
 - **Plan and move.** Choose the cheapest reachable goal with `find_path_to_any`, stop or slide along walls and update the live corridor from the faces actually visited.
 - **Edit a running world.** Change a face’s area without rebuilding geometry. Carve boxes or convex footprints on moving islands and publish both sides of a blocked seam together.
 - **Board moving platforms.** Bind a gangplank to every connected incident face at its endpoints. Close admission while the host finishes committed crossings.
-- **Steer one agent or a crowd.** `solve_orca_agent` and `solve_orca_batch` share the same solver, with directed masks, symmetric priorities and a separate wall horizon.
-- **Rewind or reconnect.** Retain copy-on-write snapshots locally. Keep existing `HODXBN v1` assets and exchange `HODXCP v2` checkpoints and `HODXDL v2` deltas.
+- **Steer one agent or a crowd.** `solve_orca_agent` and `solve_orca_batch` share the same solver, with directed masks, symmetric priorities and a separate wall horizon. Reuse `PreparedAvoidScene` across agents with the same walls and passive obstacles.
+- **Rewind or reconnect.** Retain copy-on-write snapshots locally. Keep existing `HODXBN v1` assets and exchange `HODXCP v2` checkpoints and `HODXDL v2` deltas. `apply_delta_owned` reuses a checkpoint you can consume.
 
 ## 30-second quickstart
 
@@ -36,7 +36,7 @@ Use Rust **1.88+**. Choose the crate that matches how your units move.
 
 ### Grid · Plan a turn on axial hexes
 
-Add `hodox-grid = "0.3"` to `[dependencies]`. A budget of 20 buys two default hex steps.
+Add `hodox-grid = "0.4"` to `[dependencies]`. A budget of 20 buys two default hex steps.
 
 ```rust
 use hodox_grid::{verim::fp_guard::DeterministicFpGuard, *};
@@ -55,7 +55,7 @@ fn main() -> Result<(), GridError> {
 
 ### Tilemap · Compile and mount two tiles at runtime
 
-Use `hodox-cook = { version = "0.3", features = ["2d"] }`. Compilation works with empty features. The `2d` bridge mounts the result.
+Use `hodox-cook = { version = "0.4", features = ["2d"] }`. Compilation works with empty features. The `2d` bridge mounts the result.
 
 ```rust
 use hodox_cook::{TileGridSpec, Tilemap2d, TilemapMeshMode, compile_tilemap_2d,
@@ -80,7 +80,7 @@ Enable either `hodox` dimension or both.
 
 ```toml
 [dependencies]
-hodox = { version = "0.3", default-features = false, features = ["2d", "3d"] }
+hodox = { version = "0.4", default-features = false, features = ["2d", "3d"] }
 ```
 
 ### 2D · Mount a tile, find a path, and walk the surface
@@ -162,65 +162,74 @@ fn main() {
 
 ## Benchmarks
 
-Apple Silicon (`macos aarch64`, 14 logical CPUs), `verim` NEON, single-threaded release build of `v0.2.0`. Reproduce with `cargo run --release --locked --manifest-path bench/Cargo.toml`.
+Measured on Apple Silicon (`macos aarch64`, 14 logical CPUs) with `verim` NEON and Rust 1.101.0. The `v0.4.0` release harness uses one worker, one warm-up per workload and nearest-rank percentiles. Each sample times one operation except snapshot capture, which averages 128 captures. Reproduce with `cargo run --release --locked --manifest-path bench/Cargo.toml`.
 
 | Workload | p50 (µs) | p95 (µs) | p99 (µs) |
 | --- | ---: | ---: | ---: |
-| Capture snapshot · 2,048 tiles | 0.003 | 0.003 | 0.004 |
-| Restore snapshot · 2,048 tiles | 0.791 | 0.958 | 1.208 |
-| Nearest surface · 2,048 tiles | 3.333 | 4.375 | 5.041 |
-| Find path · 3 goals | 35.292 | 41.709 | 45.625 |
-| Slide along surface | 4.666 | 4.792 | 5.959 |
-| ORCA · 1 agent with 32 peers | 1.250 | 1.292 | 1.333 |
-| ORCA · all 33 agents | 46.292 | 55.541 | 61.291 |
+| Capture snapshot · 2,048 tiles | 0.002 | 0.002 | 0.002 |
+| Carve rotated box · 2 of 254 faces | 1323.541 | 1345.167 | 1391.708 |
+| Nearest surface · 2,048 tiles | 0.958 | 1.500 | 1.834 |
+| Nearest surface · unbounded extent | 1.083 | 1.333 | 1.875 |
+| Square8 A\* · 64 × 64 | 226.375 | 229.791 | 235.875 |
+| Batch edit · 256 cells | 9.458 | 9.625 | 9.667 |
+| Apply owned delta · one face | 26.333 | 26.834 | 27.334 |
+| ORCA · 32 peers, 2 walls | 1.292 | 1.334 | 1.416 |
+| Prepared ORCA · 32 peers, 64 walls, 64 discs | 4.083 | 4.125 | 4.250 |
+| ORCA · all 33 agents, 2 walls | 38.750 | 38.958 | 40.042 |
 
-For **one decision** in a 33-agent scene, `solve_orca_agent` took **1.250 µs** at p50 versus **46.292 µs** for the full batch. That is **37.0× faster** with bit-identical output for that agent.
+In the two-wall doorway, one `solve_orca_agent` decision with 32 supplied peers took **1.292 µs** at p50. The full 33-agent batch took **38.750 µs** and returned the same bits for that agent.
 
 <details>
-<summary>All 30 workloads</summary>
+<summary>All 36 workloads</summary>
 
 | Operation | Samples | p50 (µs) | p95 (µs) | p99 (µs) | Max (µs) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `tier0_variant_switch` | 250 | 7.375 | 9.667 | 11.584 | 20.625 |
-| `cow_snapshot_capture` (2,048 tiles) | 250 | 0.003 | 0.003 | 0.004 | 0.004 |
-| `cow_first_write_retained` (2,048 tiles) | 250 | 7.875 | 8.083 | 9.792 | 25.875 |
-| `cow_snapshot_restore` (2,048 tiles) | 250 | 0.791 | 0.958 | 1.208 | 2.458 |
-| `cow_snapshot_drop` (2,048 tiles) | 250 | 0.709 | 0.834 | 0.875 | 0.917 |
-| `tier1_carve_2d_cross_seam` | 50 | 872.833 | 1131.042 | 1240.375 | 1240.375 |
-| `tier1_carve_3d_sloped_ramp` | 50 | 532.833 | 607.292 | 623.459 | 623.459 |
-| `find_path_funnel_2d` (8 tiles) | 250 | 66.875 | 75.708 | 83.666 | 88.500 |
-| `set_face_area_commit` | 250 | 12.542 | 16.083 | 19.459 | 23.958 |
-| `find_path_funnel_moving_ship` (`2^24`) | 250 | 4.125 | 4.500 | 5.417 | 6.250 |
-| `find_path_to_any_3_goals` | 250 | 35.292 | 41.709 | 45.625 | 52.333 |
-| `move_along_surface_stop` | 250 | 1.791 | 1.834 | 2.334 | 2.542 |
-| `move_along_surface_slide` | 250 | 4.666 | 4.792 | 5.959 | 10.833 |
-| `nav_raycast_and_walls` | 250 | 16.083 | 17.042 | 19.958 | 22.291 |
-| `nearest_surface_2048_tiles` | 250 | 3.333 | 4.375 | 5.041 | 5.500 |
-| `find_path_funnel_2048_tiles` | 50 | 4442.208 | 4793.292 | 4922.917 | 4922.917 |
-| `collect_wall_segments_2048_tiles` | 250 | 51.375 | 62.542 | 67.333 | 74.583 |
-| `cook_slice_and_encode_hodxbn` (32 tiles) | 50 | 84.667 | 88.667 | 100.209 | 100.209 |
-| `hodxdl_v2_one_face_encode` | 50 | 0.292 | 0.417 | 1.833 | 1.833 |
-| `hodxdl_v2_one_face_decode` | 50 | 0.167 | 0.250 | 0.250 | 0.250 |
-| `hodxdl_v2_one_face_apply` | 50 | 29.334 | 38.916 | 45.375 | 45.375 |
-| `capture_portable_2d` | 50 | 59.917 | 60.500 | 62.125 | 62.125 |
-| `restore_portable_2d` | 50 | 394.083 | 438.416 | 522.333 | 522.333 |
-| `checkpoint_export_delta_restore` | 50 | 492.291 | 557.208 | 602.667 | 602.667 |
-| `orca_batch_30` | 250 | 32.500 | 41.417 | 42.042 | 55.375 |
-| `orca_batch_32` | 250 | 42.750 | 50.000 | 55.542 | 63.250 |
-| `orca_agent_32_peers` | 250 | 1.250 | 1.292 | 1.333 | 1.333 |
-| `orca_batch_33` | 250 | 46.292 | 55.541 | 61.291 | 73.291 |
-| `orca_batch_200` | 250 | 737.208 | 827.500 | 967.416 | 1615.750 |
-| `orca_batch_1000` | 50 | 4454.167 | 4587.917 | 4605.667 | 4605.667 |
+| `tier0_variant_switch` | 250 | 7.667 | 14.417 | 139.167 | 431.958 |
+| `cow_snapshot_capture` | 250 | 0.002 | 0.002 | 0.002 | 0.002 |
+| `cow_first_write_retained` | 250 | 4.750 | 4.875 | 6.000 | 6.792 |
+| `cow_snapshot_restore` | 250 | 0.542 | 0.625 | 0.667 | 0.750 |
+| `cow_snapshot_drop` | 250 | 0.541 | 0.625 | 0.666 | 0.667 |
+| `tier1_carve_2d_cross_seam` | 50 | 156.917 | 172.209 | 197.333 | 197.333 |
+| `tier1_carve_3d_sloped_ramp` | 50 | 86.167 | 94.292 | 98.834 | 98.834 |
+| `tier1_carve_2d_sparse_obb_254` | 50 | 1323.541 | 1345.167 | 1391.708 | 1391.708 |
+| `find_path_funnel_2d` | 250 | 61.000 | 61.584 | 67.542 | 71.458 |
+| `set_face_area_commit` | 250 | 10.083 | 10.250 | 12.917 | 13.333 |
+| `find_path_funnel_moving_ship` | 250 | 4.250 | 5.250 | 6.083 | 20.625 |
+| `find_path_to_any_3_goals` | 250 | 34.542 | 43.042 | 49.541 | 50.625 |
+| `move_along_surface_stop` | 250 | 1.750 | 1.792 | 1.834 | 2.083 |
+| `move_along_surface_slide` | 250 | 4.542 | 4.625 | 4.917 | 11.625 |
+| `nav_raycast_and_walls` | 250 | 15.041 | 15.791 | 19.292 | 25.125 |
+| `nearest_surface_2048_tiles` | 250 | 0.958 | 1.500 | 1.834 | 2.666 |
+| `nearest_surface_unbounded_2048` | 250 | 1.083 | 1.333 | 1.875 | 26.958 |
+| `find_path_funnel_2048_tiles` | 50 | 1046.125 | 1119.917 | 1223.084 | 1223.084 |
+| `collect_wall_segments_2048_tiles` | 250 | 50.792 | 51.000 | 51.583 | 55.125 |
+| `grid_astar_square8_64x64` | 250 | 226.375 | 229.791 | 235.875 | 247.750 |
+| `grid_edit_batch_256` | 250 | 9.458 | 9.625 | 9.667 | 9.875 |
+| `cook_slice_and_encode_hodxbn` | 50 | 91.125 | 97.459 | 111.334 | 111.334 |
+| `hodxdl_v2_one_face_encode` | 50 | 0.083 | 0.125 | 0.125 | 0.125 |
+| `hodxdl_v2_one_face_decode` | 50 | 0.167 | 0.209 | 0.250 | 0.250 |
+| `hodxdl_v2_one_face_apply` | 50 | 28.333 | 28.458 | 28.667 | 28.667 |
+| `hodxdl_v2_one_face_apply_owned` | 50 | 26.333 | 26.834 | 27.334 | 27.334 |
+| `capture_portable_2d` | 50 | 59.833 | 61.666 | 69.666 | 69.666 |
+| `restore_portable_2d` | 50 | 398.125 | 406.333 | 409.542 | 409.542 |
+| `checkpoint_export_delta_restore` | 50 | 498.750 | 526.792 | 551.958 | 551.958 |
+| `orca_batch_30` | 250 | 23.334 | 23.541 | 24.625 | 30.541 |
+| `orca_batch_32` | 250 | 37.000 | 37.208 | 39.125 | 47.959 |
+| `orca_agent_32_peers` | 250 | 1.292 | 1.334 | 1.416 | 1.417 |
+| `orca_prepared_scene_agent` | 250 | 4.083 | 4.125 | 4.250 | 4.500 |
+| `orca_batch_33` | 250 | 38.750 | 38.958 | 40.042 | 46.209 |
+| `orca_batch_200` | 250 | 407.000 | 418.667 | 452.166 | 495.917 |
+| `orca_batch_1000` | 50 | 2482.583 | 2508.625 | 2724.167 | 2724.167 |
 
 </details>
 
 ## Qualification
 
-**Gate A · v0.3.0** — Five scenarios matched across `aarch64-macos+neon`, `x86_64-windows+sse2`, `x86_64-windows+avx2`, `wasm32-wasi+scalar` and `wasm32-wasi+simd128` with BLAKE3 digest `27f5189c47fc5695a1d538ecd25220ca69f969d0ca39eee9f4539b2fe4e3061d`.
+**Gate A · v0.4.0** — macOS ARM64 NEON, WASI Scalar4 and WASI Wasm128 matched bit for bit. Windows x86_64 SSE2 and AVX2 are pending coordinator verification. The five-scenario v3 BLAKE3 digest remains `27f5189c47fc5695a1d538ecd25220ca69f969d0ca39eee9f4539b2fe4e3061d`.
 
 Scenario 5 follows grid paths and visibility through rollback, feeds flow and walls into ORCA and checks runtime tilemap recovery. The allocation counter observed zero heap allocations in the provisioned hot queries across all five scenarios. Run `cargo run --release --locked -p hodox-oracle --bin parity_runner` to compare digests.
 
-**Gate B** passed in `nara` for `v0.3.0` (26/26 host tests across `hodox-grid`, `TileGridProjection2d` adapters, runtime tilemaps, 2D/3D surfaces, moving islands and rollback). See [qualification evidence](https://frankorz.com/hodox/benchmarks/qualification/).
+**Gate B** requires separate host verification for `v0.4.0`. It passed in `nara` for `v0.3.0` (26/26 host tests across `hodox-grid`, `TileGridProjection2d` adapters, runtime tilemaps, 2D/3D surfaces, moving islands and rollback). See [qualification evidence](https://frankorz.com/hodox/benchmarks/qualification/).
 
 ## Workspace architecture
 
@@ -242,9 +251,9 @@ All five publishable crates use `default = []`. A 3D runtime with ORCA and bundl
 
 ```toml
 [dependencies]
-hodox = { version = "0.3", default-features = false, features = ["3d"] }
-hodox-avoid = { version = "0.3", default-features = false }
-hodox-cook = { version = "0.3", default-features = false, features = ["3d"] }
+hodox = { version = "0.4", default-features = false, features = ["3d"] }
+hodox-avoid = { version = "0.4", default-features = false }
+hodox-cook = { version = "0.4", default-features = false, features = ["3d"] }
 ```
 
 | Crate | Features | Effect |
