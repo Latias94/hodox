@@ -1,6 +1,5 @@
 //! Integer grid decomposition. No comparison of projected points determines topology.
 use super::*;
-use alloc::collections::BTreeSet;
 
 pub(super) type Point = [usize; 2];
 
@@ -20,7 +19,8 @@ impl Mesh {
 struct Builder<'a> {
     size: Point,
     cells: &'a [Option<NavAreaId>],
-    corners: BTreeMap<(Point, bool), u32>,
+    // The second slot separates the two disconnected fans at a saddle.
+    corners: Vec<[u32; 2]>,
     mesh: Mesh,
 }
 impl Builder<'_> {
@@ -35,11 +35,12 @@ impl Builder<'_> {
             && open(x - 1, y - 1) == open(x, y)
             && open(x - 1, y) == open(x, y - 1)
             && open(x, y) != open(x - 1, y);
-        *self.corners.entry(([x, y], split)).or_insert_with(|| {
-            let index = self.mesh.points.len() as u32;
+        let index = &mut self.corners[y * (w + 1) + x][usize::from(split)];
+        if *index == u32::MAX {
+            *index = self.mesh.points.len() as u32;
             self.mesh.points.push([x, y]);
-            index
-        })
+        }
+        *index
     }
 
     fn cell(&mut self, slot: usize, stride: usize, area: NavAreaId) {
@@ -54,7 +55,7 @@ impl Builder<'_> {
             .extend([0, 1].map(|half| LogicalFaceId((2 * slot + half) as u64)));
     }
 
-    fn strip(&mut self, rect: Rect, cuts: &BTreeSet<Point>) {
+    fn strip(&mut self, rect: Rect, cuts: &[bool]) {
         let Rect {
             min: [x, y],
             max: [u, v],
@@ -64,17 +65,16 @@ impl Builder<'_> {
         // consume two perimeter edges. Elsewhere alternate one edge at a time.
         // SW/NE contribute one face, SE/NW at most three, straight runs at
         // most three. Four meeting corners thus cost at most 1+3+1+3 faces.
-        let right: Vec<_> = (x + 1..=u)
+        let stride = self.size[0] + 1;
+        let marked = |&[x, y]: &Point| cuts[y * stride + x];
+        let right = (x + 1..=u)
             .map(|i| [i, y])
             .chain((y + 1..=v).map(|j| [u, j]))
-            .filter(|p| cuts.contains(p))
-            .collect();
-        let left: Vec<_> = (y + 1..=v)
+            .filter(marked);
+        let left = (y + 1..=v)
             .map(|j| [x, j])
             .chain((x + 1..=u).map(|i| [i, v]))
-            .filter(|p| cuts.contains(p))
-            .collect();
-        debug_assert_eq!(right.len(), left.len());
+            .filter(marked);
         let mut emit = |points: [Point; 3]| {
             // Name geometry independently of rectangle discovery and vertex compaction.
             let mut bytes = [0; 24];
@@ -93,13 +93,17 @@ impl Builder<'_> {
             self.mesh.areas.push(area);
             self.mesh.faces.push(LogicalFaceId(id));
         };
-        emit([[x, y], right[0], left[0]]);
-        for i in 1..right.len() {
-            emit([right[i - 1], right[i], left[i - 1]]);
-            if i + 1 < right.len() {
-                emit([left[i - 1], right[i], left[i]]);
+        let mut chains = right.zip(left);
+        let (mut r, mut l) = chains.next().unwrap();
+        emit([[x, y], r, l]);
+        for (next_r, next_l) in chains {
+            emit([r, next_r, l]);
+            if next_r != next_l {
+                emit([l, next_r, next_l]);
             }
+            (r, l) = (next_r, next_l);
         }
+        debug_assert_eq!((r, l), ([u, v], [u, v]));
     }
 }
 
@@ -136,13 +140,21 @@ fn rectangles([w, h]: Point, cells: &[Option<NavAreaId>]) -> Vec<Rect> {
     result
 }
 
-fn breakpoints([w, h]: Point, [full_w, full_h]: Point, rects: &[Rect]) -> BTreeSet<Point> {
-    let mut cuts = BTreeSet::new();
+fn breakpoints([w, h]: Point, [full_w, full_h]: Point, rects: &[Rect]) -> Vec<bool> {
+    let slot = |[x, y]: Point| y * (w + 1) + x;
+    let mut cuts = vec![false; (w + 1) * (h + 1)];
+    // A partial page has no border witnesses on its implicitly padded sides.
     for x in 0..=w {
-        cuts.extend([[x, 0], [x, full_h]]);
+        cuts[slot([x, 0])] = true;
+        if h == full_h {
+            cuts[slot([x, h])] = true;
+        }
     }
     for y in 0..=h {
-        cuts.extend([[0, y], [full_w, y]]);
+        cuts[slot([0, y])] = true;
+        if w == full_w {
+            cuts[slot([w, y])] = true;
+        }
     }
     for &Rect {
         min: [x, y],
@@ -150,7 +162,9 @@ fn breakpoints([w, h]: Point, [full_w, full_h]: Point, rects: &[Rect]) -> BTreeS
         ..
     } in rects
     {
-        cuts.extend([[x, y], [u, y], [u, v], [x, v]]);
+        for p in [[x, y], [u, y], [u, v], [x, v]] {
+            cuts[slot(p)] = true;
+        }
     }
     // Propagate T-junctions across opposite sides in both sweep directions.
     // A projected point strictly inside a side can only continue straight
@@ -171,8 +185,8 @@ fn breakpoints([w, h]: Point, [full_w, full_h]: Point, rects: &[Rect]) -> BTreeS
                     if reverse {
                         core::mem::swap(&mut a, &mut b);
                     }
-                    if cuts.contains(&a) {
-                        cuts.insert(b);
+                    if cuts[slot(a)] {
+                        cuts[slot(b)] = true;
                     }
                 }
             }
@@ -191,10 +205,18 @@ pub(super) fn build(
     if cells.iter().filter(|c| c.is_some()).count() > u32::MAX as usize / 6 {
         return Err(CookError::InvalidGeometry);
     }
+    let count = (size[0] + 1)
+        .checked_mul(size[1] + 1)
+        .ok_or(CookError::InvalidGeometry)?;
+    let mut corners = Vec::new();
+    corners
+        .try_reserve_exact(count)
+        .map_err(|_| CookError::InvalidGeometry)?;
+    corners.resize(count, [u32::MAX; 2]);
     let mut builder = Builder {
         size,
         cells,
-        corners: BTreeMap::new(),
+        corners,
         mesh: Mesh::default(),
     };
     match mode {

@@ -6,6 +6,8 @@ use alloc::{
     vec::Vec,
 };
 
+use core::cell::Cell;
+
 /// Cost of entering ordinary terrain on a cardinal or axial step.
 pub const DEFAULT_CELL_COST: u16 = 10;
 /// Independent movement and visibility attributes.
@@ -76,8 +78,7 @@ pub struct GridChunk {
     revision: u64,
     non_default_costs: u32,
     static_clearance: Vec<u8>,
-    areas: u32,
-    ranges: [(u16, u16); 32],
+    ranges: Ranges,
 }
 
 fn check_size(size: u16) -> Result<(), GridError> {
@@ -112,7 +113,6 @@ impl GridChunk {
             cells,
             revision: 0,
             non_default_costs: 0,
-            areas: 0,
             ranges: [(0, 0); 32],
         };
         chunk.rebuild();
@@ -148,7 +148,6 @@ impl GridChunk {
     fn rebuild(&mut self) {
         let n = usize::from(self.size);
         self.non_default_costs = 0;
-        self.areas = 0;
         self.ranges.fill((u16::MAX, 0));
         let mut default_areas = 0;
         for (i, c) in self.cells.iter().enumerate().rev() {
@@ -164,7 +163,6 @@ impl GridChunk {
                         side = side.min(1 + self.static_clearance[next])
                     }
                 }
-                self.areas |= c.area_mask;
                 if c.cost == DEFAULT_CELL_COST {
                     default_areas |= c.area_mask
                 } else {
@@ -185,6 +183,51 @@ impl GridChunk {
     }
 }
 
+type Ranges = [(u16, u16); 32];
+const EMPTY: Ranges = [(u16::MAX, 0); 32];
+
+// Each nonempty page contributes its two endpoints (including duplicates).
+// Keep multiplicities so removing the last extremum never scans the directory.
+#[derive(Debug, Clone)]
+struct CostIndex {
+    endpoints: [BTreeMap<u16, usize>; 32],
+    ranges: Ranges,
+}
+
+impl CostIndex {
+    fn replace(index: &mut Arc<Self>, old: &Ranges, new: &Ranges) {
+        if old == new {
+            return;
+        }
+        let index = Arc::make_mut(index);
+        for (bit, counts) in index.endpoints.iter_mut().enumerate() {
+            if old[bit] == new[bit] {
+                continue;
+            }
+            let (lo, hi) = old[bit];
+            if hi != 0 {
+                for cost in [lo, hi] {
+                    let n = counts.get_mut(&cost).unwrap();
+                    *n -= 1;
+                    if *n == 0 {
+                        counts.remove(&cost);
+                    }
+                }
+            }
+            let (lo, hi) = new[bit];
+            if hi != 0 {
+                for cost in [lo, hi] {
+                    *counts.entry(cost).or_default() += 1;
+                }
+            }
+            index.ranges[bit] = match (counts.first_key_value(), counts.last_key_value()) {
+                (Some((&lo, _)), Some((&hi, _))) => (lo, hi),
+                _ => EMPTY[bit],
+            };
+        }
+    }
+}
+
 type Directory = Arc<BTreeMap<ChunkCoord, Arc<GridChunk>>>;
 /// Sparse resident cells. Absent chunks are opaque and impassable.
 #[derive(Debug, Clone)]
@@ -192,6 +235,7 @@ pub struct ChunkedGrid {
     topology: GridTopology,
     size: u16,
     chunks: Directory,
+    costs: Arc<CostIndex>,
     revision: u64,
     dirty: Arc<BTreeSet<ChunkCoord>>,
 }
@@ -207,6 +251,10 @@ impl ChunkedGrid {
             topology,
             size: chunk_size,
             chunks: Arc::default(),
+            costs: Arc::new(CostIndex {
+                endpoints: Default::default(),
+                ranges: EMPTY,
+            }),
             dirty: Arc::default(),
             revision: 0,
         })
@@ -328,7 +376,13 @@ impl ChunkedGrid {
             }
             p.rebuild();
         }
-        Arc::make_mut(&mut self.chunks).insert(key, page);
+        let ranges = page.ranges;
+        let old = Arc::make_mut(&mut self.chunks).insert(key, page);
+        CostIndex::replace(
+            &mut self.costs,
+            old.as_ref().map_or(&EMPTY, |p| &p.ranges),
+            &ranges,
+        );
         self.touch(key);
         Ok(())
     }
@@ -354,7 +408,9 @@ impl ChunkedGrid {
             return None;
         }
         self.touch(key);
-        Arc::make_mut(&mut self.chunks).remove(&key)
+        let page = Arc::make_mut(&mut self.chunks).remove(&key)?;
+        CostIndex::replace(&mut self.costs, &page.ranges, &EMPTY);
+        Some(page)
     }
 
     fn lookup(&self, c: GridCell) -> Option<(&GridChunk, usize)> {
@@ -367,9 +423,51 @@ impl ChunkedGrid {
         let (page, i) = self.lookup(c)?;
         Some(page.cells[i])
     }
-    pub(crate) fn clearance(&self, c: GridCell) -> u8 {
-        self.lookup(c)
-            .map_or(0, |(page, i)| page.static_clearance[i])
+
+    /// Replace resident cells in input order, rebuilding each touched page once.
+    /// Duplicate cells use the last value. Each entry consumes one revision,
+    /// exactly as with successive calls to [`Self::set_cell`]. If any cell is
+    /// absent, the entire batch fails without changing the grid.
+    pub fn edit_batch(
+        &mut self,
+        edits: impl IntoIterator<Item = (GridCell, CellData)>,
+    ) -> Result<(), GridError> {
+        #[derive(Default)]
+        struct PageEdits {
+            writes: Vec<(usize, CellData)>,
+            revision: u64,
+        }
+        let mut groups = BTreeMap::<ChunkCoord, PageEdits>::new();
+        let mut revision = self.revision;
+        for (cell, data) in edits {
+            let (key, x, y) = self.cell_to_chunk_local(cell);
+            let group = groups.entry(key).or_default();
+            group.writes.push((usize::from(y * self.size + x), data));
+            revision = revision.saturating_add(1);
+            group.revision = revision;
+        }
+        if !groups.keys().all(|k| self.is_chunk_resident(*k)) {
+            return Err(GridError::OutOfBounds);
+        }
+        for (key, group) in groups {
+            Arc::make_mut(&mut self.dirty).insert(key);
+            self.edit_page(key, group.revision, |cells| {
+                for (index, data) in group.writes {
+                    cells[index] = data;
+                }
+            });
+        }
+        self.revision = revision;
+        Ok(())
+    }
+
+    fn edit_page(&mut self, key: ChunkCoord, revision: u64, edit: impl FnOnce(&mut [CellData])) {
+        let page = Arc::make_mut(Arc::make_mut(&mut self.chunks).get_mut(&key).unwrap());
+        let old = page.ranges;
+        edit(&mut page.cells);
+        page.revision = revision;
+        page.rebuild();
+        CostIndex::replace(&mut self.costs, &old, &page.ranges);
     }
 
     /// Replace one resident cell.
@@ -434,44 +532,34 @@ impl ChunkedGrid {
         }
         for key in keys {
             self.touch(key);
-            let page = Arc::make_mut(Arc::make_mut(&mut self.chunks).get_mut(&key).unwrap());
+            let size = self.size;
             let xs =
                 if key.x == a.x { x0 } else { 0 }..=if key.x == b.x { x1 } else { self.size - 1 };
             let ys =
                 if key.y == a.y { y0 } else { 0 }..=if key.y == b.y { y1 } else { self.size - 1 };
-            for y in ys {
-                for x in xs.clone() {
-                    f(&mut page.cells[usize::from(y * self.size + x)])
+            self.edit_page(key, self.revision, |cells| {
+                for y in ys {
+                    for x in xs.clone() {
+                        f(&mut cells[usize::from(y * size + x)])
+                    }
                 }
-            }
-            page.revision = self.revision;
-            page.rebuild();
+            });
         }
         Ok(())
     }
 
-    /// Min and max passable entry weights, using per-bit summaries in O(chunks).
+    /// Min and max passable entry weights in at most 32 probes, independent of residency.
     pub fn cost_range_for_mask(&self, area_mask: u32) -> Option<(u16, u16)> {
         let (mut lo, mut hi) = (u16::MAX, 0);
-        for p in self.chunks.values() {
-            let active = p.areas & area_mask;
-            if active == 0 {
-                continue;
-            }
-            if p.non_default_costs == 0 {
-                lo = lo.min(DEFAULT_CELL_COST);
-                hi = hi.max(DEFAULT_CELL_COST)
-            } else {
-                for b in bits(active) {
-                    lo = lo.min(p.ranges[b].0);
-                    hi = hi.max(p.ranges[b].1)
-                }
-            }
+        for bit in bits(area_mask) {
+            let range = self.costs.ranges[bit];
+            lo = lo.min(range.0);
+            hi = hi.max(range.1);
         }
         (hi != 0).then_some((lo, hi))
     }
 
-    /// Share both directory and dirty set until the next write.
+    /// Share the directory, cost index and dirty set until the next write.
     pub fn capture_snapshot(&self) -> GridSnapshot {
         GridSnapshot(self.clone())
     }
@@ -534,5 +622,80 @@ impl ChunkedGrid {
             let ys = y.max(y0)..=(y + n - 1).min(y1);
             ys.flat_map(move |j| xs.clone().filter_map(move |i| GridCell::wide(i, j)))
         })
+    }
+}
+
+/// A query owns this window. Populate slots lazily, including negative lookups,
+/// so a short ray inside one chunk only visits the directory once.
+pub(crate) struct ChunkWindow<'a> {
+    grid: &'a ChunkedGrid,
+    center: Cell<ChunkCoord>,
+    loaded: Cell<u16>,
+    pages: [Cell<Option<&'a GridChunk>>; 9],
+}
+
+impl<'a> ChunkWindow<'a> {
+    pub fn new(grid: &'a ChunkedGrid) -> Self {
+        Self {
+            grid,
+            center: Cell::default(),
+            loaded: Cell::new(0),
+            pages: [const { Cell::new(None) }; 9],
+        }
+    }
+
+    pub fn topology(&self) -> GridTopology {
+        self.grid.topology()
+    }
+
+    fn center_index(&self, cell: GridCell) -> Option<usize> {
+        let (bx, by) = self.center.get().base(self.grid.size);
+        let (x, y) = (i64::from(cell.x) - bx, i64::from(cell.y) - by);
+        let n = i64::from(self.grid.size);
+        ((0..n).contains(&x) && (0..n).contains(&y)).then_some((y * n + x) as usize)
+    }
+
+    /// Start an expansion with its anchor at the center of the window. The next
+    /// read loads that page, leaving the eight neighbor slots lazy.
+    pub fn focus(&self, anchor: GridCell) {
+        if self.center_index(anchor).is_none() {
+            self.loaded.set(0);
+        }
+    }
+
+    fn lookup(&self, cell: GridCell) -> Option<(&'a GridChunk, usize)> {
+        // Interior probes need neither Euclidean division nor a directory lookup.
+        if self.loaded.get() != 0
+            && let Some(i) = self.center_index(cell)
+        {
+            return Some((self.pages[4].get()?, i));
+        }
+        let center = self.center.get();
+        let (key, x, y) = self.grid.cell_to_chunk_local(cell);
+        let dx = i64::from(key.x) - i64::from(center.x);
+        let dy = i64::from(key.y) - i64::from(center.y);
+        // A footprint or jump ray can span more than three one-cell pages.
+        let slot = if self.loaded.get() == 0 || dx.abs() > 1 || dy.abs() > 1 {
+            self.center.set(key);
+            self.loaded.set(0);
+            4
+        } else {
+            (4 + dy * 3 + dx) as usize
+        };
+        if self.loaded.get() & (1 << slot) == 0 {
+            self.pages[slot].set(self.grid.chunks.get(&key).map(Arc::as_ref));
+            self.loaded.set(self.loaded.get() | (1 << slot));
+        }
+        Some((self.pages[slot].get()?, usize::from(y * self.grid.size + x)))
+    }
+
+    pub fn get_cell(&self, cell: GridCell) -> Option<CellData> {
+        let (page, i) = self.lookup(cell)?;
+        Some(page.cells[i])
+    }
+
+    pub fn anchor(&self, cell: GridCell, footprint: u8) -> Option<CellData> {
+        let (page, i) = self.lookup(cell)?;
+        (footprint == 1 || page.static_clearance[i] >= footprint).then_some(page.cells[i])
     }
 }

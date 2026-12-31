@@ -28,7 +28,7 @@ impl ProfileProduct {
 }
 impl Wire for ProfileProduct {
     const MIN_BYTES: usize = 33;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         self.key().write(out)
     }
     fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
@@ -70,7 +70,7 @@ pub type CookedTile2d = CookedTile<2>;
 pub type CookedTile3d = CookedTile<3>;
 impl<const D: usize> Wire for CookedTile<D> {
     const MIN_BYTES: usize = 4 + 6 * 8 + 8 * AREA_COUNT;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         self.profile_index.write(out);
         self.vertices.write(out);
         self.vertex_sources.write(out);
@@ -140,7 +140,7 @@ impl CookedSeam {
 }
 impl Wire for SeamProvenance {
     const MIN_BYTES: usize = 9;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         let pair = match self {
             Self::None => (0u8, 0),
             Self::SharedSourceEdge(id) => (1, *id),
@@ -161,7 +161,7 @@ impl Wire for SeamProvenance {
 }
 impl Wire for SeamHeightProfile {
     const MIN_BYTES: usize = 8 + 32;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         (self.knots().len() as u64).write(out);
         for knot in self.knots() {
             knot.write(out)
@@ -262,8 +262,7 @@ mod validation;
 use validation::HalfEdge;
 
 impl<const D: usize> CookedBundle<D> {
-    fn bytes(&self, debug: bool) -> Vec<u8> {
-        let mut f = Frame::default();
+    fn sections(&self, f: &mut Frame<'_>, debug: bool) {
         let symbols = self.debug_symbols.as_ref().filter(|_| debug);
         f.section(1, &(D as u8, (self.grid, u32::from(symbols.is_some()))));
         f.section(2, &self.profiles);
@@ -273,17 +272,21 @@ impl<const D: usize> CookedBundle<D> {
         if let Some(names) = symbols {
             f.section(6, names)
         }
-        f.finish(WireProtocol::Bundle)
+    }
+    fn bytes(&self, debug: bool) -> Result<Vec<u8>> {
+        Frame::encode(WireProtocol::Bundle, |frame| self.sections(frame, debug))
     }
     /// Validate and encode a complete HODXBN frame.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        Ok(self.bytes(true))
+        self.bytes(true)
     }
     /// BLAKE3 of the canonical stripped frame.
     pub fn digest(&self) -> Result<[u8; 32]> {
         self.validate()?;
-        Ok(*blake3::hash(&self.bytes(false)).as_bytes())
+        Ok(Frame::digest(WireProtocol::Bundle, |frame| {
+            self.sections(frame, false)
+        }))
     }
     /// Read a single frame with default limits.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -366,7 +369,7 @@ mod tests {
         assert_eq!(b.encode(), Err(CookError::InvalidSeam));
         // Bypass encode's validation to exercise the actual wire reader.
         assert_eq!(
-            CookedBundle2d::decode(&b.bytes(false)),
+            CookedBundle2d::decode(&b.bytes(false).unwrap()),
             Err(CookError::InvalidSeam)
         );
     }

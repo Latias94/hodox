@@ -107,41 +107,37 @@ impl Report<'_> {
         right: &BTreeMap<K, V>,
         compare: impl Fn(&mut Self, &str, &V, &V),
     ) {
-        for key in left.keys().merge_keys(right.keys()) {
-            self.optional(
-                format!("{path}[{key:?}]"),
-                left.get(key),
-                right.get(key),
-                &compare,
-            );
+        for (key, a, b) in merge(left, right) {
+            self.optional(format!("{path}[{key:?}]"), a, b, &compare);
         }
     }
     fn set<K: Debug + Ord + Wire>(&mut self, left: &BTreeSet<K>, right: &BTreeSet<K>) {
-        for key in left.iter().merge_keys(right.iter()) {
-            self.field(format!("[{key:?}]"), left.get(key), right.get(key));
+        for (key, a, b) in merge(left.iter().map(|k| (k, k)), right.iter().map(|k| (k, k))) {
+            self.field(format!("[{key:?}]"), a, b);
         }
     }
 }
-trait MergeKeys: Iterator + Sized {
-    fn merge_keys(self, other: Self) -> impl Iterator<Item = Self::Item>
-    where
-        Self::Item: Ord + Copy,
-    {
-        let mut left = self.peekable();
-        let mut right = other.peekable();
-        core::iter::from_fn(move || {
-            let key = *left.peek().into_iter().chain(right.peek()).min()?;
-            if left.peek() == Some(&key) {
-                left.next();
-            }
-            if right.peek() == Some(&key) {
-                right.next();
-            }
-            Some(key)
-        })
-    }
+
+/// Walk the union of two strictly sorted inputs, retaining both values when
+/// keys coincide. Each iterator advances once per entry without any tree probes.
+pub(crate) fn merge<K: Ord + Copy, V>(
+    left: impl IntoIterator<Item = (K, V)>,
+    right: impl IntoIterator<Item = (K, V)>,
+) -> impl Iterator<Item = (K, Option<V>, Option<V>)> {
+    let mut left = left.into_iter().peekable();
+    let mut right = right.into_iter().peekable();
+    core::iter::from_fn(move || {
+        let key = match (left.peek(), right.peek()) {
+            (Some(a), Some(b)) => a.0.min(b.0),
+            (Some(a), None) => a.0,
+            (None, Some(b)) => b.0,
+            (None, None) => return None,
+        };
+        let a = left.next_if(|e| e.0 == key).map(|e| e.1);
+        let b = right.next_if(|e| e.0 == key).map(|e| e.1);
+        Some((key, a, b))
+    })
 }
-impl<I: Iterator> MergeKeys for I {}
 impl CheckpointFieldDiff {
     /// Whether no logical fields differ.
     pub fn is_empty(&self) -> bool {
@@ -201,11 +197,11 @@ fn tile(report: &mut Report<'_>, path: &str, left: &PortableTileState, right: &P
     // last changed label at its individual half-edge.
     let empty = EdgeClearance::new();
     let (a, b) = (&left.variant_edge_clearance, &right.variant_edge_clearance);
-    for id in a.keys().merge_keys(b.keys()) {
+    for (id, left_edges, right_edges) in merge(a, b) {
         report.map(
             &format!("{path}.variant_edge_clearance[{id:?}]"),
-            a.get(id).unwrap_or(&empty),
-            b.get(id).unwrap_or(&empty),
+            left_edges.unwrap_or(&empty),
+            right_edges.unwrap_or(&empty),
             scalar,
         );
     }

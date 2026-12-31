@@ -1,3 +1,4 @@
+use crate::storage::ChunkWindow;
 use crate::{
     ChunkedGrid, GridCell, GridError, GridProjection, GridScratch, GridTopology,
     coords::{HEX, SQUARE},
@@ -94,7 +95,8 @@ pub fn extract_wall_segments_into(
     }
     let hex = grid.topology() == GridTopology::Hex;
     let normals = if hex { &HEX[..] } else { &SQUARE[..4] };
-    let walkable = |c| grid.get_cell(c).is_some_and(|v| v.is_passable(area_mask));
+    let window = ChunkWindow::new(grid);
+    let walkable = |c| window.get_cell(c).is_some_and(|v| v.is_passable(area_mask));
     let exposed = |c: GridCell, (dx, dy)| !c.checked_offset(dx, dy).is_some_and(walkable);
     for c in grid.resident_cells(lo, hi) {
         let delta = (projection.cell_center(c) - center) / reach;

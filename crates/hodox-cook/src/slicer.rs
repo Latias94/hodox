@@ -273,7 +273,7 @@ fn sanitize<const D: usize>(mesh: &mut RawMesh<D>) -> Result<Vec<SurfaceSheetId>
 const MAX_OUTPUT_TILES: usize = 1 << 19;
 
 mod clip;
-use clip::{Cuts, Vertex, strips};
+use clip::{Cuts, Polygon, Vertex, strips};
 
 #[derive(Default)]
 struct Builder<const D: usize> {
@@ -289,7 +289,7 @@ struct Builder<const D: usize> {
 impl<const D: usize> Builder<D> {
     fn fan(
         &mut self,
-        mut poly: Vec<Vertex>,
+        poly: &mut [Vertex],
         face: u32,
         sheet: SurfaceSheetId,
         area_id: NavAreaId,
@@ -504,28 +504,35 @@ impl<const D: usize> RawMesh<D> {
             cuts.corners.clear();
             let parent = t.map(|i| plane(xyz(self.vertices[i as usize])));
             let mut balance = orientation::Accumulator::new(parent);
-            let poly = t
-                .iter()
-                .map(|&i| Vertex {
+            let mut poly = Polygon::default();
+            for &i in t {
+                poly.push(Vertex {
                     p: xyz(self.vertices[i as usize]),
                     source: edge_id(i, i),
-                })
-                .collect();
-            for (x, column) in strips(&self.vertices, grid, &mut cuts, poly, 0)? {
-                for (y, polygon) in strips(&self.vertices, grid, &mut cuts, column, 1)? {
-                    let coord = TileCoord(x, y);
-                    if builders.len() >= MAX_OUTPUT_TILES && !builders.contains_key(&coord) {
-                        return Err(CookError::InvalidGeometry);
-                    }
-                    builders.entry(coord).or_default().fan(
-                        polygon,
-                        parent_id,
-                        sheets[face],
-                        self.areas[face],
-                        &mut balance,
-                    )?;
-                }
+                });
             }
+            strips(
+                &self.vertices,
+                grid,
+                &mut cuts,
+                &mut poly,
+                0,
+                |x, column, cuts| {
+                    strips(&self.vertices, grid, cuts, column, 1, |y, polygon, _| {
+                        let coord = TileCoord(x, y);
+                        if builders.len() >= MAX_OUTPUT_TILES && !builders.contains_key(&coord) {
+                            return Err(CookError::InvalidGeometry);
+                        }
+                        builders.entry(coord).or_default().fan(
+                            polygon.vertices(),
+                            parent_id,
+                            sheets[face],
+                            self.areas[face],
+                            &mut balance,
+                        )
+                    })
+                },
+            )?;
             if !balance.conserved(parent) {
                 return Err(CookError::InvalidGeometry);
             }

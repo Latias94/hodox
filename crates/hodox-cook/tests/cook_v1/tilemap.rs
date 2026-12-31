@@ -355,3 +355,22 @@ fn sliced_hex_degree_sweep() {
         }
     }
 }
+
+#[test]
+fn saddle_and_partial_tile_frames_keep_first_seen_vertex_order() {
+    let mut map = Tilemap2d::from_bool_grid(7, 5, 1., &[true; 35], None);
+    for i in [1, 7, 10, 18, 28] {
+        map.cells[i] = None;
+    }
+    let hashes = [PerCell, GreedyRectMerged].map(|mode| {
+        let bundle = compile_tilemap_2d(&map, TileGridSpec::origin_zero(4.), mode).unwrap();
+        alloc::format!("{}", blake3::hash(&bundle.encode().unwrap()))
+    });
+    assert_eq!(
+        hashes,
+        [
+            "dc91216ab78b481727cc1f291562caf0e2b27582b349cca8d6b5b1936046d250",
+            "7bce412145c62b16577c27f178479eb5f374f4319c9a849ce9ab1a0b9752c955"
+        ]
+    );
+}

@@ -1,3 +1,4 @@
+use crate::storage::ChunkWindow;
 use crate::{
     ChunkedGrid, CornerCutting, GridCell, GridError, GridScratch, GridTopology, scratch::push,
 };
@@ -135,8 +136,46 @@ pub struct GridPath {
     pub scans: usize,
 }
 
+/// The statically passable prefix determines exactly which dynamic hooks run,
+/// even when a later footprint cell fails a terrain check. Zero cost means blocked.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Terrain {
+    pub cost: u16,
+    prefix: u8,
+}
+
+/// SQUARE visits all cardinals before diagonals. A diagonal inside rectangular
+/// flood bounds also has both sides inside, so neither side needs a new probe.
+#[derive(Default)]
+pub(crate) struct Cardinals([Terrain; 4]);
+impl Cardinals {
+    pub fn probe(&mut self, moves: &Movement<'_>, index: usize, next: GridCell) -> Terrain {
+        let terrain = moves.terrain(next);
+        if index < 4 {
+            self.0[index] = terrain;
+        }
+        terrain
+    }
+
+    pub fn sides(&self, moves: &Movement<'_>, a: GridCell, b: GridCell) -> bool {
+        sides_open(moves.grid.topology(), a, b, |side| {
+            let index = if side.y < a.y {
+                0
+            } else if side.x > a.x {
+                1
+            } else if side.y > a.y {
+                2
+            } else {
+                3
+            };
+            moves.access_on(side, self.0[index]) != CellAccess::Blocked
+        })
+    }
+}
+
 pub(crate) struct Movement<'a> {
     pub grid: &'a ChunkedGrid,
+    window: ChunkWindow<'a>,
     rule: &'a dyn GridRule,
     filter: GridFilter,
     uniform: bool,
@@ -158,6 +197,7 @@ impl<'a> Movement<'a> {
         }
         Ok(Self {
             grid,
+            window: ChunkWindow::new(grid),
             rule,
             filter,
             uniform: rule.is_uniform_default(),
@@ -166,11 +206,12 @@ impl<'a> Movement<'a> {
         })
     }
 
-    pub fn expand(&mut self) -> Result<(), GridError> {
+    pub fn expand(&mut self, cell: GridCell) -> Result<(), GridError> {
         if self.stats.expansions == self.options.max_expansions {
             return Err(GridError::InvalidBudget);
         }
         self.stats.expansions += 1;
+        self.window.focus(cell);
         Ok(())
     }
 
@@ -182,39 +223,65 @@ impl<'a> Movement<'a> {
         Ok(())
     }
 
-    pub fn access(&self, anchor: GridCell) -> CellAccess {
-        let n = self.filter.footprint;
-        if n > 1 && self.grid.clearance(anchor) < n {
-            return CellAccess::Blocked;
+    pub fn terrain(&self, anchor: GridCell) -> Terrain {
+        let n = i32::from(self.filter.footprint);
+        let mut terrain = Terrain::default();
+        let Some(first) = self.window.anchor(anchor, self.filter.footprint) else {
+            return terrain;
+        };
+        if !first.is_passable(self.filter.area_mask) {
+            return terrain;
         }
-        let mut result = CellAccess::Passable;
-        for y in 0..i32::from(n) {
-            for x in 0..i32::from(n) {
-                let Some(c) = anchor.checked_offset(x, y) else {
-                    return CellAccess::Blocked;
-                };
-                if !self
-                    .grid
-                    .get_cell(c)
-                    .is_some_and(|v| v.is_passable(self.filter.area_mask))
-                {
-                    return CellAccess::Blocked;
-                }
-                if !self.uniform {
-                    let access = self.rule.access(self.grid, c);
-                    if access == CellAccess::Blocked {
-                        return access;
+        terrain.prefix = 1;
+        if n > 1 {
+            for y in 0..n {
+                for x in i32::from(y == 0)..n {
+                    if !anchor
+                        .checked_offset(x, y)
+                        .and_then(|cell| self.window.get_cell(cell))
+                        .is_some_and(|v| v.is_passable(self.filter.area_mask))
+                    {
+                        return terrain;
                     }
-                    if access != CellAccess::Passable {
-                        if result != CellAccess::Passable && result != access {
-                            return CellAccess::Blocked;
-                        }
-                        result = access;
-                    }
+                    terrain.prefix += 1;
                 }
             }
         }
-        result
+        terrain.cost = first.cost;
+        terrain
+    }
+
+    pub fn access_on(&self, anchor: GridCell, terrain: Terrain) -> CellAccess {
+        let mut result = CellAccess::Passable;
+        if !self.uniform {
+            let n = self.filter.footprint;
+            if n == 1 && terrain.prefix == 1 {
+                return self.rule.access(self.grid, anchor);
+            }
+            for i in 0..terrain.prefix {
+                // The terrain probe already checked the entire prefix for overflow.
+                let cell = GridCell::new(anchor.x + i32::from(i % n), anchor.y + i32::from(i / n));
+                let access = self.rule.access(self.grid, cell);
+                if access == CellAccess::Blocked {
+                    return access;
+                }
+                if access != CellAccess::Passable {
+                    if result != CellAccess::Passable && result != access {
+                        return CellAccess::Blocked;
+                    }
+                    result = access;
+                }
+            }
+        }
+        if terrain.cost == 0 {
+            CellAccess::Blocked
+        } else {
+            result
+        }
+    }
+
+    pub fn access(&self, anchor: GridCell) -> CellAccess {
+        self.access_on(anchor, self.terrain(anchor))
     }
 
     fn open(&self, c: GridCell) -> bool {
@@ -225,8 +292,8 @@ impl<'a> Movement<'a> {
         sides_open(self.grid.topology(), a, b, |cell| self.open(cell))
     }
 
-    pub fn weight(&self, a: GridCell, b: GridCell) -> Option<u64> {
-        let c = u64::from(self.grid.get_cell(b)?.cost);
+    pub fn weight(&self, a: GridCell, b: GridCell, cost: u16) -> Option<u64> {
+        let c = u64::from(cost);
         let base = if self.grid.topology() != GridTopology::Hex && a.x != b.x && a.y != b.y {
             diagonal(c)
         } else {
@@ -478,7 +545,7 @@ impl Movement<'_> {
         let h = |c| heuristic(t, c, goal, u64::from(min));
         scratch.relax(start, 0, h(start), None)?;
         while let Some(node) = scratch.pop() {
-            self.expand()?;
+            self.expand(node.cell)?;
             let c = node.cell;
             if c == goal {
                 trace(scratch, c, self.options.smooth, out, grow)?;
@@ -488,7 +555,8 @@ impl Movement<'_> {
             if !self.access(c).transit() {
                 continue;
             }
-            for &(dx, dy) in t.directions() {
+            let mut cardinals = Cardinals::default();
+            for (index, &(dx, dy)) in t.directions().iter().enumerate() {
                 let (next, weight) = if jump {
                     if self.pruned(c, node.parent, dx, dy) {
                         continue;
@@ -502,10 +570,13 @@ impl Movement<'_> {
                     let Some(next) = c.checked_offset(dx, dy) else {
                         continue;
                     };
-                    if !self.open(next) || !self.sides(c, next) {
+                    let terrain = cardinals.probe(&self, index, next);
+                    if self.access_on(next, terrain) == CellAccess::Blocked
+                        || !cardinals.sides(&self, c, next)
+                    {
                         continue;
                     }
-                    let Some(weight) = self.weight(c, next) else {
+                    let Some(weight) = self.weight(c, next, terrain.cost) else {
                         continue;
                     };
                     (next, weight)

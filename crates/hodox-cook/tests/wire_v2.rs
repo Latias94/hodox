@@ -27,6 +27,7 @@ fn populated(n: u32) -> PortableCheckpoint {
 }
 fn round_trip(base: &PortableCheckpoint, target: &PortableCheckpoint) -> SparseDelta {
     let raw = target.encode().unwrap();
+    assert_eq!(target.digest(), *blake3::hash(&raw).as_bytes());
     let decoded = PortableCheckpoint::decode(&raw).unwrap();
     assert_eq!(decoded.encode().unwrap(), raw);
     assert_eq!(&decoded, target);
@@ -34,6 +35,7 @@ fn round_trip(base: &PortableCheckpoint, target: &PortableCheckpoint) -> SparseD
     let delta = SparseDelta::decode(&bytes).unwrap();
     assert_eq!(delta.encode().unwrap(), bytes);
     assert_eq!(apply_delta(base, &delta).unwrap(), decoded);
+    assert_eq!(apply_delta_owned(base.clone(), &delta).unwrap(), decoded);
     delta
 }
 #[test]
@@ -338,4 +340,60 @@ fn a_candidate_cannot_reallocate_a_retired_slot() {
     after.validate().unwrap();
     root.provisional = Some(Box::new(after));
     assert_eq!(root.encode(), Err(CookError::NonCanonical));
+}
+
+#[test]
+fn canonical_frames_match_pre_streaming_bytes() {
+    let base = populated(4096);
+    let mut target = base.clone();
+    target
+        .area_overrides
+        .get_mut(&TileProductKey::default())
+        .unwrap()[100]
+        .1 = area(2);
+    let bundle = RawMesh2d::new(
+        vec![[-1., 0.], [3., 0.], [-1., 4.]],
+        vec![[0, 1, 2]],
+        AgentProfile::humanoid_default(),
+    )
+    .compile(TileGridSpec::origin_zero(1.))
+    .unwrap();
+    let frames = [
+        bundle.encode().unwrap(),
+        target.encode().unwrap(),
+        compute_delta(&base, &target).encode().unwrap(),
+    ];
+    assert_eq!(
+        frames.map(|bytes| format!("{}", blake3::hash(&bytes))),
+        [
+            "ab209f0dee66d542a89df5e0fc7dced50f36fbb07b3d6e389353dda20cf3e040",
+            "1bd3151655124078601aba5c9ba3a255b60b126e8ce1cc812baef9782c22cf9a",
+            "697b33f932c27fcf4641b6ea5d44ba5ad8de922258fe33e1fd8e264a96a194c6"
+        ]
+    );
+}
+
+#[test]
+fn owned_relabel_reuses_face_storage_and_checks_both_digests() {
+    let key = TileProductKey::default();
+    let base = populated(4096);
+    let storage = base.area_overrides[&key].as_ptr();
+    let mut target = base.clone();
+    target.area_overrides.get_mut(&key).unwrap()[42].1 = area(3);
+    let mut delta = compute_delta(&base, &target);
+    delta.base_digest[0] ^= 1;
+    assert_eq!(
+        apply_delta_owned(base.clone(), &delta),
+        Err(CookError::BaseDigestMismatch)
+    );
+    delta.base_digest[0] ^= 1;
+    delta.target_digest[0] ^= 1;
+    assert_eq!(
+        apply_delta_owned(base.clone(), &delta),
+        Err(CookError::TargetDigestMismatch)
+    );
+    delta.target_digest[0] ^= 1;
+    let patched = apply_delta_owned(base, &delta).unwrap();
+    assert_eq!(patched, target);
+    assert_eq!(patched.area_overrides[&key].as_ptr(), storage);
 }

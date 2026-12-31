@@ -1,9 +1,10 @@
+use crate::storage::ChunkWindow;
 use crate::{
     ChunkedGrid, GridCell, GridError, GridProjection, GridRule, GridScratch, GridTopology,
     SearchOptions,
     coords::{HEX, SQUARE},
     scratch::push,
-    search::{Movement, sides_open},
+    search::{Cardinals, Movement, sides_open},
 };
 use alloc::vec::Vec;
 use verim::{DVec2, Vec2};
@@ -137,9 +138,10 @@ impl Flood<'_> {
             }
         }
         while let Some(node) = scratch.pop() {
-            moves.expand()?;
+            moves.expand(node.cell)?;
             let c = node.cell;
-            let access = moves.access(c);
+            let current = moves.terrain(c);
+            let access = moves.access_on(c, current);
             emit(ReachableCell {
                 cell: c,
                 cost: node.cost,
@@ -149,22 +151,32 @@ impl Flood<'_> {
             if node.cost >= self.max_cost || (!self.reverse && !access.transit()) {
                 continue;
             }
-            for &(dx, dy) in moves.grid.topology().directions() {
+            let mut cardinals = Cardinals::default();
+            for (index, &(dx, dy)) in moves.grid.topology().directions().iter().enumerate() {
                 moves.scan()?;
                 let Some(next) = c.checked_offset(dx, dy) else {
                     continue;
                 };
-                if !inside(next) || !moves.sides(c, next) {
+                if !inside(next) || !cardinals.sides(&moves, c, next) {
                     continue;
                 }
-                let neighbor = moves.access(next);
+                let terrain = cardinals.probe(&moves, index, next);
+                let neighbor = moves.access_on(next, terrain);
                 // A terminal ZOC may seed the reverse search but cannot be a predecessor.
                 if !neighbor.transit() && (self.reverse || !neighbor.stoppable()) {
                     continue;
                 }
                 let (from, to) = if self.reverse { (next, c) } else { (c, next) };
                 if let Some(cost) = moves
-                    .weight(from, to)
+                    .weight(
+                        from,
+                        to,
+                        if self.reverse {
+                            current.cost
+                        } else {
+                            terrain.cost
+                        },
+                    )
                     .and_then(|w| node.cost.checked_add(w))
                     && cost <= self.max_cost
                 {
@@ -282,7 +294,8 @@ pub fn sample_flow_direction(
     let Some(cell) = projection.world_to_cell(world_pos) else {
         return Vec2::ZERO;
     };
-    let open = |c| grid.get_cell(c).is_some_and(|v| v.is_passable(area_mask));
+    let window = ChunkWindow::new(grid);
+    let open = |c| window.get_cell(c).is_some_and(|v| v.is_passable(area_mask));
     let center = |c| projection.cell_center(c);
     let legal = |c, n| open(n) && sides_open(grid.topology(), c, n, open);
     let direction = |c| {
