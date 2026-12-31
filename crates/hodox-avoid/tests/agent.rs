@@ -502,3 +502,145 @@ fn inward_rounding_cannot_bypass_contact_constraints_or_restore_an_overspeed_nei
     assert_eq!(fallback, Vec2::new(1.0_f32.next_down(), tiny));
     assert!(violation > 0.0);
 }
+
+fn crowd(count: usize, outliers: bool) -> Vec<AvoidAgentInput> {
+    (0..count)
+        .map(|i| {
+            let x = (i % 20) as f32 * 0.875 - 2.0;
+            let y = (i / 20) as f32 * 0.75 - 1.0;
+            let floor = (i % 3) as f32;
+            let speed = if outliers && i == 31 { 4096.0 } else { 0.375 };
+            let horizon = if outliers && i == 1 {
+                65536.0
+            } else {
+                DT * (1 + i % 5) as f32
+            };
+            AvoidAgentInput::new(
+                AvoidAgentId((i * 73 % 211) as u64),
+                Vec2::new(x, y),
+                0.375,
+                1.25,
+                horizon,
+            )
+            .velocity(Vec2::new(-speed, 0.25))
+            .height_span([floor, floor + 1.0])
+            .avoidance_group(1 << (i % 2))
+            .avoidance_mask([0, 3, 1, 2][i % 4])
+            .priority((i * 37) as u8)
+            .wall_horizon(0.5)
+            .preferred_velocity(Vec2::new(1.0, -0.625))
+        })
+        .collect()
+}
+
+fn layered_scene() -> (Vec<PassiveObstacle>, Vec<WallSegment>) {
+    let mut obstacles = Vec::new();
+    let mut walls = Vec::new();
+    // Sparse floors straddle multiple mask words and share closed endpoints.
+    for i in (0..73).rev() {
+        let bottom = if i % 17 == 0 { (i % 3) as f32 } else { 5.0 };
+        let height = [bottom, bottom + 1.0];
+        let x = (i as f32 - 8.0) * 0.25;
+        obstacles.push(
+            PassiveObstacle::new(Vec2::new(x, 0.25), 0.5)
+                .height_span(height)
+                .velocity(-Vec2::Y),
+        );
+        let clearance = if i % 2 == 0 {
+            WallClearanceConvention::SolidBoundary
+        } else {
+            WallClearanceConvention::ErodedAgentCenter
+        };
+        walls.push(
+            WallSegment::new([Vec2::new(x, -2.0), Vec2::new(x, 5.0)], clearance)
+                .height_span(height),
+        );
+    }
+    (obstacles, walls)
+}
+
+#[test]
+fn prepared_and_csr_match_full_neighborhood_and_original_batch_bits() {
+    let _guard = DeterministicFpGuard::enter();
+    let (mut obstacles, mut walls) = layered_scene();
+    let scene = PreparedAvoidScene::new(&obstacles, &walls).unwrap();
+    obstacles.reverse();
+    walls.reverse();
+    let mut prepared = scene.scratch_with_capacity(199);
+    let mut single = AvoidScratch::with_capacity(199, obstacles.len(), walls.len());
+    let mut batch = AvoidBatchScratch::with_capacity(200, obstacles.len(), walls.len());
+    let mut out = [STILL; 201];
+    // Original batch fingerprints include the outcome tag, both velocity
+    // components and the violation. Reuse all buffers across size changes.
+    for (n, outliers, expected) in [
+        (200, true, 0xcabf_810d_98da_9a04),
+        (0, false, 0),
+        (1, false, 0xc8ab_a449_ab47_feab),
+        (32, false, 0xa38b_5992_fb58_0c76),
+        (200, false, 0x3414_90e0_ec6b_d56c),
+    ] {
+        let agents = crowd(n, outliers);
+        let sentinel = bits(out[n]);
+        solve_orca_batch(&agents, &obstacles, &walls, DT, &mut batch, &mut out).unwrap();
+        assert_eq!(bits(out[n]), sentinel);
+        let mut digest = 0u64;
+        for (owner, &result) in agents.iter().zip(&out) {
+            let peers: Vec<_> = agents
+                .iter()
+                .rev()
+                .map(|a| a.agent)
+                .filter(|p| p.id != owner.agent.id)
+                .collect();
+            let reference =
+                solve_orca_agent(owner, &peers, &obstacles, &walls, DT, &mut single).unwrap();
+            let cached = scene
+                .solve_orca_agent(owner, &peers, DT, &mut prepared)
+                .unwrap();
+            assert_eq!(
+                bits(result),
+                bits(reference),
+                "batch owner {:?}",
+                owner.agent.id
+            );
+            assert_eq!(
+                bits(cached),
+                bits(reference),
+                "prepared owner {:?}",
+                owner.agent.id
+            );
+            for word in bits(result) {
+                digest = digest.wrapping_mul(0x100000001b3) ^ u64::from(word);
+            }
+        }
+        assert_eq!(digest, expected, "n={n}, outliers={outliers}");
+    }
+}
+
+#[test]
+fn prepared_scene_rejects_invalid_inputs_and_checks_worker_capacity() {
+    let obstacle = PassiveObstacle::new(Vec2::ZERO, 0.5);
+    let bad_wall = WallSegment::new([Vec2::X; 2], WallClearanceConvention::SolidBoundary);
+    assert_eq!(
+        PreparedAvoidScene::new(&[], &[bad_wall]).unwrap_err(),
+        AvoidError::InvalidInput
+    );
+    assert_eq!(
+        PreparedAvoidScene::new(&[obstacle.height_span([1.0, 0.0])], &[]).unwrap_err(),
+        AvoidError::InvalidInput
+    );
+    let scene = PreparedAvoidScene::new(&[obstacle], &[]).unwrap();
+    let mut scratch = AvoidScratch::default();
+    assert_eq!(
+        scene.solve_orca_agent(&OWNER, &[], DT, &mut scratch),
+        Err(AvoidError::ScratchTooSmall)
+    );
+    scratch = scene.scratch_with_capacity(1);
+    assert_eq!(
+        scene.solve_orca_agent(&OWNER, &[OWNER.agent], DT, &mut scratch),
+        Err(AvoidError::InvalidInput)
+    );
+    assert_eq!(
+        scene.solve_orca_agent(&OWNER, &[], 0.0, &mut scratch),
+        Err(AvoidError::InvalidInput)
+    );
+}

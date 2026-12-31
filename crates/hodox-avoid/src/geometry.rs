@@ -10,7 +10,7 @@ pub(super) fn two_sum(a: f64, b: f64) -> (f64, f64) {
 
 // Keep the displacement separate: even binary64 can lose it in p + v * t.
 // Each term is either a binary32 coordinate or an exact binary32 product.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Offset([DVec2; 3]);
 
 impl Offset {

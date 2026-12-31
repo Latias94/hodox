@@ -5,6 +5,8 @@
 //!
 //! Use [`solve_orca_agent`] with a host-provided neighborhood or [`solve_orca_batch`]
 //! to build a spatial hash and solve a whole crowd in one frame.
+//! For repeated single-agent solves with shared walls and prescribed discs,
+//! build a [`PreparedAvoidScene`] and call [`PreparedAvoidScene::solve_orca_agent`].
 //! The solver uses `no_std` with `alloc` and depends only on [`verim`]. It needs
 //! no navigation world. The host traces the resulting displacement against its
 //! geometry and feeds back the velocity it actually applied.
@@ -84,6 +86,7 @@ mod frame;
 mod geometry;
 mod lp;
 mod orca;
+mod scene;
 mod spatial_hash;
 
 use alloc::vec::Vec;
@@ -92,6 +95,7 @@ pub use frame::{
     platform_world_velocity_2d,
 };
 use lp::Line;
+pub use scene::PreparedAvoidScene;
 pub use verim;
 use verim::Vec2;
 
@@ -361,10 +365,16 @@ impl WallSegment {
 /// entries, even if masks, height or distance exclude them from the solve.
 #[derive(Debug, Default)]
 pub struct AvoidScratch {
+    scene: PreparedAvoidScene,
+    work: SolveScratch,
+}
+
+#[derive(Debug, Default)]
+struct SolveScratch {
     neighbor_order: Vec<usize>,
     one_way_order: Vec<usize>,
-    obstacle_order: Vec<usize>,
-    wall_order: Vec<usize>,
+    sweep_walls: Vec<usize>,
+    height_mask: Vec<u64>,
     lines: Vec<Line>,
     projected: Vec<Line>,
 }
@@ -387,22 +397,33 @@ impl AvoidScratch {
 
     /// Grow buffers as needed for a future solve with these input lengths.
     pub fn reserve_for(&mut self, neighbors: usize, obstacles: usize, walls: usize) {
-        let lines = line_count(neighbors, obstacles, walls);
-        reserve(&mut self.neighbor_order, neighbors);
-        reserve(&mut self.one_way_order, neighbors);
-        reserve(&mut self.obstacle_order, obstacles);
-        reserve(&mut self.wall_order, walls);
-        reserve(&mut self.lines, lines);
-        reserve(&mut self.projected, lines);
+        self.scene.reserve_for(obstacles, walls);
+        self.work.reserve_for(neighbors, obstacles, walls);
     }
 
     /// Check all ordering and LP buffers without allocating.
     pub fn can_fit(&self, neighbors: usize, obstacles: usize, walls: usize) -> bool {
+        self.scene.can_fit(obstacles, walls) && self.work.can_fit(neighbors, obstacles, walls)
+    }
+}
+
+impl SolveScratch {
+    fn reserve_for(&mut self, neighbors: usize, obstacles: usize, walls: usize) {
+        let lines = line_count(neighbors, obstacles, walls);
+        reserve(&mut self.neighbor_order, neighbors);
+        reserve(&mut self.one_way_order, neighbors);
+        reserve(&mut self.sweep_walls, walls);
+        reserve(&mut self.height_mask, walls.max(obstacles).div_ceil(64));
+        reserve(&mut self.lines, lines);
+        reserve(&mut self.projected, lines);
+    }
+
+    fn can_fit(&self, neighbors: usize, obstacles: usize, walls: usize) -> bool {
         let lines = line_count(neighbors, obstacles, walls);
         neighbors <= self.neighbor_order.capacity()
             && neighbors <= self.one_way_order.capacity()
-            && obstacles <= self.obstacle_order.capacity()
-            && walls <= self.wall_order.capacity()
+            && walls <= self.sweep_walls.capacity()
+            && walls.max(obstacles).div_ceil(64) <= self.height_mask.capacity()
             && lines <= self.lines.capacity()
             && lines <= self.projected.capacity()
     }
@@ -413,6 +434,7 @@ impl AvoidScratch {
 pub struct AvoidBatchScratch {
     single: AvoidScratch,
     agent_order: Vec<usize>,
+    effective_speeds: Vec<f64>,
     grid: spatial_hash::Grid,
 }
 
@@ -427,6 +449,7 @@ impl AvoidBatchScratch {
     /// Grow buffers as needed for a future batch with these input lengths.
     pub fn reserve_for(&mut self, agents: usize, obstacles: usize, walls: usize) {
         reserve(&mut self.agent_order, agents);
+        reserve(&mut self.effective_speeds, agents);
         self.grid.reserve_for(agents);
         self.single
             .reserve_for(agents.saturating_sub(1), obstacles, walls);
@@ -435,6 +458,7 @@ impl AvoidBatchScratch {
     /// Check the spatial hash, ordering and LP buffers without allocating.
     pub fn can_fit(&self, agents: usize, obstacles: usize, walls: usize) -> bool {
         agents <= self.agent_order.capacity()
+            && agents <= self.effective_speeds.capacity()
             && agents <= self.grid.capacity()
             && self
                 .single
@@ -513,32 +537,38 @@ fn order_unique(order: &mut Vec<usize>, count: usize, id: impl Fn(usize) -> Avoi
     order.windows(2).all(|pair| id(pair[0]) != id(pair[1]))
 }
 
-impl AvoidScratch {
-    fn prepare_scene(
+impl SolveScratch {
+    fn prepare_neighbors(
         &mut self,
-        obstacles: &[PassiveObstacle],
-        walls: &[WallSegment],
+        agent: &AvoidAgentInput,
+        neighbors: &[AvoidNeighbor],
+        time_step: f32,
     ) -> Result<(), AvoidError> {
-        if !obstacles.iter().all(|o| {
-            o.position.is_finite()
-                && o.velocity.is_finite()
-                && positive(o.radius)
-                && valid_span(o.height_span)
-        }) || !walls.iter().all(|w| {
-            valid_span(w.height_span)
-                && w.ends[0] != w.ends[1]
-                && w.ends.iter().all(|p| p.is_finite())
-        }) {
+        if !positive(time_step)
+            || !agent.valid(time_step)
+            || !neighbors
+                .iter()
+                .all(|n| n.id != agent.agent.id && n.valid(time_step))
+            || !order_unique(&mut self.neighbor_order, neighbors.len(), |i| {
+                neighbors[i].id
+            })
+        {
             return Err(AvoidError::InvalidInput);
         }
-        self.obstacle_order.clear();
-        self.obstacle_order.extend(0..obstacles.len());
-        self.obstacle_order
-            .sort_unstable_by_key(|&i| spatial_hash::obstacle_order(&obstacles[i]));
-        self.wall_order.clear();
-        self.wall_order.extend(0..walls.len());
-        self.wall_order
-            .sort_unstable_by_key(|&i| spatial_hash::wall_order(&walls[i]));
+        let a = &agent.agent;
+        let speed = spatial_hash::effective_speed(a);
+        self.one_way_order.clear();
+        self.neighbor_order.retain(|&i| {
+            let b = &neighbors[i];
+            match orca::neighbor_tier(a, b, speed, || spatial_hash::effective_speed(b)) {
+                Some(orca::Tier::Reciprocal) => true,
+                Some(orca::Tier::OneWay) => {
+                    self.one_way_order.push(i);
+                    false
+                }
+                None => false,
+            }
+        });
         Ok(())
     }
 }
@@ -561,25 +591,16 @@ pub fn solve_orca_agent(
     if !scratch.can_fit(neighbors.len(), obstacles.len(), walls.len()) {
         return Err(AvoidError::ScratchTooSmall);
     }
-    if !positive(time_step)
-        || !agent.valid(time_step)
-        || !neighbors
-            .iter()
-            .all(|n| n.id != agent.agent.id && n.valid(time_step))
-        || !order_unique(&mut scratch.neighbor_order, neighbors.len(), |i| {
-            neighbors[i].id
-        })
-    {
-        return Err(AvoidError::InvalidInput);
-    }
-    scratch.prepare_scene(obstacles, walls)?;
+    scratch
+        .work
+        .prepare_neighbors(agent, neighbors, time_step)?;
+    scratch.scene.prepare(obstacles, walls)?;
     Ok(orca::solve_prepared(
         agent,
         |i| &neighbors[i],
-        obstacles,
-        walls,
+        &scratch.scene,
         time_step,
-        scratch,
+        &mut scratch.work,
     ))
 }
 
@@ -610,22 +631,37 @@ pub fn solve_orca_batch(
     {
         return Err(AvoidError::InvalidInput);
     }
-    let single = &mut scratch.single;
-    single.prepare_scene(obstacles, walls)?;
-    scratch.grid.build(agents);
+    let AvoidScratch { scene, work } = &mut scratch.single;
+    scene.prepare(obstacles, walls)?;
+    let speeds = &mut scratch.effective_speeds;
+    speeds.clear();
+    speeds.extend(
+        agents
+            .iter()
+            .map(|a| spatial_hash::effective_speed(&a.agent)),
+    );
+    scratch.grid.build(agents, &scratch.agent_order, speeds);
     for (i, (agent, output)) in agents.iter().zip(out).enumerate() {
-        scratch.grid.candidates(i, &mut single.neighbor_order);
-        single
-            .neighbor_order
-            .sort_unstable_by_key(|&j| agents[j].agent.id);
-        *output = orca::solve_prepared(
-            agent,
-            |j| &agents[j].agent,
-            obstacles,
-            walls,
-            time_step,
-            single,
-        );
+        work.neighbor_order.clear();
+        work.one_way_order.clear();
+        if agent.agent.avoidance_mask != 0 {
+            scratch.grid.candidates(i, &scratch.agent_order, |j| {
+                match orca::neighbor_tier(&agent.agent, &agents[j].agent, speeds[i], || speeds[j]) {
+                    Some(orca::Tier::Reciprocal) => work.neighbor_order.push(j),
+                    Some(orca::Tier::OneWay) => work.one_way_order.push(j),
+                    None => (),
+                }
+            });
+            // Each bucket (or full outlier scan) is already in ID order. Only
+            // surviving constraints from multiple buckets may need reordering.
+            for tier in [&mut work.neighbor_order, &mut work.one_way_order] {
+                let id = |&j: &usize| agents[j].agent.id;
+                if !tier.is_sorted_by_key(id) {
+                    tier.sort_unstable_by_key(id);
+                }
+            }
+        }
+        *output = orca::solve_prepared(agent, |j| &agents[j].agent, scene, time_step, work);
     }
     Ok(())
 }
