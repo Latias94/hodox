@@ -14,8 +14,13 @@ pub(super) struct Line {
 }
 
 impl Line {
-    fn tolerance(self, v: DVec2, speed: f64) -> f64 {
-        64.0 * f64::EPSILON * (1.0 + self.bound.abs() + (v - self.reference).length().min(speed))
+    fn violated<const STRICT: bool>(self, v: DVec2, speed: f64) -> bool {
+        let relative = v - self.reference;
+        let gap = self.bound - self.normal.dot(relative);
+        gap > 0.0
+            && (STRICT
+                || gap
+                    > 64.0 * f64::EPSILON * (1.0 + self.bound.abs() + relative.length().min(speed)))
     }
 
     fn deficit(self, v: DVec2) -> f64 {
@@ -30,8 +35,15 @@ enum Objective {
 }
 
 fn clip(v: DVec2, speed: f64) -> DVec2 {
-    if v.dot(v) > speed * speed {
-        v * (speed / v.length())
+    let squared = v.dot(v);
+    if squared > speed * speed {
+        // Preserve verim's scaled fallback for exceptional magnitudes.
+        let length = if squared.is_normal() {
+            sqrt_f64(squared)
+        } else {
+            v.length()
+        };
+        v * (speed / length)
     } else {
         v
     }
@@ -56,15 +68,14 @@ fn linear_program1<const STRICT: bool>(
     let (mut lo, mut hi) = (-half, half);
     for prior in &lines[..i] {
         let slope = prior.normal.dot(tangent);
-        let gap = prior.deficit(origin);
         if slope == 0.0 || (!STRICT && slope.abs() <= 16.0 * f64::EPSILON) {
-            if gap > 0.0 && (STRICT || gap > prior.tolerance(origin, speed)) {
+            if prior.violated::<STRICT>(origin, speed) {
                 return None;
             }
         } else if slope > 0.0 {
-            lo = lo.max(gap / slope);
+            lo = lo.max(prior.deficit(origin) / slope);
         } else {
-            hi = hi.min(gap / slope);
+            hi = hi.min(prior.deficit(origin) / slope);
         }
         if lo > hi && (STRICT || lo - hi > 64.0 * f64::EPSILON * (1.0 + lo.abs() + hi.abs())) {
             return None;
@@ -93,8 +104,7 @@ fn linear_program2<const STRICT: bool>(
         Objective::Maximize(n) => n * speed,
     };
     for (i, line) in lines.iter().enumerate() {
-        let gap = line.deficit(v);
-        if gap > 0.0 && (STRICT || gap > line.tolerance(v, speed)) {
+        if line.violated::<STRICT>(v, speed) {
             let Some(next) = linear_program1::<STRICT>(lines, i, speed, goal) else {
                 return (v, i);
             };
@@ -112,13 +122,15 @@ fn linear_program3<const STRICT: bool>(
     mut v: DVec2,
     projected: &mut Vec<Line>,
 ) -> DVec2 {
+    projected.clear();
+    projected.extend_from_slice(&lines[..hard]);
     let mut worst = 0.0;
     for (i, &active) in lines.iter().enumerate().skip(failed) {
-        if active.deficit(v) <= worst {
+        let deficit = active.deficit(v);
+        if deficit <= worst {
             continue;
         }
-        projected.clear();
-        projected.extend_from_slice(&lines[..hard]);
+        projected.truncate(hard);
         // Constrain each earlier soft deficit to be <= the active deficit.
         // Maximizing the active normal then minimizes the worst deficit.
         for prior in &lines[hard..i] {
@@ -137,8 +149,10 @@ fn linear_program3<const STRICT: bool>(
             linear_program2::<STRICT>(projected, speed, Objective::Maximize(active.normal));
         if k == projected.len() {
             v = next;
+            worst = active.deficit(v);
+        } else {
+            worst = deficit;
         }
-        worst = active.deficit(v);
     }
     v
 }
@@ -191,8 +205,9 @@ fn verified_velocity(
         let (lo, hi) = (x.next_down(), x.next_up());
         [x, lo, hi, lo.next_down(), hi.next_up()]
     };
+    let ys = nearby(rounded.y);
     for x in nearby(rounded.x) {
-        for y in nearby(rounded.y) {
+        for y in ys {
             let candidate = Vec2::new(x, y);
             if candidate != rounded && valid(candidate) {
                 return Some(candidate);
@@ -236,6 +251,11 @@ pub(super) fn solve(
     clears_walls: impl Fn(DVec2) -> bool,
 ) -> AvoidOutcome {
     let speed = f64::from(agent.speed_limit);
+    // An in-disc binary32 goal survives both clips and narrowing unchanged.
+    // With no lines there are no sweep candidates or deficits to verify.
+    if lines.is_empty() && within_speed(agent.preferred_velocity, speed) {
+        return AvoidOutcome::Feasible(agent.preferred_velocity);
+    }
     let (mut v, mut required) = solve_prefix::<false>(
         lines,
         wall_count,

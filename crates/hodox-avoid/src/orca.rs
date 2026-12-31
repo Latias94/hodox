@@ -1,8 +1,8 @@
 use crate::geometry::{Offset, clear_sweep};
 use crate::lp::{self, Line};
 use crate::{
-    AvoidAgentInput, AvoidNeighbor, AvoidOutcome, AvoidScratch, PassiveObstacle,
-    WallClearanceConvention, WallSegment, overlaps, spatial_hash::reach,
+    AvoidAgentInput, AvoidNeighbor, AvoidOutcome, PreparedAvoidScene, SolveScratch,
+    WallClearanceConvention, overlaps, scene::PreparedWall, spatial_hash::reach,
 };
 use verim::DVec2;
 
@@ -83,20 +83,18 @@ fn disc(
     }
 }
 
-fn clearance(a: &AvoidNeighbor, w: &WallSegment) -> f64 {
+fn clearance(a: &AvoidNeighbor, w: &PreparedWall) -> f64 {
     match w.clearance {
         WallClearanceConvention::SolidBoundary => f64::from(a.radius),
         WallClearanceConvention::ErodedAgentCenter => 0.0,
     }
 }
 
-fn wall(a: &AvoidNeighbor, w: &WallSegment, horizon: f64, step: f64) -> Line {
+fn wall(a: &AvoidNeighbor, w: &PreparedWall, horizon: f64, step: f64) -> Line {
     let p = DVec2::from(a.position);
-    let [start, end] = w.ends.map(DVec2::from);
-    let edge = Offset::between(end, start);
-    let length = (end - start).length();
-    let dir = (end - start) / length;
-    let left = DVec2::new(-dir.y, dir.x);
+    let [start, end] = w.ends;
+    let edge = w.edge;
+    let left = w.left;
     let from_start = Offset::between(p, start);
     let from_end = Offset::between(p, end);
     // Comparing a projection from one end against the rounded length can
@@ -111,7 +109,7 @@ fn wall(a: &AvoidNeighbor, w: &WallSegment, horizon: f64, step: f64) -> Line {
         } else {
             from_end
         };
-        let perp = edge.left().dot(nearer) / length;
+        let perp = edge.left().dot(nearer) / w.length;
         (if perp < 0.0 { -left } else { left }, perp.abs())
     };
     let r = clearance(a, w);
@@ -141,75 +139,77 @@ fn pair_horizon(a: &AvoidNeighbor, b: &AvoidNeighbor, reciprocal: bool) -> f64 {
     })
 }
 
-// Both entry points supply indices in ID order. Retaining in place preserves
-// that order in each tier without a second sort or a per-neighbor allocation.
-fn partition_neighbors<'a>(
+pub(super) enum Tier {
+    OneWay,
+    Reciprocal,
+}
+
+// Keep the exact directed pair predicate common to both paths. A host
+// neighborhood can defer the peer's square root until after cheap filters.
+#[inline]
+pub(super) fn neighbor_tier(
     a: &AvoidNeighbor,
-    peer: &impl Fn(usize) -> &'a AvoidNeighbor,
-    scratch: &mut AvoidScratch,
-) {
-    scratch.one_way_order.clear();
-    scratch.neighbor_order.retain(|&i| {
-        let b = peer(i);
-        if a.avoidance_mask & b.avoidance_group == 0 || !overlaps(a.height_span, b.height_span) {
-            return false;
-        }
-        let reciprocal = b.avoidance_mask & a.avoidance_group != 0;
-        let horizon = pair_horizon(a, b, reciprocal);
-        let limit = reach(a, horizon) + reach(b, horizon);
-        let delta = DVec2::from(b.position) - DVec2::from(a.position);
-        if delta.length_squared() > limit * limit {
-            return false;
-        }
-        if !reciprocal {
-            scratch.one_way_order.push(i);
-        }
-        reciprocal
-    });
+    b: &AvoidNeighbor,
+    speed: f64,
+    peer_speed: impl FnOnce() -> f64,
+) -> Option<Tier> {
+    if a.avoidance_mask & b.avoidance_group == 0 || !overlaps(a.height_span, b.height_span) {
+        return None;
+    }
+    let reciprocal = b.avoidance_mask & a.avoidance_group != 0;
+    let horizon = pair_horizon(a, b, reciprocal);
+    let limit = reach(a, horizon, speed) + reach(b, horizon, peer_speed());
+    let delta = DVec2::from(b.position) - DVec2::from(a.position);
+    if delta.length_squared() > limit * limit {
+        return None;
+    }
+    Some(if reciprocal {
+        Tier::Reciprocal
+    } else {
+        Tier::OneWay
+    })
 }
 
 pub(super) fn solve_prepared<'a>(
     owner: &AvoidAgentInput,
     peer: impl Fn(usize) -> &'a AvoidNeighbor,
-    obstacles: &[PassiveObstacle],
-    walls: &[WallSegment],
+    scene: &PreparedAvoidScene,
     time_step: f32,
-    scratch: &mut AvoidScratch,
+    scratch: &mut SolveScratch,
 ) -> AvoidOutcome {
     let a = &owner.agent;
     let wall_horizon = f64::from(owner.wall_horizon);
     let step = f64::from(time_step);
-    partition_neighbors(a, &peer, scratch);
     scratch.lines.clear();
-
-    let active_walls = scratch
-        .wall_order
-        .iter()
-        .map(|&i| &walls[i])
-        .filter(|w| overlaps(a.height_span, w.height_span));
-    scratch
-        .lines
-        .extend(active_walls.clone().map(|w| wall(a, w, wall_horizon, step)));
+    scratch.sweep_walls.clear();
+    let travel = f64::from(owner.speed_limit) * wall_horizon;
+    scene.visit_walls(a.height_span, &mut scratch.height_mask, |i| {
+        let w = &scene.walls[i];
+        let line = wall(a, w, wall_horizon, step);
+        // Initial penetration already forces Infeasible. Keep the emergency
+        // recovery plane, as well as every distant wall for LP3.
+        if line.bound <= 0.0 && w.may_hit(a.position.into(), travel, clearance(a, w)) {
+            scratch.sweep_walls.push(i);
+        }
+        scratch.lines.push(line);
+    });
     let wall_count = scratch.lines.len();
 
     // Even a distant prescribed disc can restrict off-axis preferred motion.
-    for &i in &scratch.obstacle_order {
-        let obstacle = &obstacles[i];
-        if overlaps(a.height_span, obstacle.height_span) {
-            scratch.lines.push(disc(
-                a,
-                obstacle.position.into(),
-                obstacle.velocity.into(),
-                f64::from(obstacle.radius),
-                DiscContext {
-                    horizon: f64::from(a.horizon),
-                    step,
-                    responsibility: 1.0,
-                    other_id: 0,
-                },
-            ));
-        }
-    }
+    scene.visit_obstacles(a.height_span, &mut scratch.height_mask, |obstacle| {
+        scratch.lines.push(disc(
+            a,
+            obstacle.position,
+            obstacle.velocity,
+            obstacle.radius,
+            DiscContext {
+                horizon: f64::from(a.horizon),
+                step,
+                responsibility: 1.0,
+                other_id: 0,
+            },
+        ));
+    });
     let hard_count = scratch.lines.len() + scratch.one_way_order.len();
     for (order, reciprocal) in [
         (&scratch.one_way_order, false),
@@ -243,21 +243,16 @@ pub(super) fn solve_prepared<'a>(
         owner,
         &mut scratch.projected,
         |velocity| {
-            active_walls
-                .clone()
-                .zip(&scratch.lines[..wall_count])
-                .all(|(w, line)| {
-                    // Initial overlap already forces Infeasible. Keep its emergency
-                    // half-plane for recovery while checking every other wall.
-                    line.bound > 0.0
-                        || clear_sweep(
-                            a.position.into(),
-                            velocity,
-                            wall_horizon,
-                            w.ends.map(DVec2::from),
-                            clearance(a, w),
-                        )
-                })
+            scratch.sweep_walls.iter().all(|&i| {
+                let w = &scene.walls[i];
+                clear_sweep(
+                    a.position.into(),
+                    velocity,
+                    wall_horizon,
+                    w.ends,
+                    clearance(a, w),
+                )
+            })
         },
     )
 }
