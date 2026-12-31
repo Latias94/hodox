@@ -2,6 +2,7 @@ use super::{
     CarveBudget, CarveError, CarvePolygon2d, CarveResult,
     mesh::{self, Mesh},
     planar::{self, Point, Polygon},
+    rational::Interval,
     scene::{Blocker, Parent, Scene, plane},
     seams::{self, Edge, SeamPlan, Sources},
 };
@@ -75,6 +76,7 @@ enum VertexKey {
 fn snap(
     work: &Work,
     point: &Point,
+    point_iv: Option<[Interval; 2]>,
     on: u8,
     fixed: Option<DVec2>,
     limit: usize,
@@ -82,7 +84,7 @@ fn snap(
     let edges = mesh::triangle_edges(work.parent.xyz.map(plane));
     let mut support = Vec::new();
     for blocker in &work.blockers {
-        blocker.support(point, limit, &mut support)?;
+        blocker.support(point, point_iv, limit, &mut support)?;
     }
     'candidates: for candidate in planar::corner_candidates(point, limit)? {
         if fixed.is_some_and(|point| candidate != point) {
@@ -95,8 +97,9 @@ fn snap(
             continue;
         }
         let exact = planar::point(candidate, limit)?;
-        for line in &support {
-            if line.side_sign(&exact, limit)? > 0 {
+        let candidate_iv = Some([Interval::point(candidate.x), Interval::point(candidate.y)]);
+        for &(line, bounds) in &support {
+            if line.side_sign_filtered(&exact, candidate_iv, bounds, limit)? > 0 {
                 continue 'candidates;
             }
         }
@@ -216,7 +219,7 @@ impl<V: SurfacePoint> Output<V> {
                             },
                         )
                     });
-                    let xyz = snap(work, point, on, fixed, limit)?;
+                    let xyz = snap(work, point, mesh.intervals[vertex], on, fixed, limit)?;
                     let vertex = V::from_xyz(xyz);
                     let stored = vertex.xyz();
                     let flat_parent = work.parent.xyz.iter().all(|p| p.y == work.parent.xyz[0].y);
@@ -251,8 +254,15 @@ impl<V: SurfacePoint> Output<V> {
             if !work.blockers.is_empty() {
                 let [u, v, w] = [a, b, c].map(|p| planar::point(p, limit));
                 let exact = [u?, v?, w?];
+                let exact_iv = [a, b, c].map(|p| [Interval::point(p.x), Interval::point(p.y)]);
                 for blocker in &work.blockers {
-                    if planar::intersects(&exact, &blocker.lines, limit)? {
+                    if planar::intersects_filtered(
+                        &exact,
+                        &exact_iv,
+                        &blocker.lines,
+                        &blocker.bounds,
+                        limit,
+                    )? {
                         return Err(CarveError::PrecisionLoss);
                     }
                 }

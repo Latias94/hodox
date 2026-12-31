@@ -1,7 +1,7 @@
 use super::{
     CarveError, CarvePolygon2d, CarveResult,
     planar::{self, Line, Point},
-    rational::ExactRat,
+    rational::{ExactRat, Interval},
 };
 use crate::{
     DynamicObstacle, IslandPose, NavTile, ObstacleShape, SurfacePoint, identity::AgentProfile,
@@ -97,6 +97,7 @@ struct Solid<V> {
     lo: DVec3,
     hi: DVec3,
     sides: Vec<Line>,
+    side_bounds: Vec<Option<[Interval; 3]>>,
 }
 impl<V: SurfacePoint> Solid<V> {
     fn new(obstacle: DynamicObstacle<V>, profile: AgentProfile, limit: usize) -> CarveResult<Self> {
@@ -151,11 +152,13 @@ impl<V: SurfacePoint> Solid<V> {
                 }
             }
         }
+        let side_bounds = sides.iter().map(|line| line.intervals(limit)).collect();
         Ok(Self {
             obstacle,
             lo,
             hi,
             sides,
+            side_bounds,
         })
     }
     fn contact(&self, [first, second, third]: [DVec3; 3]) -> bool {
@@ -180,11 +183,14 @@ impl<V: SurfacePoint> Solid<V> {
     }
     fn blocker(&self, parent: &Parent, limit: usize) -> CarveResult<Blocker> {
         let mut lines = self.sides.clone();
+        let mut bounds = self.side_bounds.clone();
         // contact() already tested the inclusive vertical range.
         if !flat(parent.xyz) {
-            lines.extend(self.slab(&parent.height, limit)?);
+            let slab = self.slab(&parent.height, limit)?;
+            bounds.extend(slab.iter().map(|line| line.intervals(limit)));
+            lines.extend(slab);
         }
-        Ok(Blocker { lines })
+        Ok(Blocker { lines, bounds })
     }
 }
 
@@ -203,42 +209,40 @@ fn flat([a, b, c]: [DVec3; 3]) -> bool {
 
 // Directed coefficient bounds plus outward rounding after every operation
 // give a conservative upper bound even with cancellation or subnormals.
-fn separated(support: &[super::rational::Rounded; 3], vertices: [DVec3; 3]) -> bool {
-    let [x, z, c] = support;
-    let upper =
-        |a: &super::rational::Rounded, v: f64| ((if v < 0. { a.down } else { a.up }) * v).next_up();
-    vertices
-        .iter()
-        .all(|p| (upper(x, p.x) + upper(z, p.z)).next_up() + c.up < 0.)
+fn separated(support: &[Interval; 3], vertices: [DVec3; 3]) -> bool {
+    vertices.iter().all(|p| {
+        Interval::linear2_sign(*support, [Interval::point(p.x), Interval::point(p.z)]) == Some(-1)
+    })
 }
 fn solid_intrudes<V: SurfacePoint>(
     tile: &NavTile<V>,
     solid: &Solid<V>,
     limit: usize,
 ) -> CarveResult<bool> {
-    let supports: Vec<_> = solid
-        .sides
-        .iter()
-        .filter_map(|line| {
-            let [a, b, c] = &line.0;
-            Some([
-                a.round(limit).ok()?,
-                b.round(limit).ok()?,
-                c.round(limit).ok()?,
-            ])
-        })
-        .collect();
     let mut blocked = Ok(false);
     tile.visit_candidates(V::from_xyz(solid.lo), V::from_xyz(solid.hi), |i| {
         if blocked == Ok(false) {
             blocked = (|| {
                 let xyz = tile.points(i).map(V::xyz);
-                if !solid.contact(xyz) || supports.iter().any(|s| separated(s, xyz)) {
+                if !solid.contact(xyz)
+                    || solid
+                        .side_bounds
+                        .iter()
+                        .flatten()
+                        .any(|s| separated(s, xyz))
+                {
                     return Ok(false);
                 }
                 let parent = Parent::new(xyz, limit)?;
                 if flat(xyz) {
-                    return planar::intersects(&parent.points, &solid.sides, limit);
+                    let iv = xyz.map(|p| [Interval::point(p.x), Interval::point(p.z)]);
+                    return planar::intersects_filtered(
+                        &parent.points,
+                        &iv,
+                        &solid.sides,
+                        &solid.side_bounds,
+                        limit,
+                    );
                 }
                 let slab = solid.slab(&parent.height, limit)?;
                 planar::intersects(&parent.points, solid.sides.iter().chain(&slab), limit)
@@ -251,23 +255,25 @@ fn solid_intrudes<V: SurfacePoint>(
 #[derive(Clone)]
 pub(super) struct Blocker {
     pub lines: Vec<Line>,
+    pub bounds: Vec<Option<[Interval; 3]>>,
 }
 
 impl Blocker {
     pub(super) fn support<'a>(
         &'a self,
         point: &Point,
+        point_iv: Option<[Interval; 2]>,
         limit: usize,
-        output: &mut Vec<&'a Line>,
+        output: &mut Vec<(&'a Line, Option<[Interval; 3]>)>,
     ) -> CarveResult<()> {
         let before = output.len();
-        for line in &self.lines {
-            match line.side_sign(point, limit)? {
+        for (line, &bounds) in self.lines.iter().zip(&self.bounds) {
+            match line.side_sign_filtered(point, point_iv, bounds, limit)? {
                 -1 => {
                     output.truncate(before);
                     break;
                 }
-                0 => output.push(line),
+                0 => output.push((line, bounds)),
                 _ => {}
             }
         }
@@ -335,10 +341,11 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
                 .zip(points.iter().cycle().skip(1))
                 .map(|(from, to)| Line::side(from, to, limit))
                 .collect::<CarveResult<Vec<_>>>()?;
+            let bounds = lines.iter().map(|line| line.intervals(limit)).collect();
             footprints.push(Footprint {
                 bounds: planar::bounds(vertices),
                 polygon,
-                blocker: Blocker { lines },
+                blocker: Blocker { lines, bounds },
             });
         }
         Ok(Self { solids, footprints })

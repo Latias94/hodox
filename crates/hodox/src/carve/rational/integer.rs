@@ -233,9 +233,6 @@ impl ExactInt {
         }
         Ok(out)
     }
-    fn shr_one(&mut self) {
-        self.shr_bits(1);
-    }
     pub(super) fn shr_bits(&mut self, shift: usize) {
         if shift == 0 {
             return;
@@ -311,22 +308,140 @@ impl ExactInt {
             q.trim();
             return Ok((q, Self::word(carry as u64, limit)?));
         }
-        let shift = self.bits() - divisor.bits();
-        let mut shifted = divisor.shl(shift, limit)?;
-        let mut remainder = self.clone();
-        let mut quotient = Self::zeros(shift / 64 + 1);
-        for bit in (0..=shift).rev() {
-            if !remainder.compare(&shifted).is_lt() {
-                remainder.sub_assign(&shifted);
-                quotient.words_mut()[bit / 64] |= 1 << (bit % 64);
+        Ok(self.div_rem_knuth(divisor))
+    }
+
+    // Knuth Algorithm D (TAOCP Vol. 2, 4.3.1) in base 2^64.
+    // Precondition: self >= divisor, self.len() > 2, divisor.len() >= 2.
+    fn div_rem_knuth(&self, divisor: &Self) -> (Self, Self) {
+        let u = self.as_slice();
+        let v = divisor.as_slice();
+        let n = v.len();
+        let m = u.len() - n;
+        let shift = v[n - 1].leading_zeros();
+
+        // Keep stack scratch up to 16 limbs (1,024 bits) allocation-free.
+        const STACK: usize = 16;
+        let mut un_stack = [0u64; STACK];
+        let mut vn_stack = [0u64; STACK];
+        let mut un_heap = Vec::new();
+        let mut vn_heap = Vec::new();
+        let (un, vn): (&mut [u64], &mut [u64]) = if u.len() < STACK {
+            (&mut un_stack[..u.len() + 1], &mut vn_stack[..n])
+        } else {
+            un_heap.resize(u.len() + 1, 0);
+            vn_heap.resize(n, 0);
+            (&mut un_heap, &mut vn_heap)
+        };
+
+        if shift == 0 {
+            vn.copy_from_slice(v);
+            un[..u.len()].copy_from_slice(u);
+            un[u.len()] = 0;
+        } else {
+            let rshift = 64 - shift;
+            vn[0] = v[0] << shift;
+            for i in 1..n {
+                vn[i] = (v[i] << shift) | (v[i - 1] >> rshift);
             }
-            shifted.shr_one();
+            un[0] = u[0] << shift;
+            for i in 1..u.len() {
+                un[i] = (u[i] << shift) | (u[i - 1] >> rshift);
+            }
+            un[u.len()] = u[u.len() - 1] >> rshift;
+        }
+
+        let mut quotient = Self::zeros(m + 1);
+        let q = quotient.words_mut();
+        let vn1 = u128::from(vn[n - 1]);
+        let vn2 = u128::from(vn[n - 2]);
+
+        for j in (0..=m).rev() {
+            let hi = un[j + n];
+            let lo = un[j + n - 1];
+            let (mut qhat, mut rhat) = if hi >= vn[n - 1] {
+                (u128::from(u64::MAX), u128::from(lo) + vn1)
+            } else {
+                let top = (u128::from(hi) << 64) | u128::from(lo);
+                (top / vn1, top % vn1)
+            };
+            while rhat < (1u128 << 64) && qhat * vn2 > (rhat << 64) | u128::from(un[j + n - 2]) {
+                qhat -= 1;
+                rhat += vn1;
+            }
+            let q_word = qhat as u64;
+            let mut borrow = 0u128;
+            for i in 0..n {
+                let prod = u128::from(q_word) * u128::from(vn[i]) + borrow;
+                let (diff, underflow) = un[j + i].overflowing_sub(prod as u64);
+                un[j + i] = diff;
+                borrow = (prod >> 64) + u128::from(underflow);
+            }
+            let (diff, neg) = un[j + n].overflowing_sub(borrow as u64);
+            un[j + n] = diff;
+            let mut q_final = q_word;
+            if neg {
+                q_final -= 1;
+                let mut carry = 0u128;
+                for i in 0..n {
+                    let sum = u128::from(un[j + i]) + u128::from(vn[i]) + carry;
+                    un[j + i] = sum as u64;
+                    carry = sum >> 64;
+                }
+                un[j + n] = un[j + n].wrapping_add(carry as u64);
+            }
+            q[j] = q_final;
+        }
+
+        let mut remainder = Self::zeros(n);
+        let r = remainder.words_mut();
+        if shift == 0 {
+            r.copy_from_slice(&un[..n]);
+        } else {
+            let lshift = 64 - shift;
+            for i in 0..n {
+                r[i] = (un[i] >> shift) | if i + 1 < n { un[i + 1] << lshift } else { 0 };
+            }
         }
         quotient.trim();
-        Ok((quotient, remainder))
+        remainder.trim();
+        (quotient, remainder)
     }
-    // Native ratios avoid constructing a wide reciprocal. An exact quotient
-    // needs no further reduction. Otherwise an odd factor may survive (1/3).
+
+    fn top_bits(&self, shift: usize) -> u64 {
+        let word = shift / 64;
+        let bits = shift % 64;
+        let lo = self.get(word) >> bits;
+        if bits == 0 {
+            lo
+        } else {
+            lo | (self.get(word + 1) << (64 - bits))
+        }
+    }
+
+    fn mul_word_unbounded(&self, factor: u64) -> Self {
+        if factor == 0 || self.zero() {
+            return Self::default();
+        }
+        if factor == 1 {
+            return self.clone();
+        }
+        let src = self.as_slice();
+        let mut out = Self::zeros(src.len() + 1);
+        let dst = out.words_mut();
+        let mut carry = 0u128;
+        for (slot, &word) in dst.iter_mut().zip(src) {
+            let prod = u128::from(word) * u128::from(factor) + carry;
+            *slot = prod as u64;
+            carry = prod >> 64;
+        }
+        dst[src.len()] = carry as u64;
+        out.trim();
+        out
+    }
+
+    // Native ratios avoid constructing a wide reciprocal. Skip u128 division
+    // completely when inputs are already coprime (the common case).
     pub(super) fn reduced_native(&self, rhs: &Self) -> Option<(Self, Self)> {
         let width = self.as_slice().len().max(rhs.as_slice().len());
         if width > 2 {
@@ -334,16 +449,23 @@ impl ExactInt {
         }
         if width == 1 {
             let (a, b) = (self.low_word(), rhs.low_word());
-            let gcd = if a % b == 0 { b } else { binary_gcd64(a, b) };
+            let gcd = binary_gcd64(a, b);
+            if gcd == 1 {
+                return Some((self.clone(), rhs.clone()));
+            }
             return Some((
                 Self::from_native(u128::from(a / gcd)),
                 Self::from_native(u128::from(b / gcd)),
             ));
         }
         let (a, b) = (self.native(), rhs.native());
-        let gcd = if a % b == 0 { b } else { binary_gcd128(a, b) };
+        let gcd = binary_gcd128(a, b);
+        if gcd == 1 {
+            return Some((self.clone(), rhs.clone()));
+        }
         Some((Self::from_native(a / gcd), Self::from_native(b / gcd)))
     }
+
     pub(super) fn gcd(mut left: Self, mut right: Self, limit: usize) -> CarveResult<Self> {
         if left.zero() {
             return Ok(right);
@@ -351,55 +473,123 @@ impl ExactInt {
         if right.zero() {
             return Ok(left);
         }
-        let width = left.as_slice().len().max(right.as_slice().len());
-        if width == 1 {
-            return Self::word(binary_gcd64(left.low_word(), right.low_word()), limit);
-        }
-        if width == 2 {
-            return Ok(Self::from_native(binary_gcd128(
-                left.native(),
-                right.native(),
-            )));
-        }
-        let a = left.trailing_zeros();
-        let b = right.trailing_zeros();
-        left.shr_bits(a);
-        right.shr_bits(b);
-        while left != right {
+        loop {
             if left.compare(&right).is_lt() {
                 core::mem::swap(&mut left, &mut right);
             }
-            left.sub_assign(&right);
-            left.shr_bits(left.trailing_zeros());
-        }
-        if a.min(b) == 0 {
-            Ok(left)
-        } else {
-            left.shl(a.min(b), limit)
+            if right.zero() {
+                return Ok(left);
+            }
+            let width = left.as_slice().len();
+            if width == 1 {
+                return Self::word(binary_gcd64(left.low_word(), right.low_word()), limit);
+            }
+            if width == 2 {
+                return Ok(Self::from_native(binary_gcd128(
+                    left.native(),
+                    right.native(),
+                )));
+            }
+            if right.as_slice().len() <= 2 {
+                let (_, rem) = left.div_rem(&right, width)?;
+                left = right;
+                right = rem;
+                continue;
+            }
+            // Lehmer-Euclid step (Knuth TAOCP Vol. 2, 4.5.2 Algorithm L) using
+            // top 62 bits so all signed cofactors fit cleanly without overflow.
+            let shift = left.bits().saturating_sub(62);
+            let mut x = i128::from(left.top_bits(shift));
+            let mut y = i128::from(right.top_bits(shift));
+            let (mut a, mut b, mut c, mut d): (i128, i128, i128, i128) = (1, 0, 0, 1);
+            loop {
+                let (yc, yd) = (y + c, y + d);
+                if yc <= 0 || yd <= 0 {
+                    break;
+                }
+                let (xa, xb) = (x + a, x + b);
+                if xa < 0 || xb < 0 {
+                    break;
+                }
+                let q = xa / yc;
+                if q != xb / yd {
+                    break;
+                }
+                let r = x - q * y;
+                x = y;
+                y = r;
+                let (na, nb) = (c, d);
+                c = a - q * c;
+                d = b - q * d;
+                a = na;
+                b = nb;
+            }
+            if b == 0 {
+                let (_, rem) = left.div_rem_knuth(&right);
+                left = right;
+                right = rem;
+            } else {
+                let next_left = if a >= 0 {
+                    let mut pos = left.mul_word_unbounded(a.unsigned_abs() as u64);
+                    let neg = right.mul_word_unbounded(b.unsigned_abs() as u64);
+                    pos.sub_assign(&neg);
+                    pos
+                } else {
+                    let mut pos = right.mul_word_unbounded(b.unsigned_abs() as u64);
+                    let neg = left.mul_word_unbounded(a.unsigned_abs() as u64);
+                    pos.sub_assign(&neg);
+                    pos
+                };
+                let next_right = if d >= 0 {
+                    let mut pos = right.mul_word_unbounded(d.unsigned_abs() as u64);
+                    let neg = left.mul_word_unbounded(c.unsigned_abs() as u64);
+                    pos.sub_assign(&neg);
+                    pos
+                } else {
+                    let mut pos = left.mul_word_unbounded(c.unsigned_abs() as u64);
+                    let neg = right.mul_word_unbounded(d.unsigned_abs() as u64);
+                    pos.sub_assign(&neg);
+                    pos
+                };
+                left = next_left;
+                right = next_right;
+            }
         }
     }
 }
 
-macro_rules! binary_gcd {
-    ($name:ident, $ty:ty) => {
-        fn $name(mut a: $ty, mut b: $ty) -> $ty {
-            let shift = (a | b).trailing_zeros();
-            a >>= a.trailing_zeros();
-            loop {
-                b >>= b.trailing_zeros();
-                if a > b {
-                    core::mem::swap(&mut a, &mut b);
-                }
-                b -= a;
-                if b == 0 {
-                    return a << shift;
-                }
-            }
+fn binary_gcd64(mut a: u64, mut b: u64) -> u64 {
+    let shift = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    loop {
+        b >>= b.trailing_zeros();
+        if a > b {
+            core::mem::swap(&mut a, &mut b);
         }
-    };
+        b -= a;
+        if b == 0 {
+            return a << shift;
+        }
+    }
 }
-binary_gcd!(binary_gcd64, u64);
-binary_gcd!(binary_gcd128, u128);
+
+fn binary_gcd128(mut a: u128, mut b: u128) -> u128 {
+    let shift = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    loop {
+        b >>= b.trailing_zeros();
+        if (a | b) <= u128::from(u64::MAX) {
+            return u128::from(binary_gcd64(a as u64, b as u64)) << shift;
+        }
+        if a > b {
+            core::mem::swap(&mut a, &mut b);
+        }
+        b -= a;
+        if b == 0 {
+            return a << shift;
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -447,5 +637,52 @@ mod tests {
                 assert_eq!(n.div_rem(&d, LIMIT).unwrap(), (q.clone(), r));
             }
         }
+    }
+
+    #[test]
+    fn knuth_div_and_lehmer_gcd_cover_add_back_and_multi_limb_coprime() {
+        const LIMIT: usize = 32;
+        let from_words = |words: &[u64]| -> ExactInt {
+            let mut acc = ExactInt::default();
+            for &w in words.iter().rev() {
+                acc = acc
+                    .shl(64, LIMIT)
+                    .unwrap()
+                    .add(&ExactInt::word(w, LIMIT).unwrap(), LIMIT)
+                    .unwrap();
+            }
+            acc
+        };
+        // Classic Knuth Algorithm D add-back trigger (q_hat overestimates by 1
+        // even after the two-limb refinement check).
+        let u = from_words(&[0, 0, u64::MAX - 1, u64::MAX >> 1]);
+        let v = from_words(&[1, u64::MAX, (u64::MAX >> 1) + 1]);
+        let (q, r) = u.div_rem(&v, LIMIT).unwrap();
+        assert!(r.compare(&v).is_lt());
+        assert_eq!(q.mul(&v, LIMIT).unwrap().add(&r, LIMIT).unwrap(), u);
+
+        // Multi-limb Fibonacci-like pairs (worst-case Lehmer cofactors) and shared factors.
+        let mut f0 = ExactInt::word(1, LIMIT).unwrap();
+        let mut f1 = ExactInt::word(1, LIMIT).unwrap();
+        for _ in 0..420 {
+            let next = f0.add(&f1, LIMIT).unwrap();
+            f0 = f1;
+            f1 = next;
+        }
+        assert_eq!(
+            ExactInt::gcd(f1.clone(), f0.clone(), LIMIT).unwrap(),
+            ExactInt::word(1, LIMIT).unwrap()
+        );
+
+        let factor = from_words(&[
+            0x9e37_79b9_7f4a_7c15,
+            0xbf58_476d_1ce4_e5b9,
+            0x94d0_49bb_1331_11eb,
+        ]);
+        let a = f1.mul(&factor, LIMIT).unwrap();
+        let b = f0.mul(&factor, LIMIT).unwrap();
+        assert_eq!(ExactInt::gcd(a.clone(), b.clone(), LIMIT).unwrap(), factor);
+        let (qa, ra) = a.div_rem(&factor, LIMIT).unwrap();
+        assert_eq!((qa, ra), (f1, ExactInt::default()));
     }
 }

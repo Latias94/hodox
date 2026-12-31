@@ -1,4 +1,7 @@
-use super::{CarveError, CarveResult, rational::ExactRat};
+use super::{
+    CarveError, CarveResult,
+    rational::{ExactRat, Interval},
+};
 use alloc::{vec, vec::Vec};
 use core::cmp::Ordering;
 use verim::DVec2;
@@ -72,15 +75,33 @@ impl Line {
         Ok(Self([dz.negated(), dx, constant]))
     }
 
+    pub(super) fn intervals(&self, limit: usize) -> Option<[Interval; 3]> {
+        Some([
+            self.0[0].interval(limit).ok()?,
+            self.0[1].interval(limit).ok()?,
+            self.0[2].interval(limit).ok()?,
+        ])
+    }
+
     pub(super) fn side_sign(&self, point: &Point, limit: usize) -> CarveResult<i8> {
-        let [x, z, c] = &self.0;
-        let a = x.mul(&point[0], limit)?;
-        let b = z.mul(&point[1], limit)?;
-        if c.sign() == 0 {
-            a.sum_sign(&b, limit)
-        } else {
-            a.add(&b, limit)?.sum_sign(c, limit)
+        ExactRat::linear2_sign(
+            &self.0[0], &point[0], &self.0[1], &point[1], &self.0[2], limit,
+        )
+    }
+
+    pub(super) fn side_sign_filtered(
+        &self,
+        point: &Point,
+        point_iv: Option<[Interval; 2]>,
+        line_iv: Option<[Interval; 3]>,
+        limit: usize,
+    ) -> CarveResult<i8> {
+        if let (Some(line_iv), Some(point_iv)) = (line_iv, point_iv)
+            && let Some(sign) = Interval::linear2_sign(line_iv, point_iv)
+        {
+            return Ok(sign);
         }
+        self.side_sign(point, limit)
     }
 
     pub(super) fn at(&self, point: &Point, limit: usize) -> CarveResult<ExactRat> {
@@ -115,7 +136,7 @@ fn push_distinct(points: &mut Polygon, point: Point) {
 }
 
 pub(super) fn orient_sign(a: &Point, b: &Point, c: &Point, limit: usize) -> CarveResult<i8> {
-    Line::side(a, b, limit)?.side_sign(c, limit)
+    ExactRat::orient_sign(a, b, c, limit)
 }
 
 // Keep the original ring borrowed until the first crossing. A zero-valued
@@ -219,9 +240,43 @@ pub(super) fn has_area(polygon: &[Point], limit: usize) -> CarveResult<bool> {
 
 pub(super) fn intersects<'a>(
     subject: &[Point],
-    lines: impl IntoIterator<Item = &'a Line>,
+    lines: impl IntoIterator<Item = &'a Line> + Clone,
     limit: usize,
 ) -> CarveResult<bool> {
+    for line in lines.clone() {
+        let mut separated = true;
+        for point in subject {
+            if line.side_sign(point, limit)? > 0 {
+                separated = false;
+                break;
+            }
+        }
+        if separated {
+            return Ok(false);
+        }
+    }
+    split(subject, lines, None, &mut Vec::new(), limit)
+}
+
+pub(super) fn intersects_filtered(
+    subject: &[Point],
+    subject_iv: &[[Interval; 2]],
+    lines: &[Line],
+    line_bounds: &[Option<[Interval; 3]>],
+    limit: usize,
+) -> CarveResult<bool> {
+    for (line, &bounds) in lines.iter().zip(line_bounds) {
+        let mut separated = true;
+        for (point, &point_iv) in subject.iter().zip(subject_iv) {
+            if line.side_sign_filtered(point, Some(point_iv), bounds, limit)? > 0 {
+                separated = false;
+                break;
+            }
+        }
+        if separated {
+            return Ok(false);
+        }
+    }
     split(subject, lines, None, &mut Vec::new(), limit)
 }
 

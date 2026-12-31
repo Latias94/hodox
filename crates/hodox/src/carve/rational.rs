@@ -17,6 +17,317 @@ pub(crate) struct Rounded {
     pub up: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Interval {
+    pub lo: f64,
+    pub hi: f64,
+}
+
+impl Interval {
+    pub(super) fn point(value: f64) -> Self {
+        Self {
+            lo: value,
+            hi: value,
+        }
+    }
+
+    pub(super) fn from_rounded(rounded: &Rounded) -> Self {
+        Self {
+            lo: rounded.down,
+            hi: rounded.up,
+        }
+    }
+
+    pub(super) fn add(self, rhs: Self) -> Self {
+        Self {
+            lo: (self.lo + rhs.lo).next_down(),
+            hi: (self.hi + rhs.hi).next_up(),
+        }
+    }
+
+    pub(super) fn sub(self, rhs: Self) -> Self {
+        Self {
+            lo: (self.lo - rhs.hi).next_down(),
+            hi: (self.hi - rhs.lo).next_up(),
+        }
+    }
+
+    pub(super) fn mul(self, rhs: Self) -> Self {
+        let p0 = self.lo * rhs.lo;
+        let p1 = self.lo * rhs.hi;
+        let p2 = self.hi * rhs.lo;
+        let p3 = self.hi * rhs.hi;
+        if !(p0.is_finite() && p1.is_finite() && p2.is_finite() && p3.is_finite()) {
+            return Self {
+                lo: f64::NEG_INFINITY,
+                hi: f64::INFINITY,
+            };
+        }
+        Self {
+            lo: p0.min(p1).min(p2).min(p3).next_down(),
+            hi: p0.max(p1).max(p2).max(p3).next_up(),
+        }
+    }
+
+    pub(super) fn sign(self) -> Option<i8> {
+        if !self.lo.is_finite() || !self.hi.is_finite() {
+            None
+        } else if self.lo > 0. {
+            Some(1)
+        } else if self.hi < 0. {
+            Some(-1)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn linear2_sign(line: [Self; 3], point: [Self; 2]) -> Option<i8> {
+        line[0]
+            .mul(point[0])
+            .add(line[1].mul(point[1]))
+            .add(line[2])
+            .sign()
+    }
+
+    pub(super) fn orient_sign(a: [Self; 2], b: [Self; 2], c: [Self; 2]) -> Option<i8> {
+        let dx = b[0].sub(a[0]);
+        let dz = b[1].sub(a[1]);
+        let ex = c[0].sub(a[0]);
+        let ez = c[1].sub(a[1]);
+        dx.mul(ez).sub(dz.mul(ex)).sign()
+    }
+}
+
+struct RawRat {
+    negative: bool,
+    numerator: ExactInt,
+    denominator: Denom,
+}
+
+impl RawRat {
+    fn zero() -> Self {
+        Self {
+            negative: false,
+            numerator: ExactInt::default(),
+            denominator: Denom::Pow2(0),
+        }
+    }
+
+    fn sign(&self) -> i8 {
+        if self.numerator.zero() {
+            0
+        } else if self.negative {
+            -1
+        } else {
+            1
+        }
+    }
+
+    fn strip_pow2(mut numerator: ExactInt, denominator: Denom) -> (ExactInt, Denom) {
+        if let Denom::Pow2(p) = denominator {
+            let shift = numerator.trailing_zeros().min(p);
+            numerator.shr_bits(shift);
+            (numerator, Denom::Pow2(p - shift))
+        } else {
+            (numerator, denominator)
+        }
+    }
+
+    fn mul_rats(a: &ExactRat, b: &ExactRat, limit: usize) -> CarveResult<Self> {
+        if a.numerator.zero() || b.numerator.zero() {
+            return Ok(Self::zero());
+        }
+        let numerator = a.numerator.mul(&b.numerator, limit)?;
+        let denominator = a.denominator.mul(&b.denominator, limit)?;
+        let (numerator, denominator) = Self::strip_pow2(numerator, denominator);
+        Ok(Self {
+            negative: a.negative != b.negative,
+            numerator,
+            denominator,
+        })
+    }
+
+    fn mul_raw(a: &Self, b: &Self, limit: usize) -> CarveResult<Self> {
+        if a.numerator.zero() || b.numerator.zero() {
+            return Ok(Self::zero());
+        }
+        let numerator = a.numerator.mul(&b.numerator, limit)?;
+        let denominator = a.denominator.mul(&b.denominator, limit)?;
+        let (numerator, denominator) = Self::strip_pow2(numerator, denominator);
+        Ok(Self {
+            negative: a.negative != b.negative,
+            numerator,
+            denominator,
+        })
+    }
+
+    fn combine_denoms(
+        a_num: &ExactInt,
+        a_den: &Denom,
+        b_num: &ExactInt,
+        b_den: &Denom,
+        limit: usize,
+    ) -> CarveResult<(ExactInt, ExactInt, Denom)> {
+        if a_den == b_den {
+            return Ok((a_num.clone(), b_num.clone(), a_den.clone()));
+        }
+        match (a_den, b_den) {
+            (Denom::Pow2(p), Denom::Pow2(q)) => {
+                if p >= q {
+                    Ok((a_num.clone(), b_num.shl(p - q, limit)?, Denom::Pow2(*p)))
+                } else {
+                    Ok((a_num.shl(q - p, limit)?, b_num.clone(), Denom::Pow2(*q)))
+                }
+            }
+            (Denom::General(da), Denom::Pow2(q)) => {
+                let shift = da.trailing_zeros().min(*q);
+                let left = a_num.shl(q - shift, limit)?;
+                let mut da_red = da.clone();
+                da_red.shr_bits(shift);
+                let right = b_num.mul(&da_red, limit)?;
+                let den = Denom::General(da.shl(q - shift, limit)?);
+                Ok((left, right, den))
+            }
+            (Denom::Pow2(p), Denom::General(db)) => {
+                let (right, left, den) = Self::combine_denoms(b_num, b_den, a_num, a_den, limit)?;
+                let _ = (p, db);
+                Ok((left, right, den))
+            }
+            (Denom::General(da), Denom::General(db)) => {
+                let left = a_num.mul(db, limit)?;
+                let right = b_num.mul(da, limit)?;
+                let den = Denom::General(da.mul(db, limit)?);
+                Ok((left, right, den))
+            }
+        }
+    }
+
+    fn add_parts(
+        a_neg: bool,
+        a_num: &ExactInt,
+        a_den: &Denom,
+        b_neg: bool,
+        b_num: &ExactInt,
+        b_den: &Denom,
+        limit: usize,
+    ) -> CarveResult<Self> {
+        if b_num.zero() {
+            return Ok(Self {
+                negative: a_neg,
+                numerator: a_num.clone(),
+                denominator: a_den.clone(),
+            });
+        }
+        if a_num.zero() {
+            return Ok(Self {
+                negative: b_neg,
+                numerator: b_num.clone(),
+                denominator: b_den.clone(),
+            });
+        }
+        let (mut left, mut right, denominator) =
+            Self::combine_denoms(a_num, a_den, b_num, b_den, limit)?;
+        let (negative, numerator) = if a_neg == b_neg {
+            (a_neg, left.add(&right, limit)?)
+        } else {
+            match left.compare(&right) {
+                Ordering::Equal => return Ok(Self::zero()),
+                Ordering::Less => {
+                    right.sub_assign(&left);
+                    (b_neg, right)
+                }
+                Ordering::Greater => {
+                    left.sub_assign(&right);
+                    (a_neg, left)
+                }
+            }
+        };
+        let (numerator, denominator) = Self::strip_pow2(numerator, denominator);
+        Ok(Self {
+            negative,
+            numerator,
+            denominator,
+        })
+    }
+
+    fn sub_rats(a: &ExactRat, b: &ExactRat, limit: usize) -> CarveResult<Self> {
+        Self::add_parts(
+            a.negative,
+            &a.numerator,
+            &a.denominator,
+            !b.negative,
+            &b.numerator,
+            &b.denominator,
+            limit,
+        )
+    }
+
+    fn sum_sign_parts(
+        a_neg: bool,
+        a_num: &ExactInt,
+        a_den: &Denom,
+        b_neg: bool,
+        b_num: &ExactInt,
+        b_den: &Denom,
+        limit: usize,
+    ) -> CarveResult<i8> {
+        let sa = if a_num.zero() {
+            0
+        } else if a_neg {
+            -1
+        } else {
+            1
+        };
+        let sb = if b_num.zero() {
+            0
+        } else if b_neg {
+            -1
+        } else {
+            1
+        };
+        if sa == 0 {
+            return Ok(sb);
+        }
+        if sb == 0 || sa == sb {
+            return Ok(sa);
+        }
+        let order = if a_den == b_den {
+            a_num.compare(b_num)
+        } else if let (Denom::Pow2(p), Denom::Pow2(q)) = (a_den, b_den) {
+            let widths = (a_num.bits() + q).cmp(&(b_num.bits() + p));
+            if widths != Ordering::Equal {
+                widths
+            } else {
+                a_num
+                    .shl(q.saturating_sub(*p), limit)?
+                    .compare(&b_num.shl(p.saturating_sub(*q), limit)?)
+            }
+        } else {
+            let (left, right) = match (a_den, b_den) {
+                (Denom::General(da), Denom::Pow2(q)) => {
+                    let shift = da.trailing_zeros().min(*q);
+                    let mut da_red = da.clone();
+                    da_red.shr_bits(shift);
+                    (a_num.shl(q - shift, limit)?, b_num.mul(&da_red, limit)?)
+                }
+                (Denom::Pow2(p), Denom::General(db)) => {
+                    let shift = db.trailing_zeros().min(*p);
+                    let mut db_red = db.clone();
+                    db_red.shr_bits(shift);
+                    (a_num.mul(&db_red, limit)?, b_num.shl(p - shift, limit)?)
+                }
+                _ => (b_den.scale(a_num, limit)?, a_den.scale(b_num, limit)?),
+            };
+            left.compare(&right)
+        };
+        Ok(match order {
+            Ordering::Equal => 0,
+            Ordering::Less => sb,
+            Ordering::Greater => sa,
+        })
+    }
+}
+
 // General is always positive, reduced and never a power of two.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Denom {
@@ -244,6 +555,108 @@ impl ExactRat {
             Ordering::Less => rhs.sign(),
             Ordering::Greater => self.sign(),
         })
+    }
+
+    pub(super) fn interval(&self, limit: usize) -> CarveResult<Interval> {
+        Ok(Interval::from_rounded(&self.round(limit)?))
+    }
+
+    // Exact sign of a*x + b*y + c without intermediate GCD reductions.
+    // Falls back to the reducing path only if unreduced intermediates exceed `limit`.
+    pub(super) fn linear2_sign(
+        a: &Self,
+        x: &Self,
+        b: &Self,
+        y: &Self,
+        c: &Self,
+        limit: usize,
+    ) -> CarveResult<i8> {
+        let fast = (|| -> CarveResult<i8> {
+            let t0 = RawRat::mul_rats(a, x, limit)?;
+            let t1 = RawRat::mul_rats(b, y, limit)?;
+            if c.sign() == 0 {
+                return RawRat::sum_sign_parts(
+                    t0.negative,
+                    &t0.numerator,
+                    &t0.denominator,
+                    t1.negative,
+                    &t1.numerator,
+                    &t1.denominator,
+                    limit,
+                );
+            }
+            let sum = RawRat::add_parts(
+                t0.negative,
+                &t0.numerator,
+                &t0.denominator,
+                t1.negative,
+                &t1.numerator,
+                &t1.denominator,
+                limit,
+            )?;
+            RawRat::sum_sign_parts(
+                sum.negative,
+                &sum.numerator,
+                &sum.denominator,
+                c.negative,
+                &c.numerator,
+                &c.denominator,
+                limit,
+            )
+        })();
+        match fast {
+            Err(CarveError::BudgetExceeded) => {
+                let t0 = a.mul(x, limit)?;
+                let t1 = b.mul(y, limit)?;
+                if c.sign() == 0 {
+                    t0.sum_sign(&t1, limit)
+                } else {
+                    t0.add(&t1, limit)?.sum_sign(c, limit)
+                }
+            }
+            other => other,
+        }
+    }
+
+    // Exact sign of (bx - ax)*(cz - az) - (bz - az)*(cx - ax) without intermediate GCDs.
+    pub(super) fn orient_sign(
+        a: &[Self; 2],
+        b: &[Self; 2],
+        c: &[Self; 2],
+        limit: usize,
+    ) -> CarveResult<i8> {
+        let fast = (|| -> CarveResult<i8> {
+            let dx = RawRat::sub_rats(&b[0], &a[0], limit)?;
+            let dz = RawRat::sub_rats(&b[1], &a[1], limit)?;
+            if dx.sign() == 0 && dz.sign() == 0 {
+                return Ok(0);
+            }
+            let ex = RawRat::sub_rats(&c[0], &a[0], limit)?;
+            let ez = RawRat::sub_rats(&c[1], &a[1], limit)?;
+            let lhs = RawRat::mul_raw(&dx, &ez, limit)?;
+            let rhs = RawRat::mul_raw(&dz, &ex, limit)?;
+            RawRat::sum_sign_parts(
+                lhs.negative,
+                &lhs.numerator,
+                &lhs.denominator,
+                !rhs.negative,
+                &rhs.numerator,
+                &rhs.denominator,
+                limit,
+            )
+        })();
+        match fast {
+            Err(CarveError::BudgetExceeded) => {
+                let dx = b[0].sub(&a[0], limit)?;
+                let dz = b[1].sub(&a[1], limit)?;
+                let ex = c[0].sub(&a[0], limit)?;
+                let ez = c[1].sub(&a[1], limit)?;
+                let lhs = dx.mul(&ez, limit)?;
+                let rhs = dz.mul(&ex, limit)?.negated();
+                lhs.sum_sign(&rhs, limit)
+            }
+            other => other,
+        }
     }
     pub(crate) fn add(&self, rhs: &Self, limit: usize) -> CarveResult<Self> {
         self.add_signed(rhs, false, limit)
@@ -491,5 +904,88 @@ mod tests {
         let wide = scale.mul(&scale, 3).unwrap();
         assert_eq!(wide.numerator.bits(), 129);
         assert_eq!(wide.div(&scale, 3).unwrap(), scale);
+    }
+
+    #[test]
+    fn zero_gcd_signs_and_intervals_match_exact_arithmetic() {
+        let limit = 16;
+        let samples = [
+            ExactRat::word(0, limit).unwrap(),
+            ExactRat::from_f64(0.35, limit).unwrap(),
+            ExactRat::from_f64(-0.9375, limit).unwrap(),
+            ExactRat::word(1, limit)
+                .unwrap()
+                .div(&ExactRat::word(3, limit).unwrap(), limit)
+                .unwrap(),
+            ExactRat::word(7, limit)
+                .unwrap()
+                .div(&ExactRat::word(11, limit).unwrap(), limit)
+                .unwrap()
+                .negated(),
+            ExactRat::from_f64(68., limit)
+                .unwrap()
+                .div(&ExactRat::word(19, limit).unwrap(), limit)
+                .unwrap(),
+        ];
+        for a in &samples {
+            for b in &samples {
+                for c in &samples {
+                    for x in &samples {
+                        for y in &samples {
+                            let expected = a
+                                .mul(x, limit)
+                                .unwrap()
+                                .add(&b.mul(y, limit).unwrap(), limit)
+                                .unwrap()
+                                .add(c, limit)
+                                .unwrap()
+                                .sign();
+                            assert_eq!(
+                                ExactRat::linear2_sign(a, x, b, y, c, limit).unwrap(),
+                                expected
+                            );
+                            let line_iv = [
+                                a.interval(limit).unwrap(),
+                                b.interval(limit).unwrap(),
+                                c.interval(limit).unwrap(),
+                            ];
+                            let pt_iv = [x.interval(limit).unwrap(), y.interval(limit).unwrap()];
+                            if let Some(filtered) = Interval::linear2_sign(line_iv, pt_iv) {
+                                assert_eq!(filtered, expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Check orient_sign across general denominators and tiny-limit fallback.
+        let pts: alloc::vec::Vec<[ExactRat; 2]> = samples
+            .iter()
+            .zip(samples.iter().rev())
+            .map(|(x, z)| [x.clone(), z.clone()])
+            .collect();
+        for a in &pts {
+            for b in &pts {
+                for c in &pts {
+                    let dx = b[0].sub(&a[0], limit).unwrap();
+                    let dz = b[1].sub(&a[1], limit).unwrap();
+                    let ex = c[0].sub(&a[0], limit).unwrap();
+                    let ez = c[1].sub(&a[1], limit).unwrap();
+                    let expected = dx
+                        .mul(&ez, limit)
+                        .unwrap()
+                        .sub(&dz.mul(&ex, limit).unwrap(), limit)
+                        .unwrap()
+                        .sign();
+                    assert_eq!(ExactRat::orient_sign(a, b, c, limit).unwrap(), expected);
+                    let iv = |p: &[ExactRat; 2]| {
+                        [p[0].interval(limit).unwrap(), p[1].interval(limit).unwrap()]
+                    };
+                    if let Some(filtered) = Interval::orient_sign(iv(a), iv(b), iv(c)) {
+                        assert_eq!(filtered, expected);
+                    }
+                }
+            }
+        }
     }
 }
