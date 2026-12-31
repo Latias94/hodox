@@ -308,3 +308,122 @@ fn partial_signed_chunks_exclude_unaddressable_columns() {
         }
     }
 }
+
+#[test]
+fn batch_matches_sequential_edits_and_restores_shared_pages() {
+    let mut grid = ChunkedGrid::new(STRICT, 3).unwrap();
+    let edge = c(i32::MAX, i32::MIN);
+    for cell in [ZERO, c(-1, 0), edge, c(4, 4)] {
+        grid.ensure_chunk(grid.cell_to_chunk_local(cell).0).unwrap();
+    }
+    grid.clear_dirty_chunks();
+    let before = grid.clone();
+    let snapshot = grid.capture_snapshot();
+    let mut sequential = grid.clone();
+    let value = |cost| CellData {
+        cost,
+        area_mask: 5,
+        ..CellData::default()
+    };
+    let edits = [
+        (ZERO, value(1)),
+        (c(1, 1), value(3)),
+        (edge, value(0)),
+        (c(-1, 0), value(u16::MAX)),
+        (ZERO, value(7)),
+        (c(2, 0), value(0)),
+    ];
+    for (cell, data) in edits {
+        sequential.set_cell(cell, data).unwrap();
+    }
+    grid.edit_batch(edits).unwrap();
+    assert_eq!(grid.digest(), sequential.digest());
+    assert_eq!(grid.dirty_chunks(), sequential.dirty_chunks());
+    assert_eq!(grid.revision(), sequential.revision());
+    assert_eq!(grid.cost_range_for_mask(1), Some((3, u16::MAX)));
+    assert_eq!(grid.cost_range_for_mask(2), Some((10, 10)));
+    for (key, page) in grid.resident_chunks() {
+        let expected = &sequential.resident_chunks()[key];
+        assert_eq!(page.revision(), expected.revision());
+        assert_eq!(page.cells(), expected.cells());
+        assert_eq!(page.static_clearance(), expected.static_clearance());
+        assert_eq!(page.non_default_costs(), expected.non_default_costs());
+        assert_eq!(
+            Arc::ptr_eq(page, &before.resident_chunks()[key]),
+            !grid.dirty_chunks().contains(key)
+        );
+    }
+    grid.restore_snapshot(&snapshot);
+    assert_eq!(grid.digest(), before.digest());
+    assert_eq!(grid.cost_range_for_mask(1), Some((10, 10)));
+    let missing = c(i32::MAX - 2, i32::MIN);
+    assert_eq!(
+        grid.edit_batch([(edge, value(1)), (missing, value(2))]),
+        Err(GridError::OutOfBounds)
+    );
+    grid.edit_batch([]).unwrap();
+    assert_eq!(grid.digest(), before.digest());
+    assert_eq!(grid.revision(), before.revision());
+    assert!(grid.dirty_chunks().is_empty());
+}
+
+#[test]
+fn mask_extrema_follow_replacements_evictions_and_duplicate_weights() {
+    let mut grid = ChunkedGrid::new(STRICT, 2).unwrap();
+    let mut seed = 42;
+    for _ in 0..180 {
+        let key = ChunkCoord::new((rng(&mut seed) % 11) as i32, 0);
+        let value = CellData {
+            cost: [0, 1, 10, 17, u16::MAX][(rng(&mut seed) % 5) as usize],
+            area_mask: rng(&mut seed),
+            ..CellData::default()
+        };
+        match rng(&mut seed) % 4 {
+            0 => {
+                grid.unmount_chunk(key);
+            }
+            1 if grid.is_chunk_resident(key) => {
+                grid.edit_batch([(c(key.x * 2, 0), value)]).unwrap();
+            }
+            _ => grid.fill_chunk(key, value).unwrap(),
+        }
+        for mask in (0..32).map(|i| 1 << i).chain([0, rng(&mut seed)]) {
+            let expected = grid
+                .resident_chunks()
+                .values()
+                .flat_map(|p| p.cells())
+                .filter(|v| v.is_passable(mask))
+                .map(|v| (v.cost, v.cost))
+                .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)));
+            assert_eq!(grid.cost_range_for_mask(mask), expected);
+        }
+    }
+}
+
+#[test]
+fn batch_rebuilds_clearance_across_a_full_size_page() {
+    let mut grid = ChunkedGrid::from_dimensions(STRICT, 64, 64, 64).unwrap();
+    grid.clear_dirty_chunks();
+    let mut reference = grid.clone();
+    let edits = (0..64).map(|i| {
+        (
+            c(i, i),
+            CellData {
+                blocked: true,
+                ..CellData::default()
+            },
+        )
+    });
+    for (cell, value) in edits.clone() {
+        reference.set_cell(cell, value).unwrap();
+    }
+    grid.edit_batch(edits).unwrap();
+    let key = ChunkCoord::default();
+    assert_eq!(grid.digest(), reference.digest());
+    assert_eq!(grid.revision(), reference.revision());
+    assert_eq!(grid.dirty_chunks(), reference.dirty_chunks());
+    assert_eq!(
+        grid.resident_chunks()[&key].static_clearance(),
+        reference.resident_chunks()[&key].static_clearance()
+    );
+}

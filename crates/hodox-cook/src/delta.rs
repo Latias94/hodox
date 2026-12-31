@@ -4,6 +4,7 @@ use crate::{
     BinaryBudget, BinaryLimits, CookError,
     checkpoint::{validation::*, *},
     codec::*,
+    diff::merge,
 };
 use alloc::{
     boxed::Box,
@@ -121,18 +122,10 @@ fn changes<K: Copy + Ord, V: Clone + PartialEq>(
     a: &BTreeMap<K, V>,
     b: &BTreeMap<K, V>,
 ) -> Changes<K, V> {
-    let mut result = Changes::new();
-    for k in a.keys() {
-        if !b.contains_key(k) {
-            result.insert(*k, None);
-        }
-    }
-    for (k, v) in b {
-        if a.get(k) != Some(v) {
-            result.insert(*k, Some(v.clone()));
-        }
-    }
-    result
+    merge(a, b)
+        .filter(|(_, left, right)| left != right)
+        .map(|(&key, _, right)| (key, right.cloned()))
+        .collect()
 }
 // Share the ordered face walk with the diagnostic diff. Skipping equal
 // entries keeps storage proportional to the number of changed faces.
@@ -148,17 +141,7 @@ pub(crate) fn visit_area_changes(
             .iter()
             .flat_map(|(&key, group)| group.iter().map(move |&(face, area)| ((key, face), area)))
     }
-    let mut left = entries(base).peekable();
-    let mut right = entries(target).peekable();
-    while let Some(&(key, face)) = left
-        .peek()
-        .into_iter()
-        .chain(right.peek())
-        .map(|entry| &entry.0)
-        .min()
-    {
-        let a = left.next_if(|e| e.0 == (key, face)).map(|e| e.1);
-        let b = right.next_if(|e| e.0 == (key, face)).map(|e| e.1);
+    for ((key, face), a, b) in merge(entries(base), entries(target)) {
         if a != b {
             visit(key, face, a, b);
         }
@@ -167,6 +150,18 @@ pub(crate) fn visit_area_changes(
 fn patch_areas(root: &mut PortableCheckpoint, delta: &SparseDelta) -> Result<()> {
     // Never clear policy as a side effect of tile edits. Any missing tombstone
     // leaves a dangling product or a mismatched target digest.
+    // A single relabel can reuse the sorted face array without moving its tail.
+    if delta.area_overrides.len() == 1
+        && let Some((&(key, face), &Some(area))) = delta.area_overrides.first_key_value()
+        && let Some(group) = root.area_overrides.get_mut(&key)
+        && let Ok(i) = group.binary_search_by_key(&face, |entry| entry.0)
+    {
+        if group[i].1 == area {
+            return Err(CookError::NonCanonical);
+        }
+        group[i].1 = area;
+        return Ok(());
+    }
     let mut edits = delta.area_overrides.iter().peekable();
     while let Some(&(&(key, _), _)) = edits.peek() {
         let prior = root.area_overrides.remove(&key).unwrap_or_default();
@@ -208,17 +203,13 @@ pub fn compute_delta(base: &PortableCheckpoint, target: &PortableCheckpoint) -> 
         links: changes(&base.links, &target.links),
         obstacles: changes(&base.obstacles, &target.obstacles),
         face_masks: changes(&base.face_masks, &target.face_masks),
-        seam_masks: base
-            .seam_masks
-            .difference(&target.seam_masks)
-            .map(|&key| (key, false))
-            .chain(
-                target
-                    .seam_masks
-                    .difference(&base.seam_masks)
-                    .map(|&key| (key, true)),
-            )
-            .collect(),
+        seam_masks: merge(
+            base.seam_masks.iter().map(|k| (k, ())),
+            target.seam_masks.iter().map(|k| (k, ())),
+        )
+        .filter(|(_, a, b)| a != b)
+        .map(|(&key, _, b)| (key, b.is_some()))
+        .collect(),
         dirty_queue: changes(&base.dirty_queue, &target.dirty_queue),
         provisional: (base.provisional != target.provisional).then(|| target.provisional.clone()),
     }
@@ -257,37 +248,46 @@ fn patch<K: Copy + Ord, V: Clone + PartialEq>(
 }
 /// Validate both identities and all final references before returning any changes.
 pub fn apply_delta(base: &PortableCheckpoint, delta: &SparseDelta) -> Result<PortableCheckpoint> {
+    apply_delta_owned(base.clone(), delta)
+}
+
+/// Consume the base and patch its existing storage, verifying both digests and
+/// all references. On error the consumed checkpoint is dropped.
+pub fn apply_delta_owned(
+    mut base: PortableCheckpoint,
+    delta: &SparseDelta,
+) -> Result<PortableCheckpoint> {
     base.validate()?;
     if base.digest() != delta.base_digest {
         return Err(CookError::BaseDigestMismatch);
     }
     delta.validate(None)?;
-    let mut result = base.clone();
-    result.meta = delta.meta.apply(base.meta);
-    if MetadataDelta::between(base.meta, result.meta) != delta.meta {
+    let original = base.meta;
+    base.meta = delta.meta.apply(original);
+    if MetadataDelta::between(original, base.meta) != delta.meta {
         return Err(CookError::NonCanonical);
     }
-    patch(&mut result.islands, &delta.islands)?;
-    patch(&mut result.retired_islands, &delta.retired_islands)?;
-    patch_areas(&mut result, delta)?;
-    patch(&mut result.tiles, &delta.tiles)?;
-    patch(&mut result.seams, &delta.seams)?;
-    patch(&mut result.links, &delta.links)?;
-    patch(&mut result.obstacles, &delta.obstacles)?;
-    patch(&mut result.face_masks, &delta.face_masks)?;
-    patch_set(&mut result.seam_masks, &delta.seam_masks)?;
-    patch(&mut result.dirty_queue, &delta.dirty_queue)?;
+    patch(&mut base.islands, &delta.islands)?;
+    patch(&mut base.retired_islands, &delta.retired_islands)?;
+    patch_areas(&mut base, delta)?;
+    patch(&mut base.tiles, &delta.tiles)?;
+    patch(&mut base.seams, &delta.seams)?;
+    patch(&mut base.links, &delta.links)?;
+    patch(&mut base.obstacles, &delta.obstacles)?;
+    patch(&mut base.face_masks, &delta.face_masks)?;
+    patch_set(&mut base.seam_masks, &delta.seam_masks)?;
+    patch(&mut base.dirty_queue, &delta.dirty_queue)?;
     if let Some(candidate) = &delta.provisional {
-        if &result.provisional == candidate {
+        if &base.provisional == candidate {
             return Err(CookError::NonCanonical);
         }
-        result.provisional.clone_from(candidate);
+        base.provisional.clone_from(candidate);
     }
-    result.validate()?;
-    if result.digest() != delta.target_digest {
+    base.validate()?;
+    if base.digest() != delta.target_digest {
         return Err(CookError::TargetDigestMismatch);
     }
-    Ok(result)
+    Ok(base)
 }
 fn optional<T: Default + PartialEq + Wire>(f: &mut Sections<'_, '_>, tag: u8) -> Result<T> {
     if !f.has(tag) {
@@ -357,7 +357,9 @@ impl SparseDelta {
     /// Encode only nonempty edits, in directory order.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate(None)?;
-        let mut f = Frame::default();
+        Frame::encode(WireProtocol::Delta, |f| self.sections(f))
+    }
+    fn sections(&self, f: &mut Frame<'_>) {
         f.section(1, &(self.base_digest, self.target_digest));
         if self.meta != MetadataDelta::default() {
             f.section(2, &self.meta)
@@ -373,7 +375,6 @@ impl SparseDelta {
             f.section(12, candidate);
         }
         section!(13 => area_overrides);
-        Ok(f.finish(WireProtocol::Delta))
     }
     /// Decode with safe default limits.
     pub fn decode(bytes: &[u8]) -> Result<Self> {

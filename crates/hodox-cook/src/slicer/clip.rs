@@ -1,9 +1,42 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Vertex {
     pub(super) p: [f64; 3],
     pub(super) source: u64,
+}
+
+// A convex triangle clipped to a rectangle normally has at most seven vertices.
+// Keep a spill path so capacity is never a geometry or precision constraint.
+#[derive(Default)]
+pub(super) struct Polygon {
+    inline: [Vertex; 16],
+    len: usize,
+    spill: Vec<Vertex>,
+}
+impl Polygon {
+    fn clear(&mut self) {
+        self.len = 0;
+        self.spill.clear();
+    }
+    pub(super) fn push(&mut self, v: Vertex) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = v;
+        } else {
+            if self.len == self.inline.len() {
+                self.spill.extend_from_slice(&self.inline);
+            }
+            self.spill.push(v);
+        }
+        self.len += 1;
+    }
+    pub(super) fn vertices(&mut self) -> &mut [Vertex] {
+        if self.len <= self.inline.len() {
+            &mut self.inline[..self.len]
+        } else {
+            &mut self.spill
+        }
+    }
 }
 #[derive(Default)]
 pub(super) struct Cuts {
@@ -97,10 +130,12 @@ pub(super) fn strips<const D: usize>(
     vertices: &[[f64; D]],
     grid: TileGridSpec,
     cuts: &mut Cuts,
-    mut poly: Vec<Vertex>,
+    polygon: &mut Polygon,
     axis: usize,
-) -> Result<Vec<(i32, Vec<Vertex>)>> {
+    mut emit: impl FnMut(i32, &mut Polygon, &mut Cuts) -> Result<()>,
+) -> Result<()> {
     let k = axis * 2;
+    let poly = polygon.vertices();
     let min = poly.iter().map(|v| v.p[k]).fold(f64::INFINITY, f64::min);
     let max = poly
         .iter()
@@ -110,28 +145,36 @@ pub(super) fn strips<const D: usize>(
         return Err(CookError::InvalidGeometry);
     }
     let mut i = grid.locate(axis, min)?;
-    // Bound the temporary polygon lists before allocating even the first
-    // cut. Compare against actual grid planes, including on-plane maxima.
+    // Bound the work before the first cut. Compare against actual grid planes,
+    // including on-plane maxima.
     const MAX_SPAN: i64 = 1 << 16;
     const MAX_STRIPS: usize = 1 << 21;
     let available = MAX_SPAN.min((MAX_STRIPS - cuts.strips) as i64);
     if available == 0 || max > grid.plane(axis, i64::from(i) + available) {
         return Err(CookError::InvalidGeometry);
     }
-    let mut result = Vec::new();
+    // Stream completed strips directly to the next sweep or fan. Ping-pong
+    // the unconsumed remainder without copying the inline vertex arrays.
+    let mut left = Polygon::default();
+    let mut spare = Polygon::default();
+    let (mut input, mut right) = (polygon, &mut spare);
     loop {
+        // A nested sweep may have spent more of the shared strip budget.
+        if cuts.strips == MAX_STRIPS {
+            return Err(CookError::InvalidGeometry);
+        }
         cuts.strips += 1;
         let line = grid.plane(axis, i64::from(i) + 1);
         if !line.is_finite() || line <= grid.plane(axis, i64::from(i)) {
             return Err(CookError::InvalidGeometry);
         }
         if max <= line {
-            result.push((i, poly));
-            break;
+            return emit(i, input, cuts);
         }
         let next = i.checked_add(1).ok_or(CookError::InvalidGeometry)?;
-        let mut left = Vec::new();
-        let mut right = Vec::new();
+        left.clear();
+        right.clear();
+        let poly = input.vertices();
         for n in 0..poly.len() {
             let a = poly[n];
             let b = poly[(n + 1) % poly.len()];
@@ -152,16 +195,15 @@ pub(super) fn strips<const D: usize>(
         }
         // The plane is strictly inside the projected range, so convexity
         // guarantees two distinct exact endpoints, even at a vertex cut.
-        let mut endpoints = left.iter().filter(|v| v.p[k] == line);
+        let mut endpoints = left.vertices().iter().filter(|v| v.p[k] == line);
         match (endpoints.next(), endpoints.next(), endpoints.next()) {
             (Some(a), Some(b), None) if a.p[2 - k] != b.p[2 - k] => {}
             _ => return Err(CookError::InvalidGeometry),
         }
-        result.push((i, left));
-        poly = right;
+        emit(i, &mut left, cuts)?;
+        core::mem::swap(&mut input, &mut right);
         i = next;
     }
-    Ok(result)
 }
 
 // Before the second sweep, compare each rounded first-sweep intersection
@@ -192,4 +234,25 @@ fn verify_second_sweep<const D: usize>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spill_and_reuse_keep_perimeter_order() {
+        let mut poly = Polygon::default();
+        for n in [16, 18, 3, 40] {
+            poly.clear();
+            for source in 0..n {
+                poly.push(Vertex {
+                    source,
+                    ..Vertex::default()
+                });
+            }
+            assert_eq!(poly.spill.is_empty(), n <= 16);
+            assert!(poly.vertices().iter().map(|v| v.source).eq(0..n));
+        }
+    }
 }

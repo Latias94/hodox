@@ -1,3 +1,4 @@
+use crate::storage::ChunkWindow;
 use crate::{ChunkedGrid, GridCell, GridError, GridScratch, GridTopology, scratch::push};
 use alloc::vec::Vec;
 
@@ -41,24 +42,28 @@ pub struct FovOptions {
     pub hex_policy: HexEdgePolicy,
 }
 
-fn opaque(grid: &ChunkedGrid, c: GridCell) -> bool {
+fn opaque(grid: &ChunkWindow<'_>, c: GridCell) -> bool {
     grid.get_cell(c).is_none_or(|v| v.opaque)
 }
 
 struct Ray<'a> {
-    grid: &'a ChunkedGrid,
+    window: &'a ChunkWindow<'a>,
     start: GridCell,
     out: Option<&'a mut Vec<GridCell>>,
     blocker: Option<GridCell>,
 }
 
 impl<'a> Ray<'a> {
-    fn new(grid: &'a ChunkedGrid, start: GridCell, mut out: Option<&'a mut Vec<GridCell>>) -> Self {
+    fn new(
+        window: &'a ChunkWindow<'a>,
+        start: GridCell,
+        mut out: Option<&'a mut Vec<GridCell>>,
+    ) -> Self {
         if let Some(cells) = &mut out {
             cells.clear()
         }
         Self {
-            grid,
+            window,
             start,
             out,
             blocker: None,
@@ -69,7 +74,7 @@ impl<'a> Ray<'a> {
         if let Some(cells) = &mut self.out {
             push(cells, c)?
         }
-        if c != self.start && opaque(self.grid, c) {
+        if c != self.start && opaque(self.window, c) {
             self.blocker = Some(c);
             return Ok(false);
         }
@@ -77,7 +82,7 @@ impl<'a> Ray<'a> {
     }
 
     fn square(mut self, end: GridCell, mode: SquareLosMode) -> Result<Option<GridCell>, GridError> {
-        if self.grid.topology() == GridTopology::Hex {
+        if self.window.topology() == GridTopology::Hex {
             return Err(GridError::InvalidTopology);
         }
         let a = self.start;
@@ -124,7 +129,7 @@ impl<'a> Ray<'a> {
     }
 
     fn hex(mut self, end: GridCell, policy: HexEdgePolicy) -> Result<Option<GridCell>, GridError> {
-        if self.grid.topology() != GridTopology::Hex {
+        if self.window.topology() != GridTopology::Hex {
             return Err(GridError::InvalidTopology);
         }
         let a = self.start;
@@ -215,7 +220,7 @@ pub fn raycast_square_into(
     mode: SquareLosMode,
     out: &mut Vec<GridCell>,
 ) -> Result<Option<GridCell>, GridError> {
-    Ray::new(grid, a, Some(out)).square(b, mode)
+    Ray::new(&ChunkWindow::new(grid), a, Some(out)).square(b, mode)
 }
 
 /// Trace the exact axial segment into fixed storage, through its first blocker.
@@ -226,7 +231,7 @@ pub fn raycast_hex_into(
     policy: HexEdgePolicy,
     out: &mut Vec<GridCell>,
 ) -> Result<Option<GridCell>, GridError> {
-    Ray::new(grid, a, Some(out)).hex(b, policy)
+    Ray::new(&ChunkWindow::new(grid), a, Some(out)).hex(b, policy)
 }
 
 /// Square center line of sight. The first opaque target itself is visible.
@@ -236,7 +241,7 @@ pub fn has_line_of_sight_square(
     b: GridCell,
     mode: SquareLosMode,
 ) -> bool {
-    Ray::new(grid, a, None)
+    Ray::new(&ChunkWindow::new(grid), a, None)
         .square(b, mode)
         .is_ok_and(|hit| hit.is_none_or(|c| c == b))
 }
@@ -248,7 +253,7 @@ pub fn has_line_of_sight_hex(
     b: GridCell,
     policy: HexEdgePolicy,
 ) -> bool {
-    Ray::new(grid, a, None)
+    Ray::new(&ChunkWindow::new(grid), a, None)
         .hex(b, policy)
         .is_ok_and(|hit| hit.is_none_or(|c| c == b))
 }
@@ -317,7 +322,7 @@ fn in_radius(d: i64, c: i64, r: i64, metric: RadiusMetric) -> bool {
 // opaque, reverse the point-to-diamond test to preserve expansive walls and
 // reciprocity. The target cone spans less than one column at every earlier
 // depth, so at most two tiles can narrow it and it can never split.
-fn sees_wall(grid: &ChunkedGrid, eye: GridCell, wall: GridCell) -> bool {
+fn sees_wall(grid: &ChunkWindow<'_>, eye: GridCell, wall: GridCell) -> bool {
     let x = i64::from(eye.x);
     let y = i64::from(eye.y);
     let dx = i64::from(wall.x) - x;
@@ -377,7 +382,8 @@ pub fn compute_fov_square_into(
     if grid.topology() == GridTopology::Hex {
         return Err(GridError::InvalidTopology);
     }
-    if grid.get_cell(origin).is_none() {
+    let window = ChunkWindow::new(grid);
+    if window.get_cell(origin).is_none() {
         return Ok(());
     }
     push(out, origin)?;
@@ -385,14 +391,15 @@ pub fn compute_fov_square_into(
     if r == 0 {
         return Ok(());
     }
-    if opaque(grid, origin) {
+    if opaque(&window, origin) {
         let (x, y) = (i64::from(origin.x), i64::from(origin.y));
         for c in grid.resident_cells((x - r, y - r), (x + r, y + r)) {
             let dx = (i64::from(c.x) - x).abs();
             let dy = (i64::from(c.y) - y).abs();
             if c != origin
                 && in_radius(dx.max(dy), dx.min(dy), r, metric)
-                && (sees_wall(grid, c, origin) || (opaque(grid, c) && sees_wall(grid, origin, c)))
+                && (sees_wall(&window, c, origin)
+                    || (opaque(&window, c) && sees_wall(&window, origin, c)))
             {
                 push(out, c)?
             }
@@ -420,7 +427,7 @@ pub fn compute_fov_square_into(
                     _ => (-d, col),
                 };
                 let cell = GridCell::wide(i64::from(origin.x) + dx, i64::from(origin.y) + dy);
-                let data = cell.and_then(|c| grid.get_cell(c));
+                let data = cell.and_then(|c| window.get_cell(c));
                 let wall = data.is_none_or(|v| v.opaque);
                 if let Some(c) = cell
                     && data.is_some()
@@ -478,14 +485,17 @@ pub fn compute_fov_hex_into(
     if grid.topology() != GridTopology::Hex {
         return Err(GridError::InvalidTopology);
     }
-    if grid.get_cell(origin).is_none() {
+    let window = ChunkWindow::new(grid);
+    if window.get_cell(origin).is_none() {
         return Ok(());
     }
     let r = i64::from(radius);
     let (x, y) = (i64::from(origin.x), i64::from(origin.y));
     for c in grid.resident_cells((x - r, y - r), (x + r, y + r)) {
         if origin.hex_distance(c) <= u64::from(radius)
-            && has_line_of_sight_hex(grid, origin, c, policy)
+            && Ray::new(&window, origin, None)
+                .hex(c, policy)
+                .is_ok_and(|hit| hit.is_none_or(|p| p == c))
         {
             push(out, c)?
         }

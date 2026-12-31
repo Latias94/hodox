@@ -118,7 +118,7 @@ pub enum PortableFaceOrigins {
 }
 impl Wire for PortableFaceOrigins {
     const MIN_BYTES: usize = 1;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         match self {
             Self::Identity => 0u8.write(out),
             Self::Parents(p) => {
@@ -187,7 +187,7 @@ impl PortableReplacement {
 }
 impl Wire for PortableReplacement {
     const MIN_BYTES: usize = 1;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         self.kind().write(out);
         match self {
             Self::FullyBlocked => {}
@@ -249,7 +249,7 @@ impl PortableAnchor {
 }
 impl Wire for PortableAnchor {
     const MIN_BYTES: usize = 25;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         match self {
             Self::World(point) => {
                 0u8.write(out);
@@ -314,7 +314,7 @@ pub enum LinkBindingState {
 }
 impl Wire for LinkBindingState {
     const MIN_BYTES: usize = 1;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         out.push(match self {
             Self::Active => 0,
             Self::WaitingForDestination => 1,
@@ -348,7 +348,7 @@ pub struct PortableLinkBinding {
 }
 impl Wire for PortableLinkBinding {
     const MIN_BYTES: usize = PortableLinkDesc::MIN_BYTES + 1 + 16 + 2 + 96;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         self.desc.write(out);
         self.state.write(out);
         for faces in &self.incident_faces {
@@ -421,7 +421,7 @@ impl Default for PortableObstacleShape {
 }
 impl Wire for PortableObstacleShape {
     const MIN_BYTES: usize = 1 + 8 + 16;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         match self {
             Self::Aabb { min, max } => {
                 0u8.write(out);
@@ -502,7 +502,7 @@ record!(SeamBinding, tile_a: TileCoord, edge_a: (u32, u8), tile_b: TileCoord,
     edge_b: (u32, u8), seam: CanonicalSeam);
 impl Wire for AgentProfile {
     const MIN_BYTES: usize = 32;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         [
             self.radius(),
             self.height(),
@@ -518,7 +518,7 @@ impl Wire for AgentProfile {
 }
 impl Wire for WallClearanceConvention {
     const MIN_BYTES: usize = 1;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         (*self == Self::ErodedAgentCenter).write(out);
     }
     fn read(reader: &mut Reader<'_, '_>) -> Result<Self> {

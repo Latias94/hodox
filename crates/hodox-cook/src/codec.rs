@@ -12,34 +12,129 @@ use hodox::{
     filter::*,
     identity::*,
     math::is_canonical_finite_f64,
-    wire::{WireError, WireProtocol},
+    wire::{EnvelopeHeader, WireError, WireProtocol},
 };
 
 pub(crate) type Result<T> = core::result::Result<T, CookError>;
 
-#[derive(Default)]
-pub(crate) struct Frame {
-    directory: Vec<u8>,
-    body: Vec<u8>,
-}
-impl Frame {
-    pub fn section(&mut self, tag: u8, value: &impl Wire) {
-        let start = self.body.len();
-        value.write(&mut self.body);
-        self.directory.push(tag);
-        ((self.body.len() - start) as u64).write(&mut self.directory);
+pub(crate) trait EncodeSink {
+    fn put(&mut self, bytes: &[u8]);
+    fn push(&mut self, byte: u8) {
+        self.put(&[byte]);
     }
-    pub fn finish(self, protocol: WireProtocol) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let header = hodox::wire::EnvelopeHeader {
+}
+impl EncodeSink for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+struct ByteCount(u64);
+impl EncodeSink for ByteCount {
+    fn put(&mut self, bytes: &[u8]) {
+        self.0 += bytes.len() as u64;
+    }
+}
+
+// Coalesce small scalar writes on the stack. The hasher sees exactly the same
+// stream as the vector sink, including the header and section directory.
+struct HashWriter {
+    hash: blake3::Hasher,
+    buffer: [u8; 1024],
+    used: usize,
+}
+impl EncodeSink for HashWriter {
+    fn put(&mut self, bytes: &[u8]) {
+        if bytes.len() > self.buffer.len() - self.used {
+            self.hash.update(&self.buffer[..self.used]);
+            self.used = 0;
+            if bytes.len() >= self.buffer.len() {
+                self.hash.update(bytes);
+                return;
+            }
+        }
+        let end = self.used + bytes.len();
+        self.buffer[self.used..end].copy_from_slice(bytes);
+        self.used = end;
+    }
+}
+
+// The directory precedes every body. Measure with the same Wire implementation
+// used to emit the bytes. HODXDL has the most sections of the three schemas.
+#[derive(Default)]
+struct Layout {
+    entries: [[u8; 9]; 13],
+    count: usize,
+    body_len: u64,
+}
+impl Layout {
+    fn header(&self, protocol: WireProtocol) -> EnvelopeHeader {
+        EnvelopeHeader {
             protocol,
-            payload_len: 1 + self.directory.len() as u64 + self.body.len() as u64,
-        };
-        bytes.extend(header.encode());
-        bytes.push((self.directory.len() / 9) as u8);
-        bytes.extend(self.directory);
-        bytes.extend(self.body);
+            payload_len: 1 + 9 * self.count as u64 + self.body_len,
+        }
+    }
+    fn directory(&self, out: &mut impl EncodeSink) {
+        out.push(self.count as u8);
+        for entry in &self.entries[..self.count] {
+            out.put(entry);
+        }
+    }
+}
+
+enum Pass<'a> {
+    Measure(&'a mut Layout),
+    Encode(&'a mut Vec<u8>),
+    Hash(&'a mut HashWriter),
+}
+pub(crate) struct Frame<'a>(Pass<'a>);
+impl Frame<'_> {
+    pub fn section(&mut self, tag: u8, value: &impl Wire) {
+        match &mut self.0 {
+            Pass::Measure(layout) => {
+                let mut size = ByteCount(0);
+                value.write(&mut size);
+                let len = size.0;
+                let entry = &mut layout.entries[layout.count];
+                entry[0] = tag;
+                entry[1..].copy_from_slice(&len.to_le_bytes());
+                layout.body_len += len;
+                layout.count += 1;
+            }
+            Pass::Encode(bytes) => value.write(*bytes),
+            Pass::Hash(hash) => value.write(*hash),
+        }
+    }
+    pub fn encode(protocol: WireProtocol, sections: impl Fn(&mut Frame<'_>)) -> Result<Vec<u8>> {
+        let mut layout = Layout::default();
+        sections(&mut Frame(Pass::Measure(&mut layout)));
+        let header = layout.header(protocol);
+        let mut bytes = Vec::new();
         bytes
+            .try_reserve_exact(header.frame_len()?)
+            .map_err(|_| WireError::Overflow)?;
+        bytes.resize(EnvelopeHeader::LEN, 0);
+        layout.directory(&mut bytes);
+        sections(&mut Frame(Pass::Encode(&mut bytes)));
+        debug_assert_eq!(
+            bytes.len() - EnvelopeHeader::LEN,
+            header.payload_len as usize
+        );
+        bytes[..EnvelopeHeader::LEN].copy_from_slice(&header.encode());
+        Ok(bytes)
+    }
+    pub fn digest(protocol: WireProtocol, sections: impl Fn(&mut Frame<'_>)) -> [u8; 32] {
+        let mut layout = Layout::default();
+        sections(&mut Frame(Pass::Measure(&mut layout)));
+        let mut writer = HashWriter {
+            hash: blake3::Hasher::new(),
+            buffer: [0; 1024],
+            used: 0,
+        };
+        writer.put(&layout.header(protocol).encode());
+        layout.directory(&mut writer);
+        sections(&mut Frame(Pass::Hash(&mut writer)));
+        writer.hash.update(&writer.buffer[..writer.used]);
+        *writer.hash.finalize().as_bytes()
     }
 }
 
@@ -165,15 +260,15 @@ fn vector_bytes<T>(n: usize) -> Result<usize> {
 
 pub(crate) trait Wire: Sized {
     const MIN_BYTES: usize;
-    fn write(&self, out: &mut Vec<u8>);
+    fn write(&self, out: &mut impl EncodeSink);
     fn read(r: &mut Reader<'_, '_>) -> Result<Self>;
 }
 macro_rules! integer {
     ($($t:ty),*) => {$(
         impl Wire for $t {
             const MIN_BYTES: usize = size_of::<Self>();
-            fn write(&self, out: &mut Vec<u8>) {
-                out.extend(self.to_le_bytes());
+            fn write(&self, out: &mut impl EncodeSink) {
+                out.put(&self.to_le_bytes());
             }
             fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
                 let bytes = r.take(Self::MIN_BYTES)?.try_into().map_err(|_| WireError::Truncated)?;
@@ -185,7 +280,7 @@ macro_rules! integer {
 integer!(u8, u16, u32, i32, u64);
 impl<T: Wire> Wire for Box<T> {
     const MIN_BYTES: usize = T::MIN_BYTES;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         self.as_ref().write(out)
     }
     fn read(reader: &mut Reader<'_, '_>) -> Result<Self> {
@@ -195,7 +290,7 @@ impl<T: Wire> Wire for Box<T> {
 }
 impl<T: Wire + Ord> Wire for BTreeSet<T> {
     const MIN_BYTES: usize = 8;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         (self.len() as u64).write(out);
         for value in self {
             value.write(out);
@@ -216,7 +311,7 @@ impl<T: Wire + Ord> Wire for BTreeSet<T> {
 }
 impl Wire for f64 {
     const MIN_BYTES: usize = 8;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         self.to_bits().write(out)
     }
     fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
@@ -228,7 +323,7 @@ impl Wire for f64 {
 }
 impl Wire for bool {
     const MIN_BYTES: usize = 1;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         out.push(*self as u8)
     }
     fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
@@ -241,7 +336,7 @@ impl Wire for bool {
 }
 impl<T: Wire> Wire for Option<T> {
     const MIN_BYTES: usize = 1;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         self.is_some().write(out);
         if let Some(v) = self {
             v.write(out)
@@ -253,7 +348,7 @@ impl<T: Wire> Wire for Option<T> {
 }
 impl<A: Wire, B: Wire> Wire for (A, B) {
     const MIN_BYTES: usize = A::MIN_BYTES + B::MIN_BYTES;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         self.0.write(out);
         self.1.write(out)
     }
@@ -263,7 +358,7 @@ impl<A: Wire, B: Wire> Wire for (A, B) {
 }
 impl<T: Wire + Copy + Default, const N: usize> Wire for [T; N] {
     const MIN_BYTES: usize = N * T::MIN_BYTES;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         for v in self {
             v.write(out)
         }
@@ -278,7 +373,7 @@ impl<T: Wire + Copy + Default, const N: usize> Wire for [T; N] {
 }
 impl<T: Wire> Wire for Vec<T> {
     const MIN_BYTES: usize = 8;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         (self.len() as u64).write(out);
         for v in self {
             v.write(out)
@@ -302,7 +397,7 @@ pub(crate) fn read_vec<T: Wire>(r: &mut Reader<'_, '_>, limit: usize) -> Result<
 }
 impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
     const MIN_BYTES: usize = 8;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         (self.len() as u64).write(out);
         for (k, v) in self {
             k.write(out);
@@ -324,9 +419,9 @@ impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
 }
 impl Wire for String {
     const MIN_BYTES: usize = 8;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         (self.len() as u64).write(out);
-        out.extend_from_slice(self.as_bytes())
+        out.put(self.as_bytes())
     }
     fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
         let n = r.count::<u8>(vector_bytes::<u8>)?;
@@ -340,7 +435,7 @@ macro_rules! record {
     ($name:ty, $($field:ident : $t:ty),+ $(,)?) => {
         impl Wire for $name {
             const MIN_BYTES: usize = 0 $(+ <$t as Wire>::MIN_BYTES)+;
-            fn write(&self, out: &mut Vec<u8>) {
+            fn write(&self, out: &mut impl EncodeSink) {
                 $(self.$field.write(out);)+
             }
             fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
@@ -354,7 +449,7 @@ macro_rules! ids {
     ($($name:ident : $t:ty),* $(,)?) => {$(
         impl Wire for $name {
             const MIN_BYTES: usize = <$t as Wire>::MIN_BYTES;
-            fn write(&self, out: &mut Vec<u8>) {
+            fn write(&self, out: &mut impl EncodeSink) {
                 self.0.write(out)
             }
             fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
@@ -388,7 +483,7 @@ record!(
 );
 impl Wire for TileCoord {
     const MIN_BYTES: usize = 8;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         (self.0, self.1).write(out)
     }
     fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
@@ -397,7 +492,7 @@ impl Wire for TileCoord {
 }
 impl Wire for NavAreaId {
     const MIN_BYTES: usize = 1;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         out.push(self.index() as u8)
     }
     fn read(r: &mut Reader<'_, '_>) -> Result<Self> {
@@ -406,7 +501,7 @@ impl Wire for NavAreaId {
 }
 impl Wire for OffMeshLinkPolicy {
     const MIN_BYTES: usize = 1;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         out.push(*self as u8)
     }
     fn read(r: &mut Reader<'_, '_>) -> Result<Self> {

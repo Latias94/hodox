@@ -268,3 +268,62 @@ fn invalid_footprint_clears_reused_paths() {
         }
     }
 }
+
+#[test]
+fn square_side_cache_preserves_hook_order_and_scan_budget() {
+    #[derive(Default)]
+    struct Log(core::cell::RefCell<Vec<GridCell>>);
+    impl GridRule for Log {
+        fn access(&self, _: &ChunkedGrid, cell: GridCell) -> CellAccess {
+            self.0.borrow_mut().push(cell);
+            CellAccess::Passable
+        }
+    }
+    let grid = ChunkedGrid::from_dimensions(STRICT, 3, 3, 1).unwrap();
+    let mut scratch = GridScratch::with_capacity(9);
+    let rule = Log::default();
+    let opts = SearchOptions {
+        max_scans: 5,
+        ..Default::default()
+    };
+    let start = c(1, 1);
+    let goal = c(2, 0);
+    assert_eq!(
+        grid.find_path_astar(start, goal, &rule, opts, &mut scratch),
+        Err(GridError::InvalidBudget)
+    );
+    assert_eq!(
+        *rule.0.borrow(),
+        [
+            start,
+            goal,
+            start,
+            c(1, 0),
+            c(2, 1),
+            c(1, 2),
+            c(0, 1),
+            goal,
+            c(1, 0),
+            c(2, 1)
+        ]
+    );
+    rule.0.borrow_mut().clear();
+    assert!(matches!(
+        compute_reachable(&grid, start, 100, &rule, opts, &mut scratch),
+        Err(GridError::InvalidBudget)
+    ));
+    assert_eq!(
+        *rule.0.borrow(),
+        [
+            start,
+            start,
+            c(1, 0),
+            c(2, 1),
+            c(1, 2),
+            c(0, 1),
+            c(1, 0),
+            c(2, 1),
+            goal
+        ]
+    );
+}

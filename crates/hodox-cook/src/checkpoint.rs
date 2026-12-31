@@ -36,7 +36,7 @@ pub enum ProductBinding {
 }
 impl Wire for ProductBinding {
     const MIN_BYTES: usize = 1 + TileGridSpec::MIN_BYTES;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         match self {
             Self::Empty { grid } => {
                 0u8.write(out);
@@ -164,8 +164,7 @@ impl PortableCheckpoint {
         });
         order
     }
-    fn bytes(&self) -> Vec<u8> {
-        let mut frame = Frame::default();
+    fn sections(&self, frame: &mut Frame<'_>) {
         frame.section(1, &self.meta);
         frame.section(2, &self.islands);
         frame.section(3, &self.retired_islands);
@@ -178,16 +177,15 @@ impl PortableCheckpoint {
         frame.section(10, &self.dirty_queue);
         frame.section(11, &self.provisional);
         frame.section(12, &self.area_overrides);
-        frame.finish(WireProtocol::Checkpoint)
     }
-    /// BLAKE3 of the canonical HODXCP frame for a validated state.
+    /// BLAKE3 of the canonical HODXCP frame for a validated state, without heap allocation.
     pub fn digest(&self) -> [u8; 32] {
-        *blake3::hash(&self.bytes()).as_bytes()
+        Frame::digest(WireProtocol::Checkpoint, |frame| self.sections(frame))
     }
     /// Validate and encode a single canonical frame.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        Ok(self.bytes())
+        Frame::encode(WireProtocol::Checkpoint, |frame| self.sections(frame))
     }
     /// Decode with safe default limits.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -221,7 +219,7 @@ impl PortableCheckpoint {
 }
 impl Wire for PortableCheckpoint {
     const MIN_BYTES: usize = WorldMetadata::MIN_BYTES + 10 * 8 + 1;
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl EncodeSink) {
         self.meta.write(out);
         self.islands.write(out);
         self.retired_islands.write(out);
