@@ -33,11 +33,11 @@ import GateA from '../../components/GateA.astro';
 
 ## Measured on Apple Silicon · v0.4.0
 
-In the two-wall doorway, one `solve_orca_agent` decision with 32 supplied peers took **1.292 µs** at p50. The full 33-agent batch took **38.750 µs** and returned the same bits for that agent. [See all 36 workloads and sampling conditions](./benchmarks/benchmarks/).
+In the two-wall doorway, one `solve_orca_agent` decision with 32 supplied peers took **1.333 µs** at p50. The full 33-agent batch took **38.625 µs** and returned the same bits for that agent. [See all 36 workloads and sampling conditions](./benchmarks/benchmarks/).
 
 ## Gate A · Five replay scenarios
 
-macOS ARM64 NEON, WASI Scalar4 and WASI Wasm128 matched bit for bit. Windows x86_64 SSE2 and AVX2 are pending coordinator verification.
+All five targets matched bit for bit in `v0.4.0` across macOS ARM64 NEON, Windows x86_64 SSE2 and AVX2, WASI Scalar4 and WASI Wasm128.
 
 <GateA />
 

@@ -6,7 +6,7 @@ import GateA from '../../../components/GateA.astro';
 
 ## Gate A execution evidence
 
-**v0.4.0 · 2026-12-31.** `parity_runner` combines five scenarios under `DeterministicFpGuard` in the `hodox.gate-a.v3` domain. The macOS ARM64 NEON, WASI Scalar4 and WASI Wasm128 runs reproduce the v3 digest. Windows x86_64 SSE2 and AVX2 await coordinator verification.
+**v0.4.0 · 2026-12-31.** `parity_runner` combines five scenarios under `DeterministicFpGuard` in the `hodox.gate-a.v3` domain. All five targets (macOS ARM64 NEON, Windows x86_64 SSE2 and AVX2, WASI Scalar4 and WASI Wasm128) reproduce the frozen v3 digest bit for bit.
 
 <GateA />
 
@@ -22,7 +22,7 @@ cargo run --release --locked -p hodox-oracle --bin parity_runner
 
 | v0.4.0 suite · macOS ARM64 | Verified result |
 | --- | --- |
-| Workspace nextest | **539/539** |
+| Workspace nextest | **541/541** (macOS ARM64 and Windows x86_64) |
 | Grid and cook without default features | **32/32** grid and **58/58** cook |
 | Fuzz tests | **15/15** with 5,120+ inputs across 5 drivers |
 | Sandbox tests | **7/7** |

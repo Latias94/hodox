@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Tier 1 carving passes untouched faces through directly. Nearest-surface queries prune distant bounds, and tile edits use indexed seam lookups.
+- Tier 1 carving passes untouched faces through directly, filters exact predicates with conservative intervals, evaluates line and orientation signs without intermediate GCDs, and accelerates multi-limb division and GCD with Knuth and Lehmer algorithms. Nearest-surface queries prune distant bounds, and tile edits use indexed seam lookups.
 - ORCA batches reuse speed estimates and constraint prefixes. Grid searches cache terrain lookups, and HODX encoders write measured headers directly.
 - The release benchmark suite now covers 36 workloads, including sparse carving, wide projections, prepared avoidance, grid searches and edits, and owned delta application.
 - `HODXBN v1`, `HODXCP v2`, `HODXDL v2` and the Gate A v3 digest remain unchanged.
