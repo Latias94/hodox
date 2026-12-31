@@ -351,7 +351,16 @@ fn splice_reverses_one_or_many_crossings_atomically_and_rebinds() {
             CorridorMoveOutcome::Valid
         );
         assert_eq!(route.len(), 1);
-        assert_eq!(route.visits[0].entry, from.point.xyz());
+        assert_eq!(route.remaining()[0].entry, from.point.xyz());
+        assert_eq!(route.first_surface(), Some(from.key));
+        assert_eq!(route.last_surface(), Some(from.key));
+        assert_eq!(route.layer(), Some(from.key.sheet));
+        assert_eq!(route.remaining_len(), 1);
+        assert_eq!(route.local_goal(), route.export_state().goal);
+        assert_eq!(
+            PathCorridor::rebind(&route.export_state(), &view, filter()).unwrap(),
+            route
+        );
     }
 }
 
@@ -939,3 +948,47 @@ fn bounds_stream_custom_faces_in_order_across_multiple_batches() {
 
 #[cfg(feature = "3d")]
 mod spatial_regressions;
+
+#[cfg(feature = "2d")]
+#[test]
+fn nearest_across_pages_keeps_distance_cost_and_surface_ties() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut world = NavWorld2d::new();
+    let mut tx = world.begin_transaction();
+    for i in 0..80 {
+        let x = if i == 0 {
+            -5.
+        } else if i == 79 {
+            1.
+        } else {
+            i as f64 * 10.
+        };
+        tx.mount_tile(TileCoord(i, 0), room(x));
+    }
+    world.commit(tx).unwrap();
+    let mut tx = world.begin_transaction();
+    tx.set_face_area(
+        BaseFaceRef {
+            product: TileProductKey {
+                coord: TileCoord(79, 0),
+                ..Default::default()
+            },
+            face: 1,
+        },
+        other(),
+    );
+    world.commit(tx).unwrap();
+    let view = world.view();
+    for (cost, expected) in [(1., 0), (0.5, 79)] {
+        let hit = view
+            .query()
+            .nearest_surface(
+                DVec2::new(0., 2.),
+                DVec2::splat(1000.),
+                filter().with_area_cost(other(), cost).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(hit.distance_squared, 1.);
+        assert_eq!(hit.key.tile, TileCoord(expected, 0));
+    }
+}

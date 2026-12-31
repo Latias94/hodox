@@ -67,7 +67,7 @@ impl Parent {
     pub(super) fn incident(&self, point: &Point, limit: usize) -> CarveResult<u8> {
         let mut mask = 0;
         for (side, line) in self.edges.iter().enumerate() {
-            if line.at(point, limit)?.sign() == 0 {
+            if line.side_sign(point, limit)? == 0 {
                 mask |= 1 << side;
             }
         }
@@ -178,9 +178,12 @@ impl<V: SurfacePoint> Solid<V> {
             ]),
         ])
     }
-    fn blocker(&self, height: &Line, limit: usize) -> CarveResult<Blocker> {
+    fn blocker(&self, parent: &Parent, limit: usize) -> CarveResult<Blocker> {
         let mut lines = self.sides.clone();
-        lines.extend(self.slab(height, limit)?);
+        // contact() already tested the inclusive vertical range.
+        if !flat(parent.xyz) {
+            lines.extend(self.slab(&parent.height, limit)?);
+        }
         Ok(Blocker { lines })
     }
 }
@@ -194,16 +197,49 @@ pub(crate) fn shape_intrudes<V: SurfacePoint>(
     let solid = Solid::new(o.clone(), tile.profile(), limit)?;
     solid_intrudes(tile, &solid, limit)
 }
+fn flat([a, b, c]: [DVec3; 3]) -> bool {
+    a.y == b.y && a.y == c.y
+}
+
+// Directed coefficient bounds plus outward rounding after every operation
+// give a conservative upper bound even with cancellation or subnormals.
+fn separated(support: &[super::rational::Rounded; 3], vertices: [DVec3; 3]) -> bool {
+    let [x, z, c] = support;
+    let upper =
+        |a: &super::rational::Rounded, v: f64| ((if v < 0. { a.down } else { a.up }) * v).next_up();
+    vertices
+        .iter()
+        .all(|p| (upper(x, p.x) + upper(z, p.z)).next_up() + c.up < 0.)
+}
 fn solid_intrudes<V: SurfacePoint>(
     tile: &NavTile<V>,
     solid: &Solid<V>,
     limit: usize,
 ) -> CarveResult<bool> {
+    let supports: Vec<_> = solid
+        .sides
+        .iter()
+        .filter_map(|line| {
+            let [a, b, c] = &line.0;
+            Some([
+                a.round(limit).ok()?,
+                b.round(limit).ok()?,
+                c.round(limit).ok()?,
+            ])
+        })
+        .collect();
     let mut blocked = Ok(false);
     tile.visit_candidates(V::from_xyz(solid.lo), V::from_xyz(solid.hi), |i| {
         if blocked == Ok(false) {
             blocked = (|| {
-                let parent = Parent::new(tile.points(i).map(V::xyz), limit)?;
+                let xyz = tile.points(i).map(V::xyz);
+                if !solid.contact(xyz) || supports.iter().any(|s| separated(s, xyz)) {
+                    return Ok(false);
+                }
+                let parent = Parent::new(xyz, limit)?;
+                if flat(xyz) {
+                    return planar::intersects(&parent.points, &solid.sides, limit);
+                }
                 let slab = solid.slab(&parent.height, limit)?;
                 planar::intersects(&parent.points, solid.sides.iter().chain(&slab), limit)
             })();
@@ -226,7 +262,7 @@ impl Blocker {
     ) -> CarveResult<()> {
         let before = output.len();
         for line in &self.lines {
-            match line.at(point, limit)?.sign() {
+            match line.side_sign(point, limit)? {
                 -1 => {
                     output.truncate(before);
                     break;
@@ -243,6 +279,17 @@ struct Footprint<'a> {
     bounds: [DVec2; 2],
     polygon: &'a CarvePolygon2d,
     blocker: Blocker,
+}
+
+impl Footprint<'_> {
+    fn candidates<V: SurfacePoint>(&self, tile: &NavTile<V>, visit: impl FnMut(u32)) {
+        let [lo, hi] = self.bounds;
+        tile.visit_candidates(
+            V::from_xyz(DVec3::new(lo.x, f64::NEG_INFINITY, lo.y)),
+            V::from_xyz(DVec3::new(hi.x, f64::INFINITY, hi.y)),
+            visit,
+        );
+    }
 }
 
 pub(super) struct Scene<'a, V> {
@@ -297,6 +344,23 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
         Ok(Self { solids, footprints })
     }
 
+    pub(super) fn contact(&self, points: [V; 3]) -> bool {
+        self.solids.iter().any(|s| s.contact(points.map(V::xyz)))
+            || self
+                .footprints
+                .iter()
+                .any(|p| planar::box_contact(planar::bounds(&points.map(V::plane)), p.bounds))
+    }
+
+    pub(super) fn candidates(&self, tile: &NavTile<V>, mut visit: impl FnMut(u32)) {
+        for solid in &self.solids {
+            tile.visit_candidates(V::from_xyz(solid.lo), V::from_xyz(solid.hi), &mut visit);
+        }
+        for footprint in &self.footprints {
+            footprint.candidates(tile, &mut visit);
+        }
+    }
+
     pub(super) fn active_on(&self, tile: &NavTile<V>) -> bool {
         !self.footprints.is_empty()
             || self
@@ -309,7 +373,7 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
         let mut blockers = Vec::new();
         for bounds in &self.solids {
             if bounds.contact(parent.xyz) {
-                blockers.push(bounds.blocker(&parent.height, limit)?);
+                blockers.push(bounds.blocker(parent, limit)?);
             }
         }
         let projected = planar::bounds(&parent.xyz.map(plane));
@@ -330,13 +394,15 @@ impl<'a, V: SurfacePoint> Scene<'a, V> {
             return Err(CarveError::PrecisionLoss);
         }
         for footprint in &self.footprints {
-            for face in 0..tile.triangles().len() as u32 {
-                let points = tile.points(face).map(V::plane);
-                if planar::box_contact(planar::bounds(&points), footprint.bounds)
-                    && planar::positive_overlap(points, footprint.polygon.vertices())
-                {
-                    return Err(CarveError::PrecisionLoss);
-                }
+            let mut blocked = false;
+            footprint.candidates(tile, |face| {
+                blocked |= planar::positive_overlap(
+                    tile.points(face).map(V::plane),
+                    footprint.polygon.vertices(),
+                );
+            });
+            if blocked {
+                return Err(CarveError::PrecisionLoss);
             }
         }
         Ok(())
@@ -350,6 +416,43 @@ mod tests {
     use crate::d2::prelude::*;
     use core::cell::Cell;
     std::thread_local! {pub(super) static BUILDS: Cell<usize> = const { Cell::new(0) };}
+
+    #[test]
+    fn only_current_step_can_reuse_validation() {
+        let _guard = DeterministicFpGuard::enter();
+        let mut world = NavWorld2d::new();
+        let mut tx = world.begin_transaction();
+        for x in 0..2 {
+            tx.mount_tile(
+                TileCoord(x, 0),
+                NavTile2d::from_triangles(
+                    [DVec2::ZERO, DVec2::X, DVec2::ONE, DVec2::Y].map(|v| v * 8.),
+                    [[0, 1, 2], [0, 2, 3]],
+                    AgentProfile::humanoid_default(),
+                    WallClearanceConvention::SolidBoundary,
+                )
+                .unwrap(),
+            );
+        }
+        tx.upsert_obstacle(
+            ObstacleId(7),
+            DynamicObstacle2d::obb(DVec2::splat(4.), DVec2::splat(0.5), 0.),
+        );
+        world.commit(tx).unwrap();
+        let pending = world.capture();
+        for (steps, expected) in [([2, 0], 2), ([1, 1], 3)] {
+            world.restore(&pending);
+            BUILDS.with(|c| c.set(0));
+            for n in steps {
+                let report = world
+                    .step_tier1_carving(n, crate::CarveBudget::default())
+                    .unwrap();
+                assert!(report.deferred.is_empty());
+            }
+            assert_eq!(world.view().dirty_tile_count(), 0);
+            BUILDS.with(|c| assert_eq!(c.get(), expected));
+        }
+    }
 
     #[test]
     fn scene_reuses_supports_for_every_candidate_face() {

@@ -114,7 +114,7 @@ pub struct NavTransaction<V> {
     tick: u64,
     variants: BTreeMap<TileKey, TileVariantId>,
     obstacles: BTreeMap<ObstacleId, Option<DynamicObstacle<V>>>,
-    pub(super) completion: Option<(CoupledGroupId, TileKey, TileReplacement<V>)>,
+    pub(super) completion: Option<rebuild::Completion<V>>,
     tiles: BTreeMap<TileKey, TileEdit<V>>,
     seams: BTreeMap<SeamKey, SeamBinding>,
     removed_seams: BTreeSet<SeamKey>,
@@ -437,8 +437,8 @@ impl<V: SurfacePoint> NavWorld<V> {
             }
         }
         let completing = tx.completion.is_some();
-        if let Some((group, key, tile)) = tx.completion {
-            next.publish_group(group, key, tile, &mut tiles)?;
+        if let Some(completion) = tx.completion {
+            next.publish_group(completion, &mut tiles)?;
         }
         for id in tx.removed_seams {
             next.seams.remove(&id);
@@ -452,6 +452,7 @@ impl<V: SurfacePoint> NavWorld<V> {
         let edited = !tx.obstacles.is_empty();
         let seams_changed = next.seams != old.seams;
         if seams_changed {
+            next.index_seams();
             next.refresh_seam_products(old, &mut tiles)?;
         }
         if !completing {
@@ -463,7 +464,10 @@ impl<V: SurfacePoint> NavWorld<V> {
                 &mut masked,
             )?;
         }
-        if !tiles.is_empty() && old.seams.is_empty() && next.seams.is_empty() {
+        if completing {
+            next.publish_borders(old, &tiles, &mut masked)
+                .map_err(TransactionError::Surface)?;
+        } else if !tiles.is_empty() && old.seams.is_empty() && next.seams.is_empty() {
             // With no borders to validate, only the slot limit and walk bound change.
             if next.tiles.len() > u32::MAX as usize {
                 return Err(TransactionError::Surface(SurfaceError::InvalidCount));
@@ -480,7 +484,7 @@ impl<V: SurfacePoint> NavWorld<V> {
             next.validate_borders(old, &tiles)
                 .map_err(TransactionError::Surface)?;
         }
-        if !tiles.is_empty() || seams_changed || !masked.is_empty() {
+        if !completing && (!tiles.is_empty() || seams_changed || !masked.is_empty()) {
             next.refresh_openings(old, &mut masked);
         }
         for &key in &tiles {

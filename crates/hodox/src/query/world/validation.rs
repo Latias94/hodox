@@ -135,10 +135,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         origins: &ReplacementFaceOrigins,
     ) -> Result<(), SurfaceError> {
         let base = self.mounted[&key].selected();
-        for (&(owner, _), b) in self.seams.iter() {
-            if owner != key.0 {
-                continue;
-            }
+        for b in self.bindings(key) {
             let edge = if b.tile_a == key.1 {
                 b.edge_a
             } else if b.tile_b == key.1 {
@@ -387,6 +384,57 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
         Ok(())
     }
+    // Completing a group changes no source bindings. Only incident pairs can
+    // change, including previously closed seams with no visible fragments.
+    pub(super) fn publish_borders(
+        &mut self,
+        old: &Self,
+        tiles: &BTreeSet<TileKey>,
+        changed: &mut BTreeSet<TileKey>,
+    ) -> Result<(), SurfaceError> {
+        let mut ids = BTreeSet::new();
+        for &key in tiles {
+            self.face_count -= old.tiles[&key].triangles().len();
+            self.face_count += self.tiles[&key].triangles().len();
+            ids.extend(self.bindings(key).map(|b| (key.0, b.seam.border)));
+            for (&edge, b) in old
+                .borders
+                .range((key, (0, 0))..=(key, (u32::MAX, u8::MAX)))
+            {
+                self.borders.remove(&edge);
+                self.borders.remove(&b.other);
+                if b.masked {
+                    self.seam_masks.remove(&(b.id, b.part));
+                }
+            }
+        }
+        for id in ids {
+            let b = &self.seams[&id];
+            let mut spans = Vec::new();
+            for (key, mut r) in self.bind_segments(id, b)? {
+                // The peer may still be masked by an independent group.
+                r.masked = self.seam_masked(key, &r);
+                if !r.reverse {
+                    if r.masked {
+                        self.seam_masks.insert((id, r.part), ());
+                        changed.extend([key.0, r.other.0]);
+                    } else {
+                        Self::extend_spans(&mut spans, &r);
+                    }
+                }
+                if self.borders.insert(key, r).is_some() {
+                    return Err(SurfaceError::DuplicateSeam);
+                }
+            }
+            spans.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+            if self.openings.get(&id).map(Arc::as_ref) != Some(spans.as_slice()) {
+                self.openings.insert(id, spans.into());
+                changed.extend([(id.0, b.tile_a), (id.0, b.tile_b)]);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_borders(
         &mut self,
         old: &Self,
@@ -447,6 +495,14 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         };
         group(&key.0).is_some_and(|g| group(&other.0) == Some(g))
     }
+    fn extend_spans(spans: &mut Vec<[f64; 2]>, r: &BorderRef) {
+        let [u, v] = r.span;
+        spans.extend(
+            r.intervals
+                .iter()
+                .map(|s| s.map(|t| if t == 1. { v } else { u + t * (v - u) })),
+        );
+    }
     // Keep public intervals in the source parameterization. Search and rays
     // consume the same spans in the corresponding child edge's domain.
     pub(super) fn refresh_openings(&mut self, old: &Self, changed: &mut BTreeSet<TileKey>) {
@@ -469,12 +525,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             if masked {
                 continue;
             }
-            let [u, v] = r.span;
-            spans.entry(r.id).or_default().extend(
-                r.intervals
-                    .iter()
-                    .map(|s| s.map(|t| if t == 1. { v } else { u + t * (v - u) })),
-            );
+            Self::extend_spans(spans.entry(r.id).or_default(), r);
         }
         for (id, b) in old.seams.iter() {
             if self.seams.get(id) != Some(b) {

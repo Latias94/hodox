@@ -72,7 +72,7 @@ impl<V: SurfacePoint> NavView<V> {
     }
     /// Number of independent publication groups.
     pub fn dirty_group_count(&self) -> usize {
-        self.root.dirty_group_count
+        self.root.groups.len()
     }
     /// Earliest retained enqueue tick among pending tiles.
     pub fn oldest_dirty_tick(&self) -> Option<u64> {

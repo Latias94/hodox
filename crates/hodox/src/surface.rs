@@ -280,13 +280,31 @@ impl<V: SurfacePoint> NavTile<V> {
         profile: AgentProfile,
         clearance: WallClearanceConvention,
     ) -> Result<Self, SurfaceError> {
-        let mut vertices = vertices.into();
+        Self::new_with_surfaces(
+            vertices.into(),
+            triangles.into(),
+            areas.into(),
+            costs,
+            profile,
+            clearance,
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_surfaces(
+        mut vertices: Vec<V>,
+        mut triangles: Vec<[u32; 3]>,
+        areas: Vec<NavAreaId>,
+        costs: [f64; AREA_COUNT],
+        profile: AgentProfile,
+        clearance: WallClearanceConvention,
+        surfaces: Option<(Vec<SurfaceSheetId>, Vec<LogicalFaceId>)>,
+    ) -> Result<Self, SurfaceError> {
         for v in &mut vertices {
             *v = canonical_point(*v);
         }
         let costs = costs.map(canonicalize_f64);
-        let mut triangles = triangles.into();
-        let areas = areas.into();
+
         if triangles.is_empty()
             || triangles.len() > u32::MAX as usize / 3
             || vertices.len() > u32::MAX as usize
@@ -344,13 +362,20 @@ impl<V: SurfacePoint> NavTile<V> {
             boxes.push(bounds);
         }
         let opposite = adjacency(&triangles)?;
-        Ok(Self {
+        let custom = surfaces.is_some();
+        let (sheets, faces) = surfaces.unwrap_or_else(|| {
+            (
+                components(&opposite),
+                (0..triangles.len() as u64).map(LogicalFaceId).collect(),
+            )
+        });
+        let tile = Self {
             vertices,
-            faces: (0..triangles.len() as u64).map(LogicalFaceId).collect(),
+            faces,
             indices: BTreeMap::new(),
             normals,
             triangles,
-            sheets: components(&opposite),
+            sheets,
             opposite,
             areas,
             costs,
@@ -361,7 +386,12 @@ impl<V: SurfacePoint> NavTile<V> {
             edge_clearance: BTreeMap::new(),
             epoch: TileEpoch(0),
             bvh: Bvh::build(&boxes),
-        })
+        };
+        if custom {
+            tile.index_surfaces()
+        } else {
+            Ok(tile)
+        }
     }
     /// Supply source identities in physical triangle order. Omitted arrays retain
     /// the computed component numbers or face indices. Keys are unique per sheet.
@@ -376,6 +406,9 @@ impl<V: SurfacePoint> NavTile<V> {
         if let Some(ids) = faces {
             self.faces = ids;
         }
+        self.index_surfaces()
+    }
+    fn index_surfaces(mut self) -> Result<Self, SurfaceError> {
         if self.sheets.len() != self.triangles.len() || self.faces.len() != self.triangles.len() {
             return Err(SurfaceError::InvalidSurfaceIds);
         }
@@ -536,6 +569,17 @@ impl<V: SurfacePoint> NavTile<V> {
     pub fn visit_candidates(&self, min: V, max: V, visitor: impl FnMut(u32)) {
         self.bvh
             .visit(min.xyz().to_array(), max.xyz().to_array(), visitor);
+    }
+    pub(crate) fn visit_nearest(
+        &self,
+        p: DVec3,
+        lo: DVec3,
+        hi: DVec3,
+        best: f64,
+        visit: impl FnMut(u32) -> f64,
+    ) {
+        self.bvh
+            .visit_nearest(p.to_array(), lo.to_array(), hi.to_array(), best, visit);
     }
     pub(crate) fn points(&self, face: u32) -> [V; 3] {
         self.triangles[face as usize].map(|i| self.vertices[i as usize])

@@ -211,8 +211,8 @@ pub(super) fn pull<V: SurfacePoint>(
     hulls: &mut Hulls,
     out: &mut Vec<NavPathStep<V>>,
 ) -> Work {
-    let (first, rest) = corridor.visits.split_first().ok_or(Invalidated)?;
-    if corridor.visits.len() > hulls.corners.capacity() {
+    let (first, rest) = corridor.remaining().split_first().ok_or(Invalidated)?;
+    if corridor.remaining().len() > hulls.corners.capacity() {
         return Err(ScratchTooSmall);
     }
     let mut start = first.entry;
@@ -231,7 +231,7 @@ pub(super) fn pull<V: SurfacePoint>(
             run(
                 root,
                 start,
-                &corridor.visits[begin..=i],
+                &corridor.remaining()[begin..=i],
                 a,
                 budget,
                 hulls,
@@ -243,7 +243,7 @@ pub(super) fn pull<V: SurfacePoint>(
                     id: crossing.link,
                     crossing,
                     start: root
-                        .frame(corridor.visits[i].key.island)
+                        .frame(corridor.remaining()[i].key.island)
                         .local_to_world(V::from_xyz(a)),
                     end: root.frame(v.key.island).local_to_world(V::from_xyz(b)),
                     traversal,
@@ -257,7 +257,7 @@ pub(super) fn pull<V: SurfacePoint>(
     run(
         root,
         start,
-        &corridor.visits[begin..],
+        &corridor.remaining()[begin..],
         corridor.goal,
         budget,
         hulls,
@@ -322,7 +322,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             // Inspect only the lookahead and the first pending landing. Later
             // actions are revalidated when they come into range.
             let mut count = 0;
-            for v in &corridor.visits {
+            for v in corridor.remaining() {
                 budget.charge()?;
                 count += 1;
                 if max_steps == 1 || matches!(v.crossing, Some(Crossing::Link { .. })) {
@@ -352,7 +352,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             }
             let mut goal = corridor.goal;
             let mut link = None;
-            let mut visits = &corridor.visits[..count];
+            let mut visits = &corridor.remaining()[..count];
             if let Some(Crossing::Link {
                 crossing,
                 start: a,

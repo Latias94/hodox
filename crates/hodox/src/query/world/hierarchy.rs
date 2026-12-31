@@ -80,7 +80,7 @@ struct Region {
     id: usize,
     component: usize,
     areas: u64,
-    incoming: Vec<PortalId>,
+    incoming: Vec<(PortalId, RegionKey)>,
 }
 // IDs and union-find representatives are local to a publication.
 #[derive(Debug, Default, Clone)]
@@ -169,8 +169,8 @@ impl SurfaceHierarchy {
             edges.values().map(|e| (component(e.from), component(e.to))),
         )
     }
-    fn relabel(&mut self) {
-        if self.next_id > 2 * self.nodes.len() + 64 {
+    fn relabel(&mut self, canonical: bool) {
+        if canonical || self.next_id > 2 * self.nodes.len() + 64 {
             self.next_id = self.nodes.len();
             for (i, key) in self.nodes.clone().keys().enumerate() {
                 self.nodes.get_mut(key).unwrap().id = i + 1;
@@ -187,16 +187,23 @@ impl SurfaceHierarchy {
             }
         }
     }
-    fn put_tile<V: SurfacePoint>(&mut self, root: &NavSnapshot<V>, coord: TileKey) -> bool {
+    fn put_tile<V: SurfacePoint>(
+        &mut self,
+        root: &NavSnapshot<V>,
+        coord: TileKey,
+        same_product: bool,
+    ) -> bool {
         let mut areas = BTreeMap::<RegionKey, u64>::new();
         if let Some(tile) = root.tiles.get(&coord) {
-            let mut h = CanonicalHasher::new("hodox.product.v1");
-            // An XY corridor cannot be rebound to an otherwise identical flat XZ mesh.
-            h.field(if !V::HAS_ELEVATION { b"XY" } else { b"XYZ" });
-            h.field(&root.islands[&coord.0].incarnation.0.to_le_bytes());
-            h.tile(tile);
-            h.field(&root.mounted[&coord].variant.0.to_le_bytes());
-            self.products.insert(coord, h.finish());
+            if !same_product {
+                let mut h = CanonicalHasher::new("hodox.product.v1");
+                // An XY corridor cannot be rebound to an otherwise identical flat XZ mesh.
+                h.field(if !V::HAS_ELEVATION { b"XY" } else { b"XYZ" });
+                h.field(&root.islands[&coord.0].incarnation.0.to_le_bytes());
+                h.tile(tile);
+                h.field(&root.mounted[&coord].variant.0.to_le_bytes());
+                self.products.insert(coord, h.finish());
+            }
             let mut policy = CanonicalHasher::new("hodox.tile.policy.v2");
             for face in 0..tile.triangles().len() {
                 let area = root.effective_area_by_index(coord, face as u32);
@@ -258,19 +265,19 @@ impl SurfaceHierarchy {
         let id = PortalId::segment(border);
         let edge = self.edge(id, from, to, h);
         let incoming = &mut self.nodes.get_mut(&region(to)).unwrap().incoming;
-        incoming.insert(incoming.partition_point(|&p| p < id), id);
+        incoming.insert(incoming.partition_point(|p| p.0 < id), (id, region(from)));
         self.seams.insert(id, edge);
         Some(edge)
     }
     fn build<V: SurfacePoint>(root: &NavSnapshot<V>) -> Self {
         let mut surface = Self::default();
         for &coord in root.tiles.keys() {
-            surface.put_tile(root, coord);
+            surface.put_tile(root, coord, false);
         }
         for (&key, border) in root.borders.iter() {
             surface.add_seam(root, key, border);
         }
-        surface.relabel();
+        surface.relabel(false);
         surface
     }
     fn update<V: SurfacePoint>(
@@ -279,7 +286,7 @@ impl SurfaceHierarchy {
         new_root: &NavSnapshot<V>,
         changed_tiles: &BTreeSet<TileKey>,
     ) -> Self {
-        if old.products.is_empty() || changed_tiles.len() * 4 >= new_root.tiles.len().max(1) {
+        if old.products.is_empty() {
             return Self::build(new_root);
         }
         let mut surface = old.clone();
@@ -293,18 +300,37 @@ impl SurfaceHierarchy {
             if let Some(edge) = surface.seams.remove(&id) {
                 before.insert(pair(edge));
                 let incoming = &mut surface.nodes.get_mut(&region(edge.to)).unwrap().incoming;
-                incoming.remove(incoming.binary_search(&id).unwrap());
+                incoming.remove(incoming.binary_search_by_key(&id, |p| p.0).unwrap());
             }
         }
         let mut dirty = false;
         for &coord in changed_tiles {
-            dirty |= surface.put_tile(new_root, coord);
+            let same_product = old_root
+                .tiles
+                .get(&coord)
+                .zip(new_root.tiles.get(&coord))
+                .is_some_and(|(a, b)| {
+                    Arc::ptr_eq(a, b)
+                        && old_root.mounted[&coord].variant == new_root.mounted[&coord].variant
+                        && old_root.islands[&coord.0].incarnation
+                            == new_root.islands[&coord.0].incarnation
+                });
+            dirty |= surface.put_tile(new_root, coord, same_product);
         }
         let after = incident(new_root, changed_tiles)
             .filter_map(|(key, b)| surface.add_seam(new_root, key, b).map(pair))
             .collect();
-        if dirty || before != after {
-            surface.relabel();
+        // Preserve the previous bulk rebuild's public component numbering
+        // without rehashing every unchanged product.
+        let canonical = changed_tiles.len() * 4 >= new_root.tiles.len().max(1)
+            && (surface.next_id != surface.nodes.len()
+                || surface
+                    .nodes
+                    .values()
+                    .enumerate()
+                    .any(|(i, n)| n.id != i + 1));
+        if dirty || before != after || canonical {
+            surface.relabel(canonical);
         }
         surface
     }
@@ -423,12 +449,21 @@ impl RegionalGraph {
     pub(super) fn areas(&self, key: RegionKey) -> Option<u64> {
         self.portals.surface.nodes.get(&key).map(|node| node.areas)
     }
-    pub(super) fn incoming(&self, key: RegionKey) -> impl Iterator<Item = PortalId> + '_ {
+    pub(super) fn incoming(
+        &self,
+        key: RegionKey,
+    ) -> impl Iterator<Item = (PortalId, RegionKey)> + '_ {
         self.portals.surface.nodes[&key]
             .incoming
             .iter()
-            .chain(self.incoming.get(&key).into_iter().flatten())
             .copied()
+            .chain(
+                self.incoming
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .map(|&id| (id, region(self.portals[&id].from))),
+            )
     }
     /// All mounted regions in logical order.
     pub fn regions(&self) -> impl Iterator<Item = RegionKey> + '_ {

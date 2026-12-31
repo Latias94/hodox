@@ -32,6 +32,26 @@ impl<const N: usize> Aabb<N> {
         }
     }
 
+    // Allow for rounded interpolation at the box boundary. Bias the sum down
+    // as well: the incumbent may use a power-of-two rescaled dot product.
+    pub(crate) fn lower_sq(&self, point: [f64; N]) -> f64 {
+        let mut sum = 0.;
+        for (axis, p) in point.into_iter().enumerate() {
+            let (lo, hi) = (self.min[axis], self.max[axis]);
+            let gap = (lo - p).max(p - hi);
+            if gap > 0. {
+                let margin = lo.abs().max(hi.abs()) * (8. * f64::EPSILON);
+                let d = (gap - margin).max(0.);
+                sum += d * d;
+            }
+        }
+        if sum < f64::MIN_POSITIVE {
+            0.
+        } else {
+            sum * (1. - (N as f64 + 8.) * f64::EPSILON)
+        }
+    }
+
     /// Test overlap with an inclusive query box.
     pub fn overlaps(self, min: [f64; N], max: [f64; N]) -> bool {
         (0..N).all(|i| self.max[i] >= min[i] && self.min[i] <= max[i])
@@ -136,6 +156,56 @@ impl<const N: usize> Bvh<N> {
         index
     }
 
+    /// Visit overlapping leaves near-first. Return the tightened squared distance
+    /// from the visitor, or infinity for a rejected leaf. Equal bounds stay live.
+    pub fn visit_nearest(
+        &self,
+        point: [f64; N],
+        min: [f64; N],
+        max: [f64; N],
+        mut best_sq: f64,
+        mut visit: impl FnMut(u32) -> f64,
+    ) {
+        let Some(root) = self.0.last() else {
+            return;
+        };
+        if !root.bounds.overlaps(min, max) {
+            return;
+        }
+        // Median splits limit the number of deferred siblings to 31.
+        let mut stack = [(0u32, 0.); 32];
+        stack[0] = ((self.0.len() - 1) as u32, root.bounds.lower_sq(point));
+        let mut top = 1;
+        while top > 0 {
+            top -= 1;
+            let (index, lb) = stack[top];
+            if lb > best_sq {
+                continue;
+            }
+            match self.0[index as usize].kind {
+                Branch::Face(i) => best_sq = best_sq.min(visit(i)),
+                Branch::Split(a, b) => {
+                    let mark = top;
+                    for child in [b, a] {
+                        let bounds = self.0[child as usize].bounds;
+                        if !bounds.overlaps(min, max) {
+                            continue;
+                        }
+                        let d = bounds.lower_sq(point);
+                        if d > best_sq {
+                            continue;
+                        }
+                        stack[top] = (child, d);
+                        top += 1;
+                    }
+                    if top == mark + 2 && stack[mark].1 < stack[mark + 1].1 {
+                        stack.swap(mark, mark + 1);
+                    }
+                }
+            }
+        }
+    }
+
     /// Visit overlapping faces in deterministic tree order.
     pub fn visit(&self, min: [f64; N], max: [f64; N], mut visitor: impl FnMut(u32)) {
         if self.0.is_empty() {
@@ -160,5 +230,29 @@ impl<const N: usize> Bvh<N> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_keeps_equal_bounds_and_skips_strictly_farther_leaves() {
+        let tree = Bvh::try_build(&[-20., -1., 1., 12., 100.].map(|x| Aabb { min: [x], max: [x] }))
+            .unwrap();
+        let mut visited = Vec::new();
+        tree.visit_nearest([0.], [-100.], [100.], f64::INFINITY, |i| {
+            visited.push(i);
+            1.
+        });
+        visited.sort_unstable();
+        assert_eq!(visited, [1, 2]);
+        visited.clear();
+        tree.visit_nearest([0.], [1.], [12.], 1., |i| {
+            visited.push(i);
+            1.
+        });
+        assert_eq!(visited, [2]);
     }
 }

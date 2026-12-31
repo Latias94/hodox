@@ -278,6 +278,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
         }
 
         let mut best: Option<Anchor<V>> = None;
+        let best_sq = core::cell::Cell::new(f64::INFINITY);
         let frame = |id| {
             let (pose, p, extent, error) = if local.is_some() {
                 (IslandPose::default(), input, e, DVec3::ZERO)
@@ -291,21 +292,20 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     error,
                 )
             };
-            (p - extent, p + extent, (pose, p, extent, error))
+            (p - extent, p + extent, p, (pose, p, extent, error))
         };
         let mut visit =
-            |_: usize,
-             coord: TileKey,
+            |coord: TileKey,
              tile: &NavTile<V>,
              (pose, p, extent, error): (IslandPose<V>, DVec3, DVec3, DVec3)| {
                 if filter.is_some_and(|f| f.profile != tile.profile())
                     || !p.is_finite()
                     || !error.is_finite()
                 {
-                    return true;
+                    return;
                 }
                 let (lo, hi) = (p - extent, p + extent);
-                tile.visit_candidates(V::from_xyz(lo), V::from_xyz(hi), |face| {
+                tile.visit_nearest(p, lo, hi, best_sq.get(), |face| {
                     let area = if filter.is_some() {
                         self.effective_area_by_index(coord, face)
                     } else {
@@ -313,7 +313,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                     };
                     // Unfiltered lookups bind immutable link anchors. Admission is checked later.
                     if filter.is_some_and(|f| self.masked(coord, face) || !f.areas.contains(area)) {
-                        return;
+                        return f64::INFINITY;
                     }
                     let tri = tile.points(face).map(V::xyz);
                     // A singleton box must reproduce the ray's lift exactly.
@@ -349,7 +349,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                         })
                     };
                     let Some(q) = candidate.filter(|&q| contains(lo, hi, q)) else {
-                        return;
+                        return f64::INFINITY;
                     };
                     let d = (q - p).dot(q - p);
                     let cost = filter.map_or(0., |f| f.effective_cost(area, tile.cooked_costs()));
@@ -365,6 +365,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                             .then(key.cmp(&b.key))
                             .is_lt()
                     }) {
+                        best_sq.set(d);
                         best = Some(Anchor {
                             offset,
                             key,
@@ -374,16 +375,20 @@ impl<V: SurfacePoint> NavSnapshot<V> {
                             cost,
                         });
                     }
+                    best_sq.get()
                 });
-                true
             };
         if filter.is_some() {
-            self.tiles.visit(local, frame, visit);
+            self.tiles.visit_nearest(local, frame, &best_sq, visit);
         } else {
-            self.tiles.visit(local, frame, |slot, key, tile, state| {
-                self.overlay_bases.contains_key(&key) || visit(slot, key, tile, state)
-            });
-            self.overlay_bases.visit(local, frame, visit);
+            self.tiles
+                .visit_nearest(local, frame, &best_sq, |key, tile, state| {
+                    if !self.overlay_bases.contains_key(&key) {
+                        visit(key, tile, state);
+                    }
+                });
+            self.overlay_bases
+                .visit_nearest(local, frame, &best_sq, visit);
         }
         best
     }

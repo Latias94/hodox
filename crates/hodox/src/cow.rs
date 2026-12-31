@@ -306,8 +306,14 @@ impl<K, V> PagedCowMap<K, V> {
 impl<K: Ord, V> PagedCowMap<K, V> {
     /// Borrow the value for a key.
     pub fn get(&self, key: &K) -> Option<&V> {
-        let (v, _, i) = self.root.locate(key);
-        Some(&v[i.ok()?].1)
+        // A point lookup needs no global rank or sibling subtree sizes.
+        let mut node = self.root.as_ref();
+        loop {
+            match node {
+                Node::Leaf(v) => return Some(&v[v.binary_search_by(|e| e.0.cmp(key)).ok()?].1),
+                Node::Branch(children) => node = &children[Node::index(children, key)].node,
+            }
+        }
     }
     /// Test membership without detaching pages.
     pub fn contains_key(&self, key: &K) -> bool {

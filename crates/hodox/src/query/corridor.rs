@@ -79,13 +79,53 @@ pub enum CorridorStatus {
     TopologyChanged,
 }
 /// Logical face sequence and per-visit dependencies, independent of physical slots.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct PathCorridor {
+    head: usize,
     pub(super) visits: Vec<Visit>,
     products: Vec<Product>,
     pub(super) goal: DVec3,
 }
+impl PartialEq for PathCorridor {
+    fn eq(&self, other: &Self) -> bool {
+        self.goal == other.goal
+            && self.remaining() == other.remaining()
+            && self.remaining_products().eq(other.remaining_products())
+    }
+}
 impl PathCorridor {
+    pub(super) fn remaining(&self) -> &[Visit] {
+        &self.visits[self.head..]
+    }
+    fn remaining_products(&self) -> impl Iterator<Item = Product> + '_ {
+        self.products.iter().filter_map(|p| {
+            Some(Product {
+                last: p.last.checked_sub(self.head)?,
+                ..*p
+            })
+        })
+    }
+    /// Destination in the original occupant's local frame, as stored in [`CorridorState`].
+    pub fn local_goal(&self) -> DVec3 {
+        self.goal
+    }
+    /// Sheet of the current visit, if any.
+    pub fn layer(&self) -> Option<SurfaceSheetId> {
+        self.first_surface().map(|s| s.sheet)
+    }
+    /// First unconsumed surface.
+    pub fn first_surface(&self) -> Option<SurfaceKey> {
+        self.current_surface()
+    }
+    /// Destination surface, if any.
+    pub fn last_surface(&self) -> Option<SurfaceKey> {
+        self.remaining().last().map(|v| v.key)
+    }
+    /// Number of visits in the live suffix, including the current face.
+    pub fn remaining_len(&self) -> usize {
+        self.len()
+    }
+
     /// Ensure capacity for the complete route and its distinct tile products.
     /// Existing visits and larger reservations are retained.
     pub fn reserve_for(&mut self, max_visits: usize, max_products: usize) {
@@ -96,15 +136,15 @@ impl PathCorridor {
     }
     /// Whether no visits remain.
     pub fn is_empty(&self) -> bool {
-        self.visits.is_empty()
+        self.remaining().is_empty()
     }
     /// Number of remaining visits, including the current face and revisits.
     pub fn len(&self) -> usize {
-        self.visits.len()
+        self.remaining().len()
     }
     /// Logical identity of the current face.
     pub fn current_surface(&self) -> Option<SurfaceKey> {
-        self.visits.first().map(|v| v.key)
+        self.remaining().first().map(|v| v.key)
     }
     /// First pending traversal and its required admission policy.
     pub fn next_link(&self) -> Option<(OffMeshLinkId, OffMeshLinkPolicy)> {
@@ -112,7 +152,7 @@ impl PathCorridor {
     }
     /// Remaining faces, including the current face.
     pub fn surfaces(&self) -> impl ExactSizeIterator<Item = SurfaceKey> + '_ {
-        self.visits.iter().map(|v| v.key)
+        self.remaining().iter().map(|v| v.key)
     }
     pub(super) fn index_products(
         &mut self,
@@ -152,18 +192,18 @@ impl PathCorridor {
     }
     /// Island-scoped product dependencies in canonical order.
     pub fn tile_keys(&self) -> impl Iterator<Item = (TileKey, TileEpoch)> + '_ {
-        self.products.iter().map(|p| (p.coord, p.epoch))
+        self.remaining_products().map(|p| (p.coord, p.epoch))
     }
     /// Remaining directed crossings in route order, including repeated traversals.
     pub fn link_crossings(&self) -> impl Iterator<Item = LinkCrossingKey> + '_ {
-        self.visits.iter().filter_map(|v| match v.crossing {
+        self.remaining().iter().filter_map(|v| match v.crossing {
             Some(Crossing::Link { crossing, .. }) => Some(crossing),
             _ => None,
         })
     }
     /// Remaining link commitments and required admission policy.
     pub fn links(&self) -> impl Iterator<Item = (OffMeshLinkId, OffMeshLinkPolicy)> + '_ {
-        self.visits.iter().filter_map(|v| match v.crossing {
+        self.remaining().iter().filter_map(|v| match v.crossing {
             Some(Crossing::Link {
                 crossing, policy, ..
             }) => Some((crossing.link, policy)),
@@ -181,7 +221,7 @@ impl PathCorridor {
     /// Consume through the landing of the next link, only if its identity matches.
     pub fn complete_next_link(&mut self, link_id: OffMeshLinkId) -> bool {
         let next = self
-            .visits
+            .remaining()
             .iter()
             .enumerate()
             .find_map(|(i, v)| match v.crossing {
@@ -192,20 +232,23 @@ impl PathCorridor {
     }
     /// Make a zero-based visit of the remaining corridor current, consuming its entry.
     pub fn advance_to_visit(&mut self, visit_index: usize) -> bool {
-        let i = visit_index;
-        if i >= self.visits.len() {
+        if visit_index >= self.len() {
             return false;
         }
-        self.visits.drain(..i);
-        self.products.retain_mut(|p| {
-            if p.last < i {
-                return false;
-            }
-            p.last -= i;
-            true
-        });
-        self.visits[0].via = None;
-        self.visits[0].crossing = None;
+        self.head += visit_index;
+        if self.head >= 16 && self.head >= self.visits.len() - self.head {
+            self.visits.drain(..self.head);
+            self.products.retain_mut(|p| {
+                let Some(last) = p.last.checked_sub(self.head) else {
+                    return false;
+                };
+                p.last = last;
+                true
+            });
+            self.head = 0;
+        }
+        self.visits[self.head].via = None;
+        self.visits[self.head].crossing = None;
         true
     }
     /// Recheck only dependencies touched by this publication. Apply changes in order.
@@ -243,15 +286,16 @@ impl PathCorridor {
         let full = count == self.len();
         if count == 0
             || full
-                && self
-                    .products
-                    .iter()
-                    .any(|p| touched(p.coord) && graph.product(p.coord) != Some(&p.stamp))
+                && self.products.iter().any(|p| {
+                    p.last >= self.head
+                        && touched(p.coord)
+                        && graph.product(p.coord) != Some(&p.stamp)
+                })
         {
             return TopologyChanged;
         }
         let mut status = Valid;
-        for v in &self.visits[..count] {
+        for v in &self.remaining()[..count] {
             if touched(v.key.tile_key()) {
                 if !full && graph.product(v.key.tile_key()) != self.product_stamp(v.key.tile_key())
                 {
@@ -360,6 +404,7 @@ impl<V> PathOutput<V> {
         Self {
             steps: Vec::with_capacity(n),
             corridor: PathCorridor {
+                head: 0,
                 visits: Vec::with_capacity(n),
                 products: Vec::with_capacity(n),
                 goal: DVec3::ZERO,
@@ -371,6 +416,7 @@ impl<V> PathOutput<V> {
     /// [`NavQuery::find_path`] already does this at the start of each request.
     pub fn clear(&mut self) {
         self.steps.clear();
+        self.corridor.head = 0;
         self.corridor.visits.clear();
         self.corridor.products.clear();
         self.corridor.goal = DVec3::ZERO;
@@ -451,7 +497,7 @@ impl PathCorridor {
     }
     /// Resolve the destination in the current pose of its original occupant.
     pub fn goal<V: SurfacePoint>(&self, view: &NavView<V>) -> Option<SurfaceLocation<V>> {
-        let key = self.visits.last()?.key;
+        let key = self.last_surface()?;
         if view.resolve_surface(key)?.masked
             || view.regional_graph().product(key.tile_key()) != self.product_stamp(key.tile_key())
         {
@@ -469,7 +515,7 @@ impl PathCorridor {
     /// Allocate a logical copy of the remaining route for host persistence.
     pub fn export_state(&self) -> CorridorState {
         let visits = self
-            .visits
+            .remaining()
             .iter()
             .map(|v| CorridorVisitState {
                 surface: v.key,
@@ -520,6 +566,7 @@ impl PathCorridor {
         view: &NavView<V>,
         filter: impl core::borrow::Borrow<NavQueryFilter>,
     ) -> CorridorStatus {
+        self.head = 0;
         self.visits.clear();
         self.products.clear();
         self.goal = state.goal;
@@ -551,7 +598,7 @@ impl PathCorridor {
             if face.masked || face.tile.profile() != f.profile || !f.areas.contains(face.area) {
                 return Err(Blocked);
             }
-            let visit = match (self.current_tail(), record.entry) {
+            let visit = match (self.last_surface(), record.entry) {
                 (None, CorridorEntry::Start(p)) => {
                     let v = view
                         .corridor_start(
@@ -607,7 +654,7 @@ impl PathCorridor {
             }
             self.visits.push(visit);
         }
-        let key = self.current_tail().ok_or(TopologyChanged)?;
+        let key = self.last_surface().ok_or(TopologyChanged)?;
         let goal = view
             .corridor_start(
                 SurfaceLocation {
@@ -627,9 +674,6 @@ impl PathCorridor {
             self.try_reindex(view).expect("one slot per visit");
         }
         Ok(())
-    }
-    fn current_tail(&self) -> Option<SurfaceKey> {
-        self.visits.last().map(|v| v.key)
     }
     fn try_reindex<V: SurfacePoint>(&mut self, view: &NavView<V>) -> Result<(), SearchOutcome> {
         self.products.clear();
@@ -658,7 +702,7 @@ impl PathCorridor {
             CorridorStatus::TopologyChanged => return Invalidated,
             _ => {}
         }
-        let first = self.visits[0].key;
+        let first = self.visits[self.head].key;
         if visited
             .first()
             .is_some_and(|v| v.surface != first || v.entered_via.is_some())
@@ -667,7 +711,7 @@ impl PathCorridor {
             return Invalidated;
         }
         let end = self
-            .visits
+            .remaining()
             .iter()
             .position(|v| matches!(v.crossing, Some(Crossing::Link { .. })))
             .unwrap_or(self.len());
@@ -691,12 +735,15 @@ impl PathCorridor {
             if i != 0 && reverse(i).is_none() {
                 return Invalidated;
             }
-            if let Some(j) = self.visits[..end]
+            if let Some(j) = self.remaining()[..end]
                 .iter()
                 .position(|old| old.key == v.surface)
             {
                 join = (i, j);
-            } else if self.visits[end..].iter().any(|old| old.key == v.surface) {
+            } else if self.remaining()[end..]
+                .iter()
+                .any(|old| old.key == v.surface)
+            {
                 return Blocked;
             }
         }
@@ -728,14 +775,18 @@ impl PathCorridor {
             return ScratchTooSmall;
         }
         if extra > 0 && len > self.products.capacity() {
-            let retained = self.products.iter().filter(|p| p.last >= skip).count();
+            let retained = self
+                .products
+                .iter()
+                .filter(|p| p.last >= self.head + skip)
+                .count();
             let mut count = retained;
             for (i, j) in backtrack().enumerate() {
                 let key = visited[j].surface.tile_key();
                 if !self
                     .products
                     .iter()
-                    .any(|p| p.coord == key && p.last >= skip)
+                    .any(|p| p.coord == key && p.last >= self.head + skip)
                     && !backtrack()
                         .take(i)
                         .any(|k| visited[k].surface.tile_key() == key)
@@ -749,19 +800,24 @@ impl PathCorridor {
         }
         self.advance_to_visit(skip);
         if extra > 0 {
-            self.visits.resize(len, start);
-            self.visits.copy_within(0..len - extra, extra);
+            let old_len = self.visits.len();
+            if len > old_len {
+                self.visits.resize(len, start);
+            }
+            self.visits.copy_within(self.head..old_len, extra);
+            self.visits.truncate(len);
+            self.head = 0;
             for (i, j) in backtrack().enumerate() {
                 self.visits[i + 1] = reverse(j).expect("preflighted opening");
             }
         }
-        self.visits[0] = start;
+        self.visits[self.head] = start;
         if extra > 0 {
             self.try_reindex(view)
                 .expect("capacity checked before splice");
         }
         if status == CorridorStatus::CostChanged {
-            for visit in &mut self.visits[extra + 1..] {
+            for visit in &mut self.visits[self.head + extra + 1..] {
                 if let Some(Crossing::Link { crossing, .. }) = visit.crossing {
                     *visit = view.link_visit(crossing, f).expect("validated link");
                 } else {
@@ -776,5 +832,44 @@ impl PathCorridor {
             return CostChanged;
         }
         if extra == 0 { Valid } else { Spliced }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_prefix_compacts_without_losing_late_tile_revisits() {
+        let mut route = PathOutput::<DVec3>::with_capacity(64).corridor;
+        for i in 0..48 {
+            route.visits.push(Visit {
+                key: SurfaceKey {
+                    tile: TileCoord(i % 17, 0),
+                    face: LogicalFaceId(i as u64),
+                    ..Default::default()
+                },
+                entry: DVec3::ZERO,
+                area: NavAreaId::DEFAULT,
+                rate: 1.,
+                via: None,
+                crossing: None,
+            });
+        }
+        route.index_products(|_| (TileEpoch(0), [0; 32])).unwrap();
+        for i in 1..48 {
+            assert!(route.advance_to_visit(1));
+            assert_eq!(route.tile_keys().count(), (48 - i).min(17));
+            assert_eq!(route.first_surface().unwrap().face, LogicalFaceId(i as u64));
+            assert_eq!(route.export_state().visits.len(), 48 - i);
+            assert_eq!(route.last_surface().unwrap().face, LogicalFaceId(47));
+            if i == 23 {
+                assert_eq!(route.head, 23);
+            }
+            if i == 24 {
+                assert_eq!(route.head, 0);
+            }
+        }
+        assert!(!route.advance_to_visit(1));
     }
 }

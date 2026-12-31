@@ -100,6 +100,27 @@ impl<V: SurfacePoint> TileDirectory<V> {
             .unwrap_or(f64::INFINITY);
         self.root.min_cost(filter, unit)
     }
+    // Rank only overlapping siblings. A mixed page spans multiple coordinate
+    // frames and cannot provide a useful lower bound until we descend.
+    pub(crate) fn visit_nearest<T: Copy>(
+        &self,
+        local: Option<IslandId>,
+        mut frame: impl FnMut(IslandId) -> (DVec3, DVec3, DVec3, T),
+        best: &core::cell::Cell<f64>,
+        mut visit: impl FnMut(TileKey, &NavTile<V>, T),
+    ) {
+        let mut current = None;
+        let mut rank = |id, b: Aabb<3>| {
+            if current.as_ref().is_none_or(|&(cached, _)| cached != id) {
+                current = Some((id, frame(id)));
+            }
+            let (_, (lo, hi, p, state)) = current.unwrap();
+            b.overlaps(lo.to_array(), hi.to_array())
+                .then(|| (b.lower_sq(p.to_array()), state))
+        };
+        self.root.nearest_tiles(local, &mut rank, best, &mut visit);
+    }
+
     // Cache the query transform for the current island. Mixed pages have no
     // single world frame, so descend until a whole subtree shares one pose.
     pub(crate) fn visit<T: Copy>(
@@ -148,6 +169,61 @@ impl<V: SurfacePoint> TileNode<V> {
                 .fold(f64::INFINITY, f64::min),
         }
     }
+    fn nearest_tiles<T: Copy>(
+        &self,
+        local: Option<IslandId>,
+        rank: &mut impl FnMut(IslandId, Aabb<3>) -> Option<(f64, T)>,
+        best: &core::cell::Cell<f64>,
+        visit: &mut impl FnMut(TileKey, &NavTile<V>, T),
+    ) {
+        let mut order = [(0., 0usize); super::CAPACITY];
+        let mut n = 0;
+        for i in 0..self.width() {
+            let (first, last, bounds) = match self {
+                Self::Branch(children) => {
+                    let child = &children[i];
+                    let s = child.summary.as_ref().expect("indexed tile child");
+                    (child.first.0, s.last, s.bounds)
+                }
+                Self::Leaf(entries) => {
+                    let ((id, _), tile) = &entries[i];
+                    (*id, *id, tile.indexed_bounds())
+                }
+            };
+            if local.is_some_and(|id| id < first || id > last) {
+                continue;
+            }
+            let d = if first == last {
+                let Some((d, _)) = rank(first, bounds) else {
+                    continue;
+                };
+                d
+            } else {
+                0.
+            };
+            if d > best.get() {
+                continue;
+            }
+            order[n] = (d, i);
+            n += 1;
+        }
+        order[..n].sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for &(d, i) in &order[..n] {
+            if d > best.get() {
+                break;
+            }
+            match self {
+                Self::Branch(children) => children[i].node.nearest_tiles(local, rank, best, visit),
+                Self::Leaf(entries) => {
+                    let (key, tile) = &entries[i];
+                    if let Some((_, state)) = rank(key.0, tile.indexed_bounds()) {
+                        visit(*key, tile, state);
+                    }
+                }
+            }
+        }
+    }
+
     fn visit_tiles<T>(
         &self,
         mut rank: usize,

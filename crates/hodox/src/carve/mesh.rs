@@ -15,10 +15,6 @@ pub(super) struct Mesh {
     pub triangles: Vec<[usize; 3]>,
 }
 
-fn sign(a: &Point, b: &Point, c: &Point, limit: usize) -> CarveResult<i8> {
-    Ok(Line::side(a, b, limit)?.at(c, limit)?.sign())
-}
-
 fn order_along<'a>(
     from: &Point,
     to: &Point,
@@ -32,20 +28,26 @@ fn order_along<'a>(
     for candidate in points {
         if candidate == to
             || !planar::between(&candidate[axis], &from[axis], &to[axis], limit)?
-            || line.at(candidate, limit)?.sign() != 0
+            || line.side_sign(candidate, limit)? != 0
         {
             continue;
         }
-        let (mut start, mut end) = (0, split.len());
-        while start < end {
-            let mid = start + (end - start) / 2;
-            if split[mid][axis].compare(&candidate[axis], limit)? == forward {
-                start = mid + 1;
-            } else {
-                end = mid;
-            }
+        split.push(candidate);
+    }
+    let mut error = None;
+    split.sort_unstable_by(|a, b| {
+        let order = a[axis].compare(&b[axis], limit).unwrap_or_else(|e| {
+            error = Some(e);
+            core::cmp::Ordering::Equal
+        });
+        if forward.is_lt() {
+            order
+        } else {
+            order.reverse()
         }
-        split.insert(start, candidate);
+    });
+    if let Some(e) = error {
+        return Err(e);
     }
     Ok(split)
 }
@@ -70,9 +72,12 @@ fn triangulate(
             let left = ring[(index + len - 1) % len];
             let right = ring[(index + 1) % len];
             let [a, b, c] = [left, vertex, right].map(|i| &points[i]);
-            if sign(a, b, c, limit)? <= 0 {
+            let ab = Line::side(a, b, limit)?;
+            if ab.side_sign(c, limit)? <= 0 {
                 continue;
             }
+            let ca = Line::side(c, a, limit)?;
+            let bc = Line::side(b, c, limit)?;
             // A boundary star can be concave. Points on the diagonal also
             // disqualify an ear, preserving all retained edge constraints.
             for &other in &ring {
@@ -80,9 +85,9 @@ fn triangulate(
                     continue;
                 }
                 let p = &points[other];
-                if sign(c, a, p, limit)? >= 0
-                    && sign(a, b, p, limit)? >= 0
-                    && sign(b, c, p, limit)? >= 0
+                if ca.side_sign(p, limit)? >= 0
+                    && ab.side_sign(p, limit)? >= 0
+                    && bc.side_sign(p, limit)? >= 0
                 {
                     continue 'ears;
                 }
@@ -95,7 +100,7 @@ fn triangulate(
         ring.remove(index);
     }
     let [a, b, c] = <[usize; 3]>::try_from(ring).map_err(|_| CarveError::PrecisionLoss)?;
-    if sign(&points[a], &points[b], &points[c], limit)? <= 0 {
+    if planar::orient_sign(&points[a], &points[b], &points[c], limit)? <= 0 {
         return Err(CarveError::PrecisionLoss);
     }
     triangles.push([a, b, c]);

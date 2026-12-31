@@ -35,19 +35,51 @@ pub(crate) fn intrudes<V: SurfacePoint>(tile: &NavTile<V>, o: &DynamicObstacle<V
     blocked
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Group {
+    members: Arc<Vec<TileKey>>,
+    unstaged: usize,
+}
+
+// A receipt exists only inside one synchronous step. Never retain it in
+// DirtyWork: externally supplied and cross-tick stages must be revalidated.
+#[derive(Debug, Default)]
+struct Verified(BTreeMap<TileKey, bool>);
+#[derive(Debug)]
+pub(super) struct Completion<V> {
+    group: CoupledGroupId,
+    key: TileKey,
+    tile: TileReplacement<V>,
+    verified: Verified,
+}
+
 impl<V: SurfacePoint> NavSnapshot<V> {
-    pub(super) fn refresh_group_count(&mut self) {
-        self.dirty_group_count = self
-            .dirty
-            .values()
-            .map(|w| w.group)
-            .collect::<BTreeSet<_>>()
-            .len();
+    pub(super) fn index_queue(&mut self) {
+        self.groups = Default::default();
+        self.schedule = Default::default();
+        for (&key, work) in self.dirty.iter() {
+            if !self.groups.contains_key(&work.group) {
+                self.groups.insert(work.group, Group::default());
+            }
+            let group = self.groups.get_mut(&work.group).unwrap();
+            Arc::make_mut(&mut group.members).push(key);
+            if work.staged.is_none() {
+                group.unstaged += 1;
+                self.schedule.insert(
+                    (work.deferral_count, work.first_enqueued_tick, key),
+                    work.group,
+                );
+            }
+        }
     }
     fn discard_stages(&mut self, group: CoupledGroupId) {
-        for (key, work) in self.dirty.clone().iter() {
-            if work.group == group && work.staged.is_some() {
-                self.dirty.get_mut(key).unwrap().staged = None;
+        let state = self.groups.get_mut(&group).expect("pending group");
+        for &key in state.members.iter() {
+            let work = self.dirty.get_mut(&key).unwrap();
+            if work.staged.take().is_some() {
+                state.unstaged += 1;
+                self.schedule
+                    .insert((work.deferral_count, work.first_enqueued_tick, key), group);
             }
         }
     }
@@ -235,7 +267,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             }
         }
         self.merge_dependencies()?;
-        self.refresh_group_count();
+        self.index_queue();
         Ok(())
     }
 
@@ -291,27 +323,41 @@ impl<V: SurfacePoint> NavSnapshot<V> {
 
     pub(super) fn publish_group(
         &mut self,
-        group: CoupledGroupId,
-        key: TileKey,
-        tile: TileReplacement<V>,
+        completion: Completion<V>,
         changed: &mut BTreeSet<TileKey>,
     ) -> Result<(), TransactionError> {
+        let Completion {
+            group,
+            key,
+            tile,
+            verified,
+        } = completion;
+        let members = self
+            .groups
+            .remove(&group)
+            .ok_or(TransactionError::Stale)?
+            .members;
         self.dirty
             .get_mut(&key)
             .ok_or(TransactionError::Stale)?
             .staged = Some(tile);
-        let queue = self.dirty.clone();
-        for (&k, work) in queue.iter().filter(|(_, w)| w.group == group) {
-            let mut replacement = work.staged.clone().ok_or(TransactionError::Stale)?;
-            let active = self.check_overlay(k, &mut replacement)?;
+        for &k in members.iter() {
+            let work = self.dirty.remove(&k).ok_or(TransactionError::Stale)?;
+            if k == key {
+                self.schedule
+                    .remove(&(work.deferral_count, work.first_enqueued_tick, k));
+            }
+            let mut replacement = work.staged.ok_or(TransactionError::Stale)?;
+            let active = match verified.0.get(&k) {
+                Some(&active) => active,
+                None => self.check_overlay(k, &mut replacement)?,
+            };
             let m = self.mounted.get_mut(&k).ok_or(TransactionError::Stale)?;
             m.overlay = active.then_some(replacement);
             self.tiles.insert(k, m.product());
             changed.insert(k);
             self.masks.remove(&k);
-            self.dirty.remove(&k);
         }
-        self.dirty_group_count -= 1;
         Ok(())
     }
 }
@@ -329,22 +375,18 @@ pub struct DirtyPublication {
 impl<V: SurfacePoint> NavWorld<V> {
     /// Least deferred tile, ties by age, island and coordinate. Staged results stay private.
     pub fn next_dirty_tile(&self) -> Option<DirtyTile<'_, V>> {
-        self.next_eligible(&BTreeSet::new())
+        let &(_, _, key) = self.root.schedule.keys().next()?;
+        Some(self.dirty_input(key))
     }
-    fn next_eligible(&self, deferred: &BTreeSet<CoupledGroupId>) -> Option<DirtyTile<'_, V>> {
-        let (&key, p) = self
-            .root
-            .dirty
-            .iter()
-            .filter(|(_, p)| p.staged.is_none() && !deferred.contains(&p.group))
-            .min_by_key(|(key, p)| (p.deferral_count, p.first_enqueued_tick, **key))?;
-        Some(DirtyTile {
+    fn dirty_input(&self, key: TileKey) -> DirtyTile<'_, V> {
+        let p = &self.root.dirty[&key];
+        DirtyTile {
             key,
             first_enqueued_tick: p.first_enqueued_tick,
             group: p.group,
             base: self.root.mounted[&key].selected(),
             obstacles: &self.root.obstacles,
-        })
+        }
     }
     /// Stage one producer-validated overlay. The producer owns parent provenance and
     /// clipping. Publication also checks coverage, profile, seams and link anchors.
@@ -355,6 +397,16 @@ impl<V: SurfacePoint> NavWorld<V> {
         group: CoupledGroupId,
         key: TileKey,
         tile: impl Into<TileReplacement<V>>,
+    ) -> Result<Option<NavPublication>, TransactionError> {
+        self.stage(token, group, key, tile.into(), None)
+    }
+    fn stage(
+        &mut self,
+        token: &PublicationToken,
+        group: CoupledGroupId,
+        key: TileKey,
+        mut tile: TileReplacement<V>,
+        mut verified: Option<&mut Verified>,
     ) -> Result<Option<NavPublication>, TransactionError> {
         if !self.validate_publication_token(token)
             || self
@@ -368,24 +420,58 @@ impl<V: SurfacePoint> NavWorld<V> {
         if self.root.provisional.is_some() {
             return Err(TransactionError::ProvisionalConflict);
         }
-        let mut tile = tile.into();
-        self.root.check_overlay(key, &mut tile)?;
-        if self
-            .root
-            .dirty
-            .iter()
-            .any(|(&k, p)| k != key && p.group == group && p.staged.is_none())
-        {
-            // Private progress doesn't revoke workers on the same inputs.
-            Arc::make_mut(&mut self.root)
-                .dirty
-                .get_mut(&key)
-                .unwrap()
-                .staged = Some(tile);
+        if let Some(receipts) = verified.as_mut() {
+            let active = match &mut tile {
+                TileReplacement::Surface {
+                    tile,
+                    seams,
+                    origins,
+                } => {
+                    // The builder already checked rounded geometry, obstacle coverage
+                    // and clearance. Validate binding to this root before staging.
+                    self.root
+                        .check_fragments(key, tile, seams, origins)
+                        .map_err(TransactionError::Surface)?;
+                    self.root.active_on(key)
+                }
+                TileReplacement::Inherited { tile, origins } => {
+                    // The built-in producer returns the immutable selection itself
+                    // here. Only the binding-specific wall labels can still change.
+                    let base = self.root.mounted[&key].selected();
+                    debug_assert!(Arc::ptr_eq(tile, base));
+                    let active = self.root.active_on(key);
+                    if active {
+                        validation::check_clearance(
+                            base,
+                            tile,
+                            origins,
+                            &self.root.seam_edges(key),
+                        )?;
+                    }
+                    active
+                }
+                TileReplacement::FullyBlocked => self.root.check_overlay(key, &mut tile)?,
+            };
+            receipts.0.insert(key, active);
+        } else {
+            self.root.check_overlay(key, &mut tile)?;
+        }
+        if self.root.groups[&group].unstaged > 1 {
+            let root = Arc::make_mut(&mut self.root);
+            let work = root.dirty.get_mut(&key).unwrap();
+            work.staged = Some(tile);
+            root.schedule
+                .remove(&(work.deferral_count, work.first_enqueued_tick, key));
+            root.groups.get_mut(&group).unwrap().unstaged -= 1;
             return Ok(None);
         }
         let mut tx = self.begin_transaction();
-        tx.completion = Some((group, key, tile));
+        tx.completion = Some(Completion {
+            group,
+            key,
+            tile,
+            verified: verified.map(core::mem::take).unwrap_or_default(),
+        });
         self.commit(tx).map(Some).inspect_err(|_| {
             // Joint validation cannot attribute the conflict to either peer.
             // Keep all masks, but let every participant provide a fresh result.
@@ -440,10 +526,7 @@ impl<V: SurfacePoint> NavWorld<V> {
     ) -> Result<StepCarveReport, TransactionError> {
         self.step_queue(tick, max_tiles, true, |root, input| {
             let (island, coord) = input.key;
-            let seams = root.seams.iter().filter_map(|(&(owner, _), binding)| {
-                if owner != island {
-                    return None;
-                }
+            let seams = root.bindings(input.key).filter_map(|binding| {
                 let peer = if binding.tile_a == coord {
                     binding.tile_b
                 } else if binding.tile_b == coord {
@@ -485,11 +568,17 @@ impl<V: SurfacePoint> NavWorld<V> {
         let mut deferred = BTreeSet::new();
         let mut failures = Vec::new();
         let mut remaining = budget;
-        while remaining > 0 {
-            let Some(input) = batch.next_eligible(&deferred) else {
+        // The order cannot change until deferrals are charged at the end.
+        let mut verified = BTreeMap::<CoupledGroupId, Verified>::new();
+        let schedule = self.root.schedule.clone();
+        for (&(_, _, coord), &group) in schedule.iter() {
+            if remaining == 0 {
                 break;
-            };
-            let (group, coord) = (input.group, input.key);
+            }
+            if deferred.contains(&group) {
+                continue;
+            }
+            let input = batch.dirty_input(coord);
             // Tier 1 charges attempts. Custom builders retain completion-based budgets.
             if defer_invalid_geometry {
                 remaining -= 1;
@@ -511,8 +600,14 @@ impl<V: SurfacePoint> NavWorld<V> {
                 }
                 Ok(BuildStepResult::BudgetExhausted) => break,
             };
-            match batch.stage_tile_replacement(&batch.issue_publication_token(), group, coord, tile)
-            {
+            let receipts = defer_invalid_geometry.then(|| verified.entry(group).or_default());
+            match batch.stage(
+                &batch.issue_publication_token(),
+                group,
+                coord,
+                tile,
+                receipts,
+            ) {
                 Ok(publication) => {
                     if !defer_invalid_geometry {
                         remaining -= 1;
@@ -534,12 +629,8 @@ impl<V: SurfacePoint> NavWorld<V> {
                     });
                 }
                 Err(error) => {
-                    if !batch
-                        .root
-                        .dirty
-                        .values()
-                        .any(|w| w.group == group && w.staged.is_some())
-                    {
+                    let state = &batch.root.groups[&group];
+                    if state.unstaged == state.members.len() {
                         Arc::make_mut(&mut self.root).discard_stages(group);
                     }
                     return Err(error);
@@ -548,10 +639,17 @@ impl<V: SurfacePoint> NavWorld<V> {
         }
         if !deferred.is_empty() {
             let root = Arc::make_mut(&mut batch.root);
-            for (key, work) in root.dirty.clone().iter() {
-                if deferred.contains(&work.group) {
-                    root.dirty.get_mut(key).unwrap().deferral_count =
-                        work.deferral_count.saturating_add(1);
+            for group in deferred {
+                for &key in root.groups[&group].members.iter() {
+                    let work = root.dirty.get_mut(&key).unwrap();
+                    let count = work.deferral_count;
+                    work.deferral_count = count.saturating_add(1);
+                    if work.staged.is_none() {
+                        root.schedule
+                            .remove(&(count, work.first_enqueued_tick, key));
+                        root.schedule
+                            .insert((work.deferral_count, work.first_enqueued_tick, key), group);
+                    }
                 }
             }
         }

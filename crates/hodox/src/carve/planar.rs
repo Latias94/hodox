@@ -72,6 +72,17 @@ impl Line {
         Ok(Self([dz.negated(), dx, constant]))
     }
 
+    pub(super) fn side_sign(&self, point: &Point, limit: usize) -> CarveResult<i8> {
+        let [x, z, c] = &self.0;
+        let a = x.mul(&point[0], limit)?;
+        let b = z.mul(&point[1], limit)?;
+        if c.sign() == 0 {
+            a.sum_sign(&b, limit)
+        } else {
+            a.add(&b, limit)?.sum_sign(c, limit)
+        }
+    }
+
     pub(super) fn at(&self, point: &Point, limit: usize) -> CarveResult<ExactRat> {
         let [x, z, constant] = &self.0;
         x.mul(&point[0], limit)?
@@ -103,42 +114,94 @@ fn push_distinct(points: &mut Polygon, point: Point) {
     }
 }
 
-pub(super) fn clip(
-    polygon: &[Point],
-    line: &Line,
-    inside: bool,
+pub(super) fn orient_sign(a: &Point, b: &Point, c: &Point, limit: usize) -> CarveResult<i8> {
+    Line::side(a, b, limit)?.side_sign(c, limit)
+}
+
+// Keep the original ring borrowed until the first crossing. A zero-valued
+// closing endpoint starts the next ring, as in the original directed clip.
+fn split<'a>(
+    subject: &[Point],
+    lines: impl IntoIterator<Item = &'a Line>,
+    mut outside: Option<(&mut Vec<Polygon>, usize)>,
+    values: &mut Vec<ExactRat>,
     limit: usize,
-) -> CarveResult<Polygon> {
-    let Some(mut prior) = polygon.last() else {
-        return Ok(Vec::new());
-    };
-    let mut before = line.at(prior, limit)?;
-    let keep = |value: &ExactRat| {
-        if inside {
-            value.sign() >= 0
-        } else {
-            value.sign() <= 0
+) -> CarveResult<bool> {
+    let mut ring = alloc::borrow::Cow::Borrowed(subject);
+    let mut start = 0;
+    let mut overflow = false;
+    for line in lines {
+        values.clear();
+        let (mut positive, mut negative) = (false, false);
+        for p in ring.iter() {
+            let value = line.at(p, limit)?;
+            positive |= value.sign() > 0;
+            negative |= value.sign() < 0;
+            values.push(value);
         }
-    };
-    let mut output = Vec::new();
-    for vertex in polygon {
-        let after = line.at(vertex, limit)?;
-        if before.sign() * after.sign() < 0 {
-            let fraction = before.div(&before.sub(&after, limit)?, limit)?;
-            push_distinct(&mut output, lerp(prior, vertex, &fraction, limit)?);
-        } else if before.sign() == 0 {
-            push_distinct(&mut output, prior.clone());
+        let n = ring.len();
+        if n < 3 {
+            return Ok(false);
         }
-        if keep(&after) {
-            push_distinct(&mut output, vertex.clone());
+        let mut prev = (start + n - 1) % n;
+        if !negative {
+            if values[prev].sign() == 0 {
+                start = prev;
+            }
+            continue;
         }
-        prior = vertex;
-        before = after;
+        if !positive {
+            return Ok(false);
+        }
+        let mut inside = Vec::with_capacity(n + 1);
+        let mut part = Vec::new();
+        for i in (start..n).chain(0..start) {
+            let (before, after) = (&values[prev], &values[i]);
+            let crossing = if before.sign() * after.sign() < 0 {
+                let t = before.div(&before.sub(after, limit)?, limit)?;
+                Some(lerp(&ring[prev], &ring[i], &t, limit)?)
+            } else if before.sign() == 0 {
+                Some(ring[prev].clone())
+            } else {
+                None
+            };
+            if let Some(p) = crossing {
+                if outside.is_some() {
+                    push_distinct(&mut part, p.clone());
+                }
+                push_distinct(&mut inside, p);
+            }
+            if after.sign() >= 0 {
+                push_distinct(&mut inside, ring[i].clone());
+            }
+            if outside.is_some() && after.sign() <= 0 {
+                push_distinct(&mut part, ring[i].clone());
+            }
+            prev = i;
+        }
+        if inside.first() == inside.last() {
+            inside.pop();
+        }
+        if let Some((parts, max)) = &mut outside {
+            if part.first() == part.last() {
+                part.pop();
+            }
+            if has_area(&part, limit)? {
+                if parts.len() >= *max {
+                    overflow = true;
+                } else {
+                    parts.push(part);
+                }
+            }
+        }
+        ring = alloc::borrow::Cow::Owned(inside);
+        start = 0;
     }
-    if output.first() == output.last() {
-        output.pop();
+    let intersects = has_area(&ring, limit)?;
+    if intersects && overflow {
+        return Err(CarveError::BudgetExceeded);
     }
-    Ok(output)
+    Ok(intersects)
 }
 
 pub(super) fn has_area(polygon: &[Point], limit: usize) -> CarveResult<bool> {
@@ -147,7 +210,7 @@ pub(super) fn has_area(polygon: &[Point], limit: usize) -> CarveResult<bool> {
     }
     let line = Line::side(&polygon[0], &polygon[1], limit)?;
     for vertex in &polygon[2..] {
-        if line.at(vertex, limit)?.sign() != 0 {
+        if line.side_sign(vertex, limit)? != 0 {
             return Ok(true);
         }
     }
@@ -159,14 +222,7 @@ pub(super) fn intersects<'a>(
     lines: impl IntoIterator<Item = &'a Line>,
     limit: usize,
 ) -> CarveResult<bool> {
-    let mut remainder = subject.to_vec();
-    for line in lines {
-        remainder = clip(&remainder, line, true, limit)?;
-        if remainder.len() < 3 {
-            return Ok(false);
-        }
-    }
-    has_area(&remainder, limit)
+    split(subject, lines, None, &mut Vec::new(), limit)
 }
 
 pub(super) fn subtract<'a>(
@@ -177,38 +233,22 @@ pub(super) fn subtract<'a>(
 ) -> CarveResult<(Vec<Polygon>, bool)> {
     let mut pieces = vec![parent.to_vec()];
     let mut changed = false;
+    let mut values = Vec::new();
     for lines in blockers {
         let mut next = Vec::new();
-        for mut piece in pieces {
-            if !intersects(&piece, lines, limit)? {
-                next.push(piece);
+        for piece in pieces {
+            let mark = next.len();
+            if split(
+                &piece,
+                lines,
+                Some((&mut next, max_pieces)),
+                &mut values,
+                limit,
+            )? {
+                changed = true;
             } else {
-                let before = piece.clone();
-                for line in lines {
-                    let mut outside = false;
-                    for vertex in &piece {
-                        if line.at(vertex, limit)?.sign() < 0 {
-                            outside = true;
-                            break;
-                        }
-                    }
-                    if outside {
-                        let part = clip(&piece, line, false, limit)?;
-                        if has_area(&part, limit)? {
-                            next.push(part);
-                            if next.len() > max_pieces {
-                                return Err(CarveError::BudgetExceeded);
-                            }
-                        }
-                    }
-                    piece = clip(&piece, line, true, limit)?;
-                    if !has_area(&piece, limit)? {
-                        break;
-                    }
-                }
-                if !(next.len() == 1 && next[0] == before) {
-                    changed = true;
-                }
+                next.truncate(mark);
+                next.push(piece);
             }
             if next.len() > max_pieces {
                 return Err(CarveError::BudgetExceeded);

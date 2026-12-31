@@ -120,7 +120,11 @@ impl<'a, V: SurfacePoint> Ball<'a, V> {
         &self,
         budget: &mut QueryBudget,
         scratch: &mut QueryScratch,
-        mut visit: impl FnMut(SurfaceKey, &mut QueryBudget) -> Result<(), LocalQueryOutcome>,
+        mut visit: impl FnMut(
+            SurfaceKey,
+            &mut QueryBudget,
+            [Option<walk::Portal<'_>>; 3],
+        ) -> Result<(), LocalQueryOutcome>,
     ) -> Result<(), LocalQueryOutcome> {
         let queue = &mut scratch.samples;
         queue.clear();
@@ -136,9 +140,10 @@ impl<'a, V: SurfacePoint> Ball<'a, V> {
             first = queue.items.len();
             for &key in layer.iter() {
                 charge(budget)?;
-                visit(key, budget)?;
-                for side in 0..3 {
-                    let Some(portal) = self.root.portal(key, side, self.filter) else {
+                let portals = [0, 1, 2].map(|side| self.root.portal(key, side, self.filter));
+                visit(key, budget, portals)?;
+                for (side, portal) in portals.into_iter().enumerate() {
+                    let Some(portal) = portal else {
                         continue;
                     };
                     if queue.index(portal.dest).is_some() {
@@ -148,7 +153,7 @@ impl<'a, V: SurfacePoint> Ball<'a, V> {
                         charge(budget)?;
                         let Crossing::Portal {
                             outgoing, incoming, ..
-                        } = self.root.across(key, side, portal, i).crossing
+                        } = self.root.across(key, side as u8, portal, i).crossing
                         else {
                             unreachable!()
                         };
@@ -239,7 +244,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
             return InvalidStart;
         };
         let p = ball.start.point.xyz();
-        ball.expand(&mut budget, scratch, |key, _| {
+        ball.expand(&mut budget, scratch, |key, _, _| {
             let tile = &ball.root.tiles[&key.tile_key()];
             let i = tile.index(key);
             let tri = tile.points(i).map(V::xyz);
@@ -290,12 +295,12 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         let pose = ball.root.frame(start.key.island);
         let mut best = None;
         result.outcome = ball
-            .expand(&mut budget, scratch, |key, budget| {
+            .expand(&mut budget, scratch, |key, budget, portals| {
                 let tile = &ball.root.tiles[&key.tile_key()];
                 let tri = tile.points(tile.index(key));
                 for side in 0..3 {
                     let (a, b) = (tri[side], tri[(side + 1) % 3]);
-                    let portal = ball.root.portal(key, side as u8, ball.filter);
+                    let portal = portals[side];
                     for (fragment, span) in walk::fragments(a.xyz(), b.xyz(), portal) {
                         charge(budget)?;
                         let q = closest(p, span);
@@ -337,7 +342,7 @@ impl<V: SurfacePoint> NavQuery<'_, V> {
         let mut count = 0;
         let result = (|| {
             let ball = Ball::new(self, start, max_radius, filter.borrow())?;
-            ball.expand(&mut budget, scratch, |_, _| Ok(()))?;
+            ball.expand(&mut budget, scratch, |_, _, _| Ok(()))?;
             let pose = ball.root.frame(start.key.island);
             let mut rng = sampling::SplitMix64(seed);
             for slot in out {

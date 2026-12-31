@@ -165,14 +165,42 @@ pub(super) fn plan<V: SurfacePoint>(
         if parent != remote {
             return Err(CarveError::InvalidSeam);
         }
+        let local_hit = scene.contact(base.points(own.0));
+        let remote_hit = scene.contact(peer.points(other.0));
+        if !local_hit && !remote_hit {
+            if max_runs == 0 {
+                return Err(CarveError::BudgetExceeded);
+            }
+            if plans
+                .insert(
+                    own,
+                    SeamPlan {
+                        border: binding.seam.border,
+                        whole: true,
+                        runs: Vec::new(),
+                        knots: BTreeMap::new(),
+                        parent,
+                        reverse,
+                    },
+                )
+                .is_some()
+            {
+                return Err(CarveError::InvalidSeam);
+            }
+            continue;
+        }
         let source = [
             planar::point(parent[0], limit)?,
             planar::point(parent[1], limit)?,
         ];
         let full = [ExactRat::word(0, limit)?, ExactRat::word(1, limit)?];
         let mut spans = vec![full.clone()];
-        blocked(scene, base, own.0, &source, &mut spans, limit)?;
-        blocked(scene, peer, other.0, &source, &mut spans, limit)?;
+        if local_hit {
+            blocked(scene, base, own.0, &source, &mut spans, limit)?;
+        }
+        if remote_hit {
+            blocked(scene, peer, other.0, &source, &mut spans, limit)?;
+        }
         let whole = spans.as_slice() == [full];
         if spans.len() > max_runs {
             return Err(CarveError::BudgetExceeded);
@@ -226,6 +254,13 @@ impl SeamPlan {
         if self.reverse {
             points.reverse();
             rounded.reverse();
+        }
+        if self.whole && self.runs.is_empty() {
+            return Ok((rounded == self.parent).then_some(ReplacementSeam {
+                border: self.border,
+                edge,
+                interval: [0., 1.],
+            }));
         }
         if !self.runs.iter().any(|[a, b]| points == [a, b]) {
             return Ok(None);

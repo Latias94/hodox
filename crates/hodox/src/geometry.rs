@@ -374,6 +374,14 @@ pub fn split_segments_2d(
         });
         pairs.sort_unstable();
         for &j in &pairs {
+            let [a, b] = clean[i].map(DVec2::from_array);
+            let [c, d] = clean[j].map(DVec2::from_array);
+            let same_side = |u: f64, v: f64| u > 0. && v > 0. || u < 0. && v < 0.;
+            if same_side(orient(a, b, c), orient(a, b, d))
+                || same_side(orient(c, d, a), orient(c, d, b))
+            {
+                continue;
+            }
             let (a1, b1, d1x, d1y) = &exact[i];
             let (a2, b2, d2x, d2y) = &exact[j];
             let denom = cross(d1x, d1y, d2x, d2y, limit)?;

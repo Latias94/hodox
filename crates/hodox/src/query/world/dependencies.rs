@@ -5,17 +5,25 @@ use alloc::collections::BTreeSet;
 type Edge = (u32, u8);
 
 impl<V: SurfacePoint> NavSnapshot<V> {
-    fn incident(&self, key: TileKey) -> impl Iterator<Item = (Edge, TileKey, Edge)> + '_ {
-        self.seams.iter().filter_map(move |(&(island, _), b)| {
-            if island != key.0 {
-                return None;
+    pub(super) fn index_seams(&mut self) {
+        self.incident_seams = Default::default();
+        for (&(island, id), b) in self.seams.iter() {
+            for coord in [b.tile_a, b.tile_b] {
+                self.incident_seams.insert(((island, coord), id), ());
             }
+        }
+    }
+    pub(super) fn bindings(&self, key: TileKey) -> impl Iterator<Item = &SeamBinding> {
+        self.incident_seams
+            .range((key, 0)..=(key, u64::MAX))
+            .map(move |(&(_, id), _)| &self.seams[&(key.0, id)])
+    }
+    fn incident(&self, key: TileKey) -> impl Iterator<Item = (Edge, TileKey, Edge)> + '_ {
+        self.bindings(key).map(move |b| {
             if key.1 == b.tile_a {
-                Some((b.edge_a, (island, b.tile_b), b.edge_b))
-            } else if key.1 == b.tile_b {
-                Some((b.edge_b, (island, b.tile_a), b.edge_a))
+                (b.edge_a, (key.0, b.tile_b), b.edge_b)
             } else {
-                None
+                (b.edge_b, (key.0, b.tile_a), b.edge_a)
             }
         })
     }

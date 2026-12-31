@@ -637,9 +637,12 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             if !full && key == start {
                 return Ok(i);
             }
-            for id in self.graph.incoming(key) {
-                if self.admits(id, f) {
-                    queue.add(region(self.graph.portals()[&id].from), Some(i))?;
+            for (id, from) in self.graph.incoming(key) {
+                // Published seams already exclude masked endpoints and preserve
+                // the profile of the admitted destination. Links have extra policy.
+                let open_seam = f.areas == NavAreaMask::ALL && !matches!(id, PortalId::Link(_));
+                if open_seam || self.admits(id, f) {
+                    queue.add(from, Some(i))?;
                 }
             }
             i += 1;

@@ -284,6 +284,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             dirty: directory(state.dirty_queue),
             ..Self::default()
         };
+        root.index_seams();
         for (&key, m) in root.mounted.iter() {
             if !root.islands.contains_key(&key.0)
                 || !m.package.valid()
@@ -353,7 +354,7 @@ impl<V: SurfacePoint> NavSnapshot<V> {
             return Err(InvalidLogicalState);
         }
         root.validate_work()?;
-        root.refresh_group_count();
+        root.index_queue();
         let empty = Self::default();
         root.validate_borders(&empty, &BTreeSet::new())
             .map_err(TransactionError::Surface)?;
